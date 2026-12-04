@@ -31,7 +31,7 @@ serde_path_to_error = "0.1"
 thiserror = "2.0"
 tokio = { version = "1.0", features = ["io-std", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 windows = "0.62"
-windows-numerics = "0.3"
+windows-numerics = "0.101"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
