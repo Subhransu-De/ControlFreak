@@ -1353,7 +1353,7 @@ pub(super) fn recognize_text_with_engine(
     let language = engine
         .RecognizerLanguage()
         .and_then(|language| language.LanguageTag())
-        .map(|tag| tag.to_string())
+        .map(|tag| tag.to_string_lossy())
         .map_err(ocr_error)?;
     let recognized = recognize_bitmap(&engine, &bitmap, control)?;
     let recognized_lines = recognized.Lines().map_err(ocr_error)?;
@@ -1367,7 +1367,7 @@ pub(super) fn recognize_text_with_engine(
             let bounds = word.BoundingRect().map_err(ocr_error)?;
             let (x, y, width, height) = ocr_rect(bounds, request.x, request.y);
             words.push(OcrWord {
-                text: word.Text().map_err(ocr_error)?.to_string(),
+                text: word.Text().map_err(ocr_error)?.to_string_lossy(),
                 x,
                 y,
                 width,
@@ -1376,7 +1376,7 @@ pub(super) fn recognize_text_with_engine(
         }
         let (x, y, width, height) = word_union(&words).unwrap_or((request.x, request.y, 0, 0));
         lines.push(OcrLine {
-            text: line.Text().map_err(ocr_error)?.to_string(),
+            text: line.Text().map_err(ocr_error)?.to_string_lossy(),
             x,
             y,
             width,
@@ -1390,7 +1390,7 @@ pub(super) fn recognize_text_with_engine(
             display,
             source_bounds,
             language,
-            text: recognized.Text().map_err(ocr_error)?.to_string(),
+            text: recognized.Text().map_err(ocr_error)?.to_string_lossy(),
             lines,
         },
         fingerprint,
@@ -1451,7 +1451,7 @@ pub(super) fn user_profile_language_key() -> Result<String, PlatformError> {
     let languages = GlobalizationPreferences::Languages().map_err(ocr_error)?;
     let tags = languages
         .into_iter()
-        .map(|tag| tag.to_string())
+        .map(|tag| tag.to_string_lossy())
         .collect::<Vec<_>>();
     Ok(tags.join(","))
 }
@@ -1463,7 +1463,7 @@ pub(super) fn ocr_languages() -> Result<(Vec<String>, Option<String>), PlatformE
     let mut languages = Vec::new();
     for index in 0..available.Size().map_err(ocr_error)? {
         let language = available.GetAt(index).map_err(ocr_error)?;
-        languages.push(language.LanguageTag().map_err(ocr_error)?.to_string());
+        languages.push(language.LanguageTag().map_err(ocr_error)?.to_string_lossy());
     }
     let default_language = ocr_engine(None)
         .and_then(|engine| {
@@ -1473,7 +1473,7 @@ pub(super) fn ocr_languages() -> Result<(Vec<String>, Option<String>), PlatformE
                 .map_err(ocr_error)
         })
         .ok()
-        .map(|tag| tag.to_string());
+        .map(|tag| tag.to_string_lossy());
     Ok((languages, default_language))
 }
 

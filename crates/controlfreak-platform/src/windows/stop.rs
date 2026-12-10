@@ -3400,7 +3400,10 @@ mod tests {
             let allow = element(allow);
             // SAFETY: Calls on a live UI Automation element of this process.
             unsafe {
-                assert_eq!(allow.CurrentName().unwrap().to_string(), ALLOW_AGAIN_NAME);
+                assert_eq!(
+                    allow.CurrentName().unwrap().display().to_string(),
+                    ALLOW_AGAIN_NAME
+                );
                 assert!(
                     allow.GetCurrentPattern(UIA_InvokePatternId).is_err(),
                     "Allow again offers no Invoke pattern"
