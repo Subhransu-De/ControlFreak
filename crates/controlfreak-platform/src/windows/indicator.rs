@@ -15,6 +15,7 @@ use std::{
 
 use super::win32::{visit_monitors, windows_error};
 use windows::{
+    Foundation::Numerics::Vector2,
     Win32::{
         Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, POINT, RECT, SIZE},
         Graphics::{
@@ -64,7 +65,6 @@ use windows::{
     },
     core::{BOOL, Error as WindowsError, IUnknown, Interface, PCWSTR, w},
 };
-use windows_numerics::Vector2;
 
 // ---------------------------------------------------------------------------------------------
 // Geometry shared by both processes

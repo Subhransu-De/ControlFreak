@@ -13,6 +13,10 @@ versioned section and uses that section for the corresponding GitHub Release not
 
 - `prompts/list`, `resources/list`, `resources/templates/list` and `completion/complete` now return JSON-RPC error `-32601` (method not found) instead of an empty result. ControlFreak advertises only tools, and rmcp 3.11.0 rejects methods for capabilities a server does not advertise.
 
+### Fixed
+
+- A request larger than 16 MiB now gets a JSON-RPC `-32600` (Invalid Request) error instead of no reply, when its id can be read from the start of the message (rmcp 3.12.1).
+
 ## [0.3.1] - 2026-11-23
 
 ### Changed
