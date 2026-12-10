@@ -442,6 +442,7 @@ fn facts(element: &IUIAutomationElement) -> Result<NodeFacts, TreeError> {
             element
                 .CachedName()
                 .map_err(|error| tree_error(&error))?
+                .display()
                 .to_string(),
             element.CachedBoundingRectangle().unwrap_or_default(),
         )

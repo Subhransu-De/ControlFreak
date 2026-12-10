@@ -1451,7 +1451,11 @@ pub(super) mod synthetic_benchmarks {
             };
             let recognized = recognize_bitmap(&cached(), &bitmap, &control).unwrap();
             assert!(
-                recognized.Text().unwrap().to_string().contains("quick"),
+                recognized
+                    .Text()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("quick"),
                 "the synthetic text was not recognized"
             );
             // Interleaved, so drift in machine load affects both variants alike.
