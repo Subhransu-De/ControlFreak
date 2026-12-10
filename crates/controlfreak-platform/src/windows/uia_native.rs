@@ -383,11 +383,12 @@ fn runtime_id_condition(
         fields.vt = VARENUM(VT_ARRAY.0 | VT_I4.0);
         fields.Anonymous.parray = array.0;
     }
-    // SAFETY: `value` is a well-formed VT_ARRAY | VT_I4 VARIANT; the windows crate's VARIANT has
-    // no destructor, so nothing here clears it. The condition keeps the array: destroying it here
-    // as well corrupted the heap once the condition was released (the native test below exercises
-    // this), so the guard is forgotten. If a failed call did not keep it, a few bytes leak in a
-    // helper process that is retired after a bounded number of queries.
+    // SAFETY: `value` is a well-formed VT_ARRAY | VT_I4 VARIANT. It now owns the array: the
+    // windows crate's VARIANT runs VariantClear on drop, which destroys the array when this
+    // function returns, so the guard is forgotten. Destroying it in both places corrupted the
+    // heap once the condition was released (the native test below exercises this). Under COM
+    // in-parameter rules the condition copies what it keeps, so releasing `value` is safe on
+    // success and failure alike.
     let condition = unsafe { automation.CreatePropertyCondition(UIA_RuntimeIdPropertyId, &value) };
     std::mem::forget(array);
     condition.map_err(|error| tree_error(&error))

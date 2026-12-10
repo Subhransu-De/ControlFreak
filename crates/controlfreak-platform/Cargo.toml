@@ -16,6 +16,7 @@ serde_json.workspace = true
 png.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
+    "Foundation_Numerics",
     "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
@@ -50,8 +51,6 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
 ] }
-# Direct2D takes points as windows-numerics vectors, which windows 0.62 does not re-export.
-windows-numerics.workspace = true
 winreg = { version = "0.56.0", optional = true }
 
 [lints]
