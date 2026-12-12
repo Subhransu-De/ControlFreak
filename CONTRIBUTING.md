@@ -107,11 +107,7 @@ The `release` environment must exist with the maintainer as a required reviewer 
 
 After a stable release is published, a separate job uses a pinned, checksum-verified Komac to open a pull request in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) for `SubhransuDe.ControlFreak`. It needs a `WINGET_TOKEN` repository secret: a classic personal access token with the `public_repo` and `workflow` scopes, whose owner has a fork of winget-pkgs. Without the secret the job only records a notice, and prereleases are never submitted. Komac can only add a version to a package that winget-pkgs already lists, so until the first submission is merged there the job also skips with a notice instead of failing; it submits by itself once the package is listed. If only this job fails, use **Re-run failed jobs** on the same workflow run.
 
-Automated package checks make only version/capability and MCP initialize, tools/list and server-status
-requests. They do not capture desktop content or inject input. An elevated runner additionally checks
-default startup refusal before explicit opt-in for these harmless requests. Test a non-elevated clean
-Windows 10/11 environment and the interactive wizard before declaring release compatibility; CI alone
-does not establish OCR language-pack, desktop-helper, multi-monitor, or physical input behavior.
+Automated package checks make only version/capability and MCP initialize, tools/list and server-status requests. They do not capture desktop content or inject input. Test a non-elevated clean Windows 10/11 environment and the interactive wizard before declaring release compatibility; CI alone does not establish OCR language-pack, desktop-helper, multi-monitor, or physical input behavior.
 
 Client configuration references:
 [Codex](https://developers.openai.com/codex/mcp/),

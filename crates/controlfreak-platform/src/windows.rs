@@ -135,10 +135,8 @@ pub(crate) fn serve_activation_helper(arguments: &[String]) -> Option<i32> {
     }
 }
 
-pub(crate) fn server_security_context(
-    elevated_operation_allowed: bool,
-) -> Result<SecurityContext, PlatformError> {
-    privilege::current_security_context(elevated_operation_allowed)
+pub(crate) fn server_security_context() -> Result<SecurityContext, PlatformError> {
+    privilege::current_security_context()
 }
 use capture::{
     ComparisonCapture, baseline_process_nonce, capture_comparison_frame, capture_display_bounds,
@@ -411,7 +409,7 @@ impl activation::Activation for NativeActivation<'_> {
 
 impl Backend {
     pub fn new() -> Self {
-        Self::with_security(privilege::current_security_context(false).unwrap_or_default())
+        Self::with_security(privilege::current_security_context().unwrap_or_default())
     }
 
     pub fn with_security(security_context: SecurityContext) -> Self {

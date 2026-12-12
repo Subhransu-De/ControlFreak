@@ -65,7 +65,7 @@ impl Fixture {
 
     fn setup(&self, executable: &Path, configure: bool) -> Result<i32> {
         let elevated =
-            controlfreak_platform::server_security_context(true).map_or(true, |ctx| ctx.elevated);
+            controlfreak_platform::server_security_context().map_or(true, |ctx| ctx.elevated);
         self.setup_with_flags(executable, configure, elevated)
     }
 
@@ -214,7 +214,7 @@ fn exercise(fixture: &Fixture, installer: &Path, directory: &Path, version: &str
     fs::write(&codex_state, preexisting_codex)?;
 
     let elevated =
-        controlfreak_platform::server_security_context(true).map_or(true, |ctx| ctx.elevated);
+        controlfreak_platform::server_security_context().map_or(true, |ctx| ctx.elevated);
     if elevated && fixture.setup_with_flags(installer, true, false)? != 10 {
         return Err("Elevated setup must refuse automatic CLI registration without opt-in".into());
     }
@@ -407,7 +407,6 @@ fn verify_blocker_pid(fixture: &Fixture) -> Result<()> {
     // This owned server waits for STDIO requests. No capture or mutation is sent.
     let mut child = fixture
         .command(&fixture.install.join("controlfreak.exe"))
-        .arg("--allow-elevated")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

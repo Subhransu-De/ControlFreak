@@ -1629,7 +1629,6 @@ fn server_status_output_schema() -> Arc<JsonObject> {
                 "process_id": { "type": "integer", "minimum": 0 },
                 "server_elevated": { "type": "boolean" },
                 "windows_integrity_level": { "enum": ["untrusted", "low", "medium", "medium_plus", "high", "system", "protected", "unknown"] },
-                "elevated_operation_allowed": { "type": "boolean" },
                 "dpi_awareness": {
                     "oneOf": [
                         {
@@ -1683,7 +1682,7 @@ fn server_status_output_schema() -> Arc<JsonObject> {
             },
             "required": [
                 "status", "safety_indicator", "session", "version", "build", "instance_id", "process_id",
-                "server_elevated", "windows_integrity_level", "elevated_operation_allowed", "dpi_awareness", "uptime_ms",
+                "server_elevated", "windows_integrity_level", "dpi_awareness", "uptime_ms",
                 "operations_started", "operations_completed", "operations_failed", "recent_operations",
                 "backend", "input_admission", "recovery", "stop_state", "profile", "capabilities"
             ],

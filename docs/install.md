@@ -26,7 +26,7 @@ Download `ControlFreak-<version>.exe` from [GitHub Releases](https://github.com/
 - For each client that setup registers, it writes a marker file (`claude-code.managed` or `codex.managed`) under `installer-state` in the install folder recording the executable path and active profile environment (`USERPROFILE` plus `CLAUDE_CONFIG_DIR` or `CODEX_HOME`).
 - Automatic CLI registration and removal are disabled by default when setup runs as Administrator (and always disabled in interactive setup); copy and run the PowerShell commands from a normal user terminal instead. Silent automation on elevated runners can explicitly opt in with `/ALLOWELEVATEDCLI=1`.
 - Project or managed client configuration can override user-scoped entries.
-- Setup does not change `PATH`, start the server, add a service, enable `--allow-elevated` or install an updater.
+- Setup does not change `PATH`, start the server, add a service, or install an updater.
 - For Claude Desktop, OpenCode and Pi, use the manual setup instructions below.
 
 ### Upgrade

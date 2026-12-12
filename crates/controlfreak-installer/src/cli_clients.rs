@@ -34,7 +34,7 @@ struct ManagedMarker {
 
 pub fn is_elevated() -> bool {
     // Fail closed if process elevation cannot be verified.
-    match controlfreak_platform::server_security_context(true) {
+    match controlfreak_platform::server_security_context() {
         Ok(ctx) => ctx.elevated,
         Err(_) => true,
     }

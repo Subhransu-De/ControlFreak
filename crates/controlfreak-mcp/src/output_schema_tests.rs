@@ -470,7 +470,7 @@ fn schemas_describe_idle_busy_and_stopped_server_status() {
         "build": {"schema_version": 1, "version": "1", "revision": "unknown", "dirty": null, "target": "unknown"},
         "instance_id": "i", "process_id": 1,
         "server_elevated": false, "windows_integrity_level": "medium",
-        "elevated_operation_allowed": false, "dpi_awareness": null, "uptime_ms": 1,
+        "dpi_awareness": null, "uptime_ms": 1,
         "operations_started": 0, "operations_completed": 0, "operations_failed": 0,
         "recent_operations": [],
         "backend": {"platform": "windows", "display_server": "dwm", "backend_id": "b"},

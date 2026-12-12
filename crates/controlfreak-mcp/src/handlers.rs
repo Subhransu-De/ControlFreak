@@ -227,7 +227,6 @@ pub(super) fn call_get_server_status(
         "process_id": std::process::id(),
         "server_elevated": security_context.elevated,
         "windows_integrity_level": security_context.windows_integrity_level,
-        "elevated_operation_allowed": security_context.elevated_operation_allowed,
         "dpi_awareness": dpi_awareness,
         "uptime_ms": u64::try_from(diagnostics.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "operations_started": diagnostics.next_operation_id.load(Ordering::Relaxed).saturating_sub(1),

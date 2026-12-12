@@ -61,7 +61,6 @@ impl Binaries {
         let stderr = fs::File::create(stderr_log)
             .map_err(|error| format!("cannot create {}: {error}", stderr_log.display()))?;
         let mut child = Command::new(&self.server)
-            .arg("--allow-elevated")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)
