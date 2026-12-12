@@ -33,9 +33,7 @@ struct TokenIntegrity {
     rid: u32,
 }
 
-pub(super) fn current_security_context(
-    elevated_operation_allowed: bool,
-) -> Result<SecurityContext, PlatformError> {
+pub(super) fn current_security_context() -> Result<SecurityContext, PlatformError> {
     // SAFETY: GetCurrentProcess returns a process pseudo-handle valid in this process.
     let process = unsafe { GetCurrentProcess() };
     let token = open_process_token(process).map_err(|reason| PlatformError::Unavailable {
@@ -50,7 +48,6 @@ pub(super) fn current_security_context(
     Ok(SecurityContext {
         elevated,
         windows_integrity_level: integrity.level,
-        elevated_operation_allowed,
     })
 }
 

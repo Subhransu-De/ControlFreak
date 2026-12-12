@@ -127,15 +127,6 @@ To cancel a single request without stopping the server, send the MCP `notificati
 
 ## Elevated mode
 
-ControlFreak runs with the Windows token of the MCP client that starts it. If that token is
-elevated, the server refuses to start and reports `elevated_operation_requires_opt_in` on
-standard error.
+ControlFreak runs with the Windows token of the MCP client that starts it and never requests elevation itself. When started by an elevated client, the server starts normally without extra flags, reports elevation and the integrity level in `get_server_status` (`server_elevated: true`, `windows_integrity_level`) and `--print-capabilities` (`security_context.elevated: true`, `security_context.windows_integrity_level`), and marks active sessions with a red lamp and an "Administrator" label on the session tab.
 
-To allow it, add `--allow-elevated` to the server command in the client configuration:
-
-```json
-{ "command": "C:\\path\\to\\controlfreak.exe", "args": ["--allow-elevated"] }
-```
-
-Even with this option, ControlFreak never acts on the lock screen, the UAC prompt, another input
-desktop, or a window with a higher integrity level. See [SECURITY.md](../SECURITY.md).
+Even when elevated, ControlFreak never acts on the lock screen, the UAC prompt, another input desktop, or a window with a higher integrity level. See [SECURITY.md](../SECURITY.md).

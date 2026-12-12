@@ -3,7 +3,7 @@
 use std::{
     env,
     error::Error,
-    fmt, io,
+    io,
     process::ExitCode,
     sync::{Arc, Mutex},
 };
@@ -40,7 +40,6 @@ const HELP: &str = "ControlFreak native Windows computer-use MCP server
 
 Usage:
   controlfreak                       Run the local STDIO MCP server
-  controlfreak --allow-elevated      Explicitly allow an elevated server token
   controlfreak --profile observe     Serve observation tools only: no session, focus or input
   controlfreak --tools a,b,c         Serve only these tools (names from --print-tools)
   controlfreak --print-capabilities  Print the platform capability declaration
@@ -66,28 +65,12 @@ enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Options {
     command: Command,
-    allow_elevated: bool,
     /// The tools the server serves: every tool unless `--profile` or `--tools` narrows them.
     profile: Profile,
 }
 
 /// Longest part of a rejected argument that a startup error repeats.
 const MAX_ECHOED_ARGUMENT_CHARS: usize = 64;
-
-#[derive(Debug)]
-struct ElevatedStartupError(SecurityContext);
-
-impl fmt::Display for ElevatedStartupError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "ControlFreak inherited an elevated {} token; restart with --allow-elevated only if elevated desktop control is intended",
-            self.0.windows_integrity_level
-        )
-    }
-}
-
-impl Error for ElevatedStartupError {}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -123,10 +106,10 @@ async fn try_main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     let options = parse_options(arguments)?;
     match options.command {
-        Command::Serve => run_server(options.allow_elevated, options.profile).await,
+        Command::Serve => run_server(options.profile).await,
         Command::OcrHelper => run_ocr_helper(),
         Command::UiaHelper => run_uia_helper(),
-        Command::PrintCapabilities => print_capabilities(options.allow_elevated),
+        Command::PrintCapabilities => print_capabilities(),
         Command::PrintTools => {
             println!(
                 "{}",
@@ -168,16 +151,11 @@ fn option_value(
 }
 
 fn parse_options(arguments: impl IntoIterator<Item = String>) -> io::Result<Options> {
-    let mut allow_elevated = false;
     let mut command = None;
     let mut profile_name: Option<String> = None;
     let mut tool_list: Option<String> = None;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
-        if argument == "--allow-elevated" {
-            allow_elevated = true;
-            continue;
-        }
         let (name, inline) = argument
             .split_once('=')
             .map_or((argument.as_str(), None), |(name, value)| {
@@ -219,23 +197,6 @@ fn parse_options(arguments: impl IntoIterator<Item = String>) -> io::Result<Opti
         }
     }
     let command = command.unwrap_or(Command::Serve);
-    if allow_elevated
-        && matches!(
-            command,
-            Command::OcrHelper
-                | Command::UiaHelper
-                | Command::PrintTools
-                | Command::Help
-                | Command::Version
-        )
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "--allow-elevated is valid only for the server or --print-capabilities\n\n{HELP}"
-            ),
-        ));
-    }
     if (profile_name.is_some() || tool_list.is_some()) && command != Command::Serve {
         return Err(invalid_input(format!(
             "--profile and --tools are valid only for the server\n\n{HELP}"
@@ -258,21 +219,13 @@ fn parse_options(arguments: impl IntoIterator<Item = String>) -> io::Result<Opti
             .map_err(|error| invalid_input(error.to_string()))?,
         None => profile,
     };
-    Ok(Options {
-        command,
-        allow_elevated,
-        profile,
-    })
+    Ok(Options { command, profile })
 }
 
-async fn run_server(
-    allow_elevated: bool,
-    profile: Profile,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn run_server(profile: Profile) -> Result<(), Box<dyn Error + Send + Sync>> {
     #[cfg(target_os = "windows")]
     {
-        let security_context = controlfreak_platform::server_security_context(allow_elevated)?;
-        enforce_elevated_startup_policy(security_context)?;
+        let security_context = controlfreak_platform::server_security_context()?;
         let elevated = security_context.elevated;
         let safety_indicator = controlfreak_mcp::SafetyIndicator::dormant();
         let arbitrator = Arc::new(PlatformArbitrator(
@@ -460,8 +413,8 @@ fn platform_backend(
     ))
 }
 
-fn print_capabilities(allow_elevated: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let security_context = controlfreak_platform::server_security_context(allow_elevated)?;
+fn print_capabilities() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let security_context = controlfreak_platform::server_security_context()?;
     // The same helpers as the server, so the report probes OCR the way the server runs it.
     let backend = platform_backend(security_context)?;
     // The server starts the session lamp with every session; this process starts none.
@@ -499,64 +452,23 @@ fn version_text(build: &BuildInfo) -> String {
     )
 }
 
-fn enforce_elevated_startup_policy(
-    security_context: SecurityContext,
-) -> Result<(), ElevatedStartupError> {
-    if security_context.elevated && !security_context.elevated_operation_allowed {
-        Err(ElevatedStartupError(security_context))
-    } else {
-        Ok(())
-    }
-}
-
 fn print_structured_startup_error(error: &(dyn Error + 'static)) {
     eprintln!("{}", structured_startup_error(error));
 }
 
 fn structured_startup_error(error: &(dyn Error + 'static)) -> serde_json::Value {
-    error.downcast_ref::<ElevatedStartupError>().map_or_else(
-        || {
-            serde_json::json!({
-                "event": "startup_failed",
-                "error": {
-                    "code": "server_startup_failed",
-                    "message": error.to_string(),
-                }
-            })
-        },
-        |policy| {
-            serde_json::json!({
-                "event": "startup_refused",
-                "error": {
-                    "code": "elevated_operation_requires_opt_in",
-                    "message": policy.to_string(),
-                    "details": {
-                        "server_elevated": true,
-                        "windows_integrity_level": policy.0.windows_integrity_level,
-                        "required_option": "--allow-elevated",
-                    }
-                }
-            })
-        },
-    )
+    serde_json::json!({
+        "event": "startup_failed",
+        "error": {
+            "code": "server_startup_failed",
+            "message": error.to_string(),
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use controlfreak_core::IntegrityLevel;
-
-    fn context(elevated: bool, allowed: bool) -> SecurityContext {
-        SecurityContext {
-            elevated,
-            windows_integrity_level: if elevated {
-                IntegrityLevel::High
-            } else {
-                IntegrityLevel::Medium
-            },
-            elevated_operation_allowed: allowed,
-        }
-    }
 
     /// The first screen read starts the tab on its own thread and claims nothing; a failed start
     /// is tolerated and retried only by a later observation, never by session changes.
@@ -649,44 +561,10 @@ mod tests {
     }
 
     #[test]
-    fn standard_token_startup_is_allowed() {
-        assert!(enforce_elevated_startup_policy(context(false, false)).is_ok());
-    }
-
-    #[test]
-    fn elevated_startup_requires_explicit_opt_in() {
-        let error = enforce_elevated_startup_policy(context(true, false))
-            .expect_err("elevated startup must be refused by default");
-        assert!(error.to_string().contains("--allow-elevated"));
-        let structured = structured_startup_error(&error);
-        assert_eq!(
-            structured["error"]["code"],
-            "elevated_operation_requires_opt_in"
-        );
-        assert_eq!(
-            structured["error"]["details"]["required_option"],
-            "--allow-elevated"
-        );
-    }
-
-    #[test]
-    fn elevated_startup_with_opt_in_is_allowed() {
-        assert!(enforce_elevated_startup_policy(context(true, true)).is_ok());
-    }
-
-    #[test]
-    fn command_line_opt_in_is_explicit() {
-        let options = parse_options(["--allow-elevated".to_owned()]).expect("valid options");
-        assert_eq!(options.command, Command::Serve);
-        assert!(options.allow_elevated);
-    }
-
-    #[test]
     fn tool_export_is_a_standalone_command() {
         let options = parse_options(["--print-tools".to_owned()]).unwrap();
         assert_eq!(options.command, Command::PrintTools);
-        assert!(!options.allow_elevated);
-        for other in ["--print-capabilities", "--help", "--allow-elevated"] {
+        for other in ["--print-capabilities", "--help"] {
             assert!(parse_options(["--print-tools".to_owned(), other.to_owned()]).is_err());
         }
     }
@@ -783,9 +661,7 @@ mod tests {
         assert_eq!(observe.command, Command::Serve);
         assert_eq!(observe.profile, Profile::observe());
         assert_eq!(
-            parse(&["--profile=observe", "--allow-elevated"])
-                .unwrap()
-                .profile,
+            parse(&["--profile=observe"]).unwrap().profile,
             Profile::observe()
         );
         let listed = Profile::full()
@@ -815,6 +691,14 @@ mod tests {
                 .profile,
             both
         );
+    }
+
+    #[test]
+    fn removed_allow_elevated_flag_is_rejected_as_unknown() {
+        let error = parse(&["--allow-elevated"]).expect_err("--allow-elevated was removed");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let structured = structured_startup_error(&error);
+        assert_eq!(structured["error"]["code"], "server_startup_failed");
     }
 
     #[test]

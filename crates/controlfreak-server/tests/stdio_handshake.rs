@@ -177,7 +177,6 @@ fn assert_server_status(status: &Value) {
     assert!(content["recent_operations"].is_array());
     assert!(content["server_elevated"].is_boolean());
     assert!(content["windows_integrity_level"].is_string());
-    assert!(content["elevated_operation_allowed"].is_boolean());
     assert_eq!(
         content["profile"],
         serde_json::json!({"name": "full", "tool_allowlist": null}),
@@ -645,7 +644,6 @@ fn spawn_server() -> Child {
 
 fn test_server_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_controlfreak"));
-    command.arg("--allow-elevated");
     command.env("CONTROLFREAK_DISABLE_DESKTOP_GLOW_FOR_TESTS", "1");
     command
 }

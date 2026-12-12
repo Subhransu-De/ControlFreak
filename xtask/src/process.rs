@@ -13,7 +13,6 @@ use std::{
 pub struct Output {
     pub status: ExitStatus,
     pub stdout: String,
-    pub stderr: String,
 }
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
@@ -57,11 +56,10 @@ pub fn run(command: &mut Command, input: &str, timeout: Duration) -> Result<Outp
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
     command
         .stdin(Stdio::piped())
         .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?);
+        .stderr(Stdio::null());
     let mut child = OwnedChild(command.spawn()?);
     if let Some(mut stdin) = child.0.stdin.take() {
         stdin.write_all(input.as_bytes())?;
@@ -79,7 +77,6 @@ pub fn run(command: &mut Command, input: &str, timeout: Duration) -> Result<Outp
     Ok(Output {
         status,
         stdout: text(&mut stdout)?,
-        stderr: text(&mut stderr)?,
     })
 }
 

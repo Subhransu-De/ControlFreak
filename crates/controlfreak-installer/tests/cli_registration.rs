@@ -16,7 +16,7 @@ fn system_path_prefix(bin_dir: &Path) -> std::ffi::OsString {
 }
 
 fn running_elevated() -> bool {
-    controlfreak_platform::server_security_context(true).map_or(true, |ctx| ctx.elevated)
+    controlfreak_platform::server_security_context().map_or(true, |ctx| ctx.elevated)
 }
 
 fn run_helper_raw(bin_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {

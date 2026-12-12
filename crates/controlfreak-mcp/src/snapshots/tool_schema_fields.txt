@@ -60,7 +60,6 @@ get_server_status output anyOf[0].capabilities.ocr.oneOf[1].state required
 get_server_status output anyOf[0].dpi_awareness required
 get_server_status output anyOf[0].dpi_awareness.oneOf[0].awareness required
 get_server_status output anyOf[0].dpi_awareness.oneOf[0].reason required
-get_server_status output anyOf[0].elevated_operation_allowed required
 get_server_status output anyOf[0].input_admission required
 get_server_status output anyOf[0].instance_id required
 get_server_status output anyOf[0].operations_completed required

@@ -37,7 +37,6 @@ impl fmt::Display for IntegrityLevel {
 pub struct SecurityContext {
     pub elevated: bool,
     pub windows_integrity_level: IntegrityLevel,
-    pub elevated_operation_allowed: bool,
 }
 
 impl Default for SecurityContext {
@@ -45,7 +44,6 @@ impl Default for SecurityContext {
         Self {
             elevated: false,
             windows_integrity_level: IntegrityLevel::Unknown,
-            elevated_operation_allowed: false,
         }
     }
 }

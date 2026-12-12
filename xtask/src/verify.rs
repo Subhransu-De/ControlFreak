@@ -80,22 +80,9 @@ pub fn server(executable: &Path, version: &str, expected_revision: Option<&str>)
         serde_json::from_str(&result.stdout).map_err(|_| "Invalid capabilities JSON")?;
     let build = &capabilities["build"];
     check_build(build, version, &version_text, expected_revision)?;
-    let elevated = capabilities["security_context"]["elevated"]
+    capabilities["security_context"]["elevated"]
         .as_bool()
         .ok_or("Missing security context")?;
-    let mut args = Vec::new();
-    if elevated {
-        let refusal = invoke(&executable, &[], "")?;
-        let failure: Value =
-            serde_json::from_str(&refusal.stderr).map_err(|_| "Invalid startup refusal JSON")?;
-        if refusal.status.success()
-            || !refusal.stdout.is_empty()
-            || failure["error"]["code"] != "elevated_operation_requires_opt_in"
-        {
-            return Err("Elevated startup was not refused cleanly".into());
-        }
-        args.push("--allow-elevated");
-    }
     // Harmless observations only. No desktop capture or mutation; never print responses.
     let requests = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"synthetic-package-check\",\"version\":\"1.0.0\"}}}\n",
@@ -103,7 +90,7 @@ pub fn server(executable: &Path, version: &str, expected_revision: Option<&str>)
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_server_status\",\"arguments\":{}}}\n"
     );
-    let result = invoke(&executable, &args, requests)?;
+    let result = invoke(&executable, &[], requests)?;
     if !result.status.success() {
         return Err("Packaged MCP startup or disconnect failed".into());
     }

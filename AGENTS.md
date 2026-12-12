@@ -19,7 +19,7 @@ Keep platform details behind core traits and protocol details in the MCP crate. 
 
 ## Preserve desktop-control invariants
 
-Read SECURITY.md for the full policy. Preserve elevated-startup opt-in, unlocked Default input-desktop checks, target-integrity checks, and refusals when integrity cannot be verified. Do not make --allow-elevated bypass these checks.
+Read SECURITY.md for the full policy. Preserve unlocked Default input-desktop checks, target-integrity checks, refusals when integrity cannot be verified, and the elevated session indicator (red lamp and "Administrator" tab label). Do not bypass these checks when running elevated.
 
 Route mutations through the existing ownership, operation-lease, cancellation, and indicator lifecycle. Observations must not claim a mutating session. Keep bounded holds, end-session behavior, and cleanup after errors or disconnects. Keep input release cleanup and reject ambiguous OCR text clicks before injecting input.
 

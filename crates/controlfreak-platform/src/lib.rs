@@ -81,10 +81,8 @@ pub fn backend_with_helpers_and_security(
 }
 
 #[cfg(target_os = "windows")]
-pub fn server_security_context(
-    elevated_operation_allowed: bool,
-) -> Result<SecurityContext, PlatformError> {
-    implementation::server_security_context(elevated_operation_allowed)
+pub fn server_security_context() -> Result<SecurityContext, PlatformError> {
+    implementation::server_security_context()
 }
 
 #[cfg(target_os = "windows")]
