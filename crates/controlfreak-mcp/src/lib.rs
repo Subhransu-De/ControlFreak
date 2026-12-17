@@ -27,6 +27,7 @@ mod fake_desktop;
 mod find_elements_tests;
 mod handlers;
 mod observations;
+mod private_errors;
 mod profile;
 #[cfg(test)]
 mod profile_tests;
@@ -78,6 +79,7 @@ use catalog::{Route, ToolSpec};
 #[cfg(test)]
 use controlfreak_core::{CaptureWindowRequest, WaitForChangeSinceRequest, WaitForWindowRequest};
 use handlers::call_get_server_status;
+use private_errors::PrivateErrors;
 pub use profile::{Profile, ProfileError};
 use results::{
     CarriesPng, Encoded, click_text_result, element_action_result, keyboard_result, pointer_result,
@@ -115,13 +117,14 @@ use controlfreak_core::{
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
+    handler::server::common::reject_cursor,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
         Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
         ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
-    transport::io::stdio,
+    transport::{IntoTransport as _, io::stdio},
 };
 use serde_json::{Value, json};
 
@@ -649,12 +652,13 @@ impl ServerHandler for ControlFreakServer {
 
     fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(schema::tools_for(
-            &self.profile,
-        ))))
+        std::future::ready(
+            reject_cursor(request.as_ref())
+                .map(|()| ListToolsResult::with_all_items(schema::tools_for(&self.profile))),
+        )
     }
 
     fn call_tool(
@@ -882,7 +886,9 @@ async fn serve_stdio_inner(
         inner: stdin,
         runtime: cleanup.0.clone(),
     };
-    let service = server.serve((reader, stdout)).await?;
+    let service = server
+        .serve(PrivateErrors((reader, stdout).into_transport()))
+        .await?;
     let cancellation = service.cancellation_token();
     let waiting = service.waiting();
     tokio::pin!(waiting);

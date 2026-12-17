@@ -24,7 +24,7 @@ fn start_server() -> (
     let (client, server_io) = tokio::io::duplex(256 * 1024);
     let serving = tokio::spawn(async move {
         server
-            .serve(server_io)
+            .serve(PrivateErrors(server_io.into_transport()))
             .await
             .unwrap()
             .waiting()
@@ -141,5 +141,46 @@ async fn inline_tool_list_after_discovery_has_conservative_cache_hints() {
     assert_eq!(listed["result"]["ttlMs"], 0);
     assert_eq!(listed["result"]["cacheScope"], "private");
     assert_eq!(indicator.status(), "dormant");
+    finish(client, serving).await;
+}
+
+#[tokio::test]
+async fn refusals_before_the_tool_layer_never_repeat_a_received_value() {
+    let (mut client, serving, indicator) = start_server();
+    for (id, arguments) in [
+        json!("{\"text\":\"hunter2\"}"),
+        json!(["hunter2"]),
+        Value::Null,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = exchange(
+            &mut client,
+            json!({
+                "jsonrpc":"2.0", "id":id, "method":"tools/call",
+                "params":{"_meta":metadata(), "name":TYPE_TEXT, "arguments":arguments}
+            }),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        assert!(!refused.to_string().contains("hunter2"), "{refused}");
+    }
+    assert_eq!(indicator.status(), "dormant");
+    finish(client, serving).await;
+}
+
+#[tokio::test]
+async fn tool_list_refuses_a_cursor_it_never_issued() {
+    let (mut client, serving, _) = start_server();
+    let refused = exchange(
+        &mut client,
+        json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/list",
+            "params":{"_meta":metadata(), "cursor":"made-up"}
+        }),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
     finish(client, serving).await;
 }

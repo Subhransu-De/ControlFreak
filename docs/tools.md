@@ -370,6 +370,8 @@ The reason for `platform_operation_failed` is set by the code that detects the f
 
 A request that does not fit the tool's input schema fails with `error.code` `invalid_arguments`: a missing or unknown field, a wrong JSON type, a name that is not in an enum, or a number outside its integer type. A request that parses but breaks a rule, such as a published range or a combination of fields, fails with `invalid_argument`. Both are found before any desktop work, so an input tool reports `status: "not_started"` and takes no session. No argument error repeats a value you sent, so typed text never appears in an error.
 
+A `tools/call` that is malformed above the tool's own fields gets the JSON-RPC error `-32602` (invalid params) instead of a tool result: `arguments` that is not an object (including `null`), or a missing `name`. Leave `arguments` out, or send `{}`, for a tool that takes none. `tools/list` returns every tool in one page and refuses any `cursor` with the same code.
+
 `invalid_arguments` explains the field in `error.details`:
 
 | Field | Meaning |
