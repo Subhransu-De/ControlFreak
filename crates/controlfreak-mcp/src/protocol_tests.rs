@@ -140,6 +140,7 @@ async fn inline_tool_list_after_discovery_has_conservative_cache_hints() {
     );
     assert_eq!(listed["result"]["ttlMs"], 0);
     assert_eq!(listed["result"]["cacheScope"], "private");
+    assert_eq!(listed["result"]["resultType"], "complete");
     assert_eq!(indicator.status(), "dormant");
     finish(client, serving).await;
 }
