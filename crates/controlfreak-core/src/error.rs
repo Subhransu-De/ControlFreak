@@ -170,6 +170,8 @@ pub enum FailureCause {
     InputInterleaved,
     OcrUnavailable,
     DesktopWorkStopped,
+    /// The interactive desktop is locked, disconnected, non-default or unverifiable.
+    ControlEnvironmentUnavailable,
     WorkerFailed,
     InputBlocked,
     /// The window with keyboard focus stopped answering while text was typed, so typing stopped
@@ -197,6 +199,7 @@ impl FailureCause {
             Self::InputInterleaved => "input_interleaved",
             Self::OcrUnavailable => "ocr_unavailable",
             Self::DesktopWorkStopped => "desktop_work_stopped",
+            Self::ControlEnvironmentUnavailable => "control_environment_unavailable",
             Self::WorkerFailed => "worker_failed",
             Self::InputBlocked => "input_blocked",
             Self::TargetNotResponding => "target_not_responding",

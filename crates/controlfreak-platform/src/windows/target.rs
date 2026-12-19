@@ -266,9 +266,22 @@ fn refused(cause: RefusalCause, reason: &str) -> PlatformError {
 /// so instead of blaming an unnamed other process.
 fn destination_refusal(hit: &Hit) -> PlatformError {
     if hit.window_pid == std::process::id() {
+        // Only report our own overlay. Recheck ownership after reading its rectangle in
+        // case the handle was destroyed and reused between the hit test and this refusal.
+        let hwnd = HWND(hit.root.hwnd as *mut std::ffi::c_void);
+        let footprint = (hit.root.pid == std::process::id())
+            .then(|| bounds(hwnd).ok())
+            .flatten()
+            .filter(|_| window_facts(hwnd).is_ok_and(|facts| facts.pid == std::process::id()))
+            .map(|[left, top, right, bottom]| {
+                format!(" Avoid virtual-desktop pixels x=[{left},{right}), y=[{top},{bottom}).")
+            })
+            .unwrap_or_default();
         return refused(
             RefusalCause::OwnIndicator,
-            "this point is under ControlFreak's own indicator tab or Stop button, which screenshots do not show; choose another point or use the keyboard",
+            &format!(
+                "this point is under ControlFreak's own indicator tab or Stop button, which screenshots do not show; choose another point or use the keyboard.{footprint}"
+            ),
         );
     }
     refused(

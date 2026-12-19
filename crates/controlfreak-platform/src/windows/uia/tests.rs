@@ -208,6 +208,7 @@ fn query() -> WalkQuery {
         name: None,
         role: None,
         max_depth: 32,
+        first_match: false,
         max_elements: 100,
         timeout_ms: 2_000,
     }
@@ -293,6 +294,24 @@ fn filters_select_by_role_and_case_insensitive_name() {
     assert_eq!(names(&snapshot), ["Approve", "Approve", "Approve"]);
     // The filter selects what is returned, not what is read.
     assert_eq!(snapshot.visited, 10);
+}
+
+#[test]
+fn first_match_stops_at_a_hit_but_a_miss_still_searches_the_tree() {
+    let mut probe = WalkQuery {
+        first_match: true,
+        role: Some(ElementRole::Button),
+        ..query()
+    };
+    let hit = run(&FakeTree::normal(), &probe).unwrap();
+    assert_eq!(names(&hit), ["Approve"]);
+    assert_eq!(hit.visited, 5);
+    assert_eq!(hit.limits_reached, [ElementQueryLimit::FirstMatch]);
+    probe.name = Some("absent".into());
+    let miss = run(&FakeTree::normal(), &probe).unwrap();
+    assert!(miss.elements.is_empty());
+    assert_eq!(miss.visited, 10);
+    assert!(miss.limits_reached.is_empty());
 }
 
 #[test]
@@ -761,6 +780,7 @@ fn request() -> FindElementsRequest {
         name: None,
         role: None,
         max_depth: 32,
+        first_match: false,
         max_elements: 100,
         timeout_ms: 2_000,
     }

@@ -614,6 +614,7 @@ mod tests {
                 name: Some("ping".into()),
                 role: Some(ElementRole::Button),
                 max_depth: 8,
+                first_match: false,
                 max_elements: 10,
                 timeout_ms: 5_000,
             }
@@ -647,6 +648,16 @@ mod tests {
         assert_eq!(button.name, "Ping");
         assert!(button.patterns.contains(&ElementPattern::Invoke));
         assert!(!button.runtime_id.is_empty());
+    }
+
+    // An offscreen fixture must fail the first applicable gate. An unavailable input
+    // desktop prevents even the foreground check, both locally and in the helper process.
+    fn expected_refusal() -> &'static str {
+        if super::super::environment::ensure_interactive_input_desktop("act_on_element").is_ok() {
+            "not_foreground"
+        } else {
+            "control_environment_unavailable"
+        }
     }
 
     /// Reads the fixture through the real UI Automation client in this process. Nothing outside
@@ -685,7 +696,7 @@ mod tests {
         };
         let dispatched = AtomicBool::new(false);
         let refused = perform(&client, &action, &AtomicBool::new(false), &dispatched).unwrap_err();
-        assert_eq!(refused.reason_code(), Some("not_foreground"));
+        assert_eq!(refused.reason_code(), Some(expected_refusal()));
         assert!(!dispatched.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(COMMANDS.load(std::sync::atomic::Ordering::SeqCst), pressed);
 
@@ -829,7 +840,7 @@ mod tests {
             .act(&query, &control, &|| sent.set(sent.get() + 1))
             .expect_err("the fixture is not in front");
         assert_eq!(sent.get(), 1);
-        assert_eq!(failure.error.reason_code(), Some("not_foreground"));
+        assert_eq!(failure.error.reason_code(), Some(expected_refusal()));
         assert!(!failure.dispatched, "{failure:?}");
         assert!(pool.idle.lock().unwrap().is_some(), "the helper stays warm");
     }

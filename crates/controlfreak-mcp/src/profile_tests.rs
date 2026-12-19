@@ -303,6 +303,33 @@ async fn observe_refuses_every_mutating_tool_before_it_takes_the_desktop() {
 }
 
 #[tokio::test]
+async fn hidden_ocr_cannot_be_requested_by_scrolling() {
+    let desktop = FakeDesktop::new();
+    let target = desktop.id(desktop.open("Editor", 10));
+    let owned = Arc::new(AtomicBool::new(false));
+    let profile = Profile::full().restrict_to("scroll_mouse").unwrap();
+    let tool = schema::tools_for(&profile)
+        .into_iter()
+        .find(|tool| tool.name == SCROLL_MOUSE)
+        .unwrap();
+    assert!(tool.input_schema["properties"].get("read_text").is_none());
+    let mut server = Server::start_with_profile(&desktop, &owned, profile).await;
+    let result = server
+        .call(
+            SCROLL_MOUSE,
+            json!({
+                "target_ref":target, "x":1,"y":2,"delta_y":-120,"read_text":true,
+                "observation":{"region":{"x":0,"y":0,"width":100,"height":100}}
+            }),
+        )
+        .await;
+    assert_refused(SCROLL_MOUSE, &result, "invalid_argument");
+    assert_untouched(&server.session().await);
+    assert!(desktop.received().is_empty());
+    server.harness.finish().await;
+}
+
+#[tokio::test]
 async fn an_allowlist_without_type_text_refuses_a_batch_with_a_type_step_before_any_input() {
     let desktop = FakeDesktop::new();
     let target = desktop.id(desktop.open("Editor", 10));

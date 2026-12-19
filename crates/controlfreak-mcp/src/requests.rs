@@ -378,6 +378,7 @@ pub(super) struct ObservationInput {
     #[serde(default = "default_true")]
     include_cursor: bool,
     pub(super) region: Option<ObservationRegionInput>,
+    region_use: Option<controlfreak_core::RegionUse>,
     settle_ms: Option<u32>,
 }
 
@@ -398,6 +399,7 @@ impl Default for ObservationInput {
             max_width: None,
             include_cursor: true,
             region: None,
+            region_use: None,
             settle_ms: None,
         }
     }
@@ -431,10 +433,17 @@ impl ObservationInput {
     /// The options of a tool that sends no input of its own to wait on, which refuses
     /// `settle_ms` instead of ignoring it.
     pub(super) fn without_settle(self) -> Result<ObservationOptions, PlatformError> {
+        if self.region_use.is_some() {
+            return Err(PlatformError::InvalidArgument {
+                argument: "observation.region_use".into(),
+                reason: "omit region_use here. Only input actions watch for changes".into(),
+            });
+        }
         if self.settle_ms.is_some() {
             return Err(PlatformError::InvalidArgument {
                 argument: "observation.settle_ms".to_owned(),
-                reason: "applies only to input actions".to_owned(),
+                reason: "omit settle_ms here. Focus and desktop switching have their own waits"
+                    .to_owned(),
             });
         }
         Ok(self.into())
@@ -454,6 +463,7 @@ impl From<ObservationInput> for ObservationOptions {
                 width: region.width,
                 height: region.height,
             }),
+            region_use: input.region_use.unwrap_or_default(),
             settle_ms: input.settle_ms,
         }
     }
@@ -548,6 +558,8 @@ pub(super) struct DragMouseInput {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ScrollMouseInput {
+    #[serde(default)]
+    pub(super) read_text: bool,
     pub(super) target_ref: String,
     #[serde(default)]
     display_id: Option<String>,
@@ -1254,11 +1266,14 @@ impl RunActionsInput {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // The final step supplies the observation, and only an input step can.
-        if matches!(steps.last(), Some(ActionStep::Wait { .. })) {
+        if steps
+            .iter()
+            .all(|step| matches!(step, ActionStep::Wait { .. }))
+        {
             return Err(PlatformError::InvalidArgument {
-                argument: format!("steps[{}]", steps.len() - 1),
-                reason: "the last step cannot be a wait; end with an input step".to_owned(),
+                argument: "steps".to_owned(),
+                reason: "a batch cannot be a wait alone. Include at least one input step"
+                    .to_owned(),
             });
         }
         let total_wait: u32 = steps
@@ -1294,6 +1309,8 @@ pub(super) struct FindElementsInput {
     role: Option<controlfreak_core::ElementRole>,
     #[serde(default = "default_element_depth")]
     max_depth: u32,
+    #[serde(default)]
+    first_match: bool,
     #[serde(default = "default_elements")]
     max_elements: u32,
     #[serde(default = "default_element_timeout_ms")]
@@ -1322,6 +1339,7 @@ impl FindElementsInput {
             name: self.name,
             role: self.role,
             max_depth: self.max_depth,
+            first_match: self.first_match,
             max_elements: self.max_elements,
             timeout_ms: self.timeout_ms,
         };

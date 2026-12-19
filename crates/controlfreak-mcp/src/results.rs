@@ -272,6 +272,10 @@ fn text_through(text: &str, kept: &[OcrLine]) -> String {
 /// A `read_text_in_region` result bounded by lines, characters and serialized bytes. When a
 /// bound is hit, `text` and `lines` both stop at the same whole line.
 pub(super) fn read_text_result(result: OcrResult) -> CallToolResult {
+    CallToolResult::structured(read_text_metadata(result))
+}
+
+pub(super) fn read_text_metadata(result: OcrResult) -> Value {
     let OcrResult {
         target_ref,
         display,
@@ -285,7 +289,7 @@ pub(super) fn read_text_result(result: OcrResult) -> CallToolResult {
         lines.truncate(kept);
         text = text_through(&text, &lines);
     }
-    CallToolResult::structured(json!({
+    json!({
         "target_ref": target_ref,
         "display": display,
         "source_bounds": source_bounds,
@@ -294,7 +298,7 @@ pub(super) fn read_text_result(result: OcrResult) -> CallToolResult {
         "lines": lines,
         "truncated": limit.is_some(),
         "limit": limit,
-    }))
+    })
 }
 
 pub(super) fn virtual_desktop_switch_result(
@@ -542,6 +546,7 @@ pub(super) fn with_progress(
         }
     } else {
         metadata["retry_action"] = json!(false);
+        metadata["next_step"] = json!(next_step(metadata, status));
     }
     if progress.input_outcome != InputOutcome::NotStarted {
         result.is_error = Some(false);
@@ -554,6 +559,52 @@ pub(super) fn with_progress(
         .content
         .push(ContentBlock::text(metadata.to_string()));
     super::CallToolResponse::Complete(result)
+}
+
+/// A decision for the client, never authorization to replay a request. A stop or a locked
+/// desktop takes precedence even when part of the input has already been delivered.
+fn next_step(metadata: &Value, status: &str) -> &'static str {
+    let error = &metadata["error"];
+    let code = error["code"].as_str();
+    let reason = error["reason"].as_str();
+    if metadata["input"]["cleanup"] == "unknown" {
+        return "stop";
+    }
+    match (code, reason) {
+        (Some("desktop_work_stopped"), _) | (_, Some("desktop_work_stopped" | "cancelled")) => {
+            "stop"
+        }
+        (Some("control_environment_unavailable"), _)
+        | (_, Some("control_environment_unavailable")) => "wait_for_user",
+        _ if status != "not_started" => "observe_before_input",
+        (
+            _,
+            Some("target_moved" | "observation_stale" | "pointer_moved" | "pointer_not_placed"),
+        ) => "refresh_coordinates",
+        (
+            _,
+            Some(
+                "not_foreground"
+                | "foreground_changed"
+                | "foreign_destination"
+                | "destination_unidentified",
+            ),
+        ) => "inspect_foreground",
+        (_, Some("target_changed")) => "reselect_target",
+        (_, Some("own_indicator")) => "avoid_indicator",
+        (
+            Some(
+                "activation_refused"
+                | "settle_timeout"
+                | "higher_integrity_target"
+                | "target_integrity_unavailable",
+            ),
+            _,
+        )
+        | (_, Some("key_held")) => "wait_for_user",
+        (Some("invalid_argument" | "invalid_arguments"), _) => "correct_arguments",
+        _ => "inspect_error",
+    }
 }
 
 /// Whether an input tool's response says any input was sent, fully or in part.

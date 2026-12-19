@@ -19,6 +19,12 @@ secondary display at virtual origin `-1920, -200`, a crop, a button, and a text 
 at image pixel `50, 25`. Synthetic OCR and input simulate the application's state; these tests
 do not validate native capture, OCR accuracy, timing, DPI awareness, or input delivery.
 
+## Stop safely between actions
+
+[control-loop.mjs](control-loop.mjs) is a client-side example for a dedicated connection. Pass the MCP client's bound `callTool`, a freshly chosen `target`, an abort signal wired to client cancellation and stop notifications, and an array of steps with `name`, `arguments` and an effect-specific `verify(reply)`. Check that the profile lists the needed tools first. The example sequences approval and focus, halts on uncertain delivery or lost foreground, and requests release with `{}` after a confirmed acquisition. Inspect `release` for a draining session. The returned history contains desktop evidence and should stay private. On a lost transport reply, inspect session state and the desktop before making a new decision.
+
+Run `node --test examples/control-loop.test.mjs` for synthetic delivery, interruption and cleanup cases. No real input is sent.
+
 ## Observe, act, verify
 
 The first recipe observes `Ready`, captures the target, begins a bounded control session,

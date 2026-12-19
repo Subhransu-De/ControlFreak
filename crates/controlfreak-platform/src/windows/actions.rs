@@ -573,7 +573,23 @@ fn settle(
 /// Reads the approved window before input, unless `settle_ms` is 0 and nothing will be watched.
 fn settle_watch(control: &MutationControl, options: &ObservationOptions) -> Option<SettleWatch> {
     SettlePolicy::for_observation(options)?;
-    SettleWatch::begin(super::target::approved_window_bounds(control))
+    let window = super::target::approved_window_bounds(control);
+    if options.region_use == controlfreak_core::RegionUse::Crop {
+        return SettleWatch::begin(window);
+    }
+    // Recheck containment at dispatch. A failed read uses the bounded not_watched fallback.
+    let region = options.region.as_ref()?;
+    let display = super::target::display(control, &region.display_id).ok()?;
+    let bounds = super::capture::display_region_bounds(
+        &display,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+    )
+    .ok()?;
+    super::capture::check_watch_bounds(window, bounds).ok()?;
+    SettleWatch::begin(Some(bounds))
 }
 
 /// Checks the window at the requested point, then that the pointer is still on that point.

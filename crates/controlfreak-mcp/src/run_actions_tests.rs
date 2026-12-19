@@ -487,6 +487,30 @@ async fn a_held_modifier_refusal_stops_the_batch_at_its_step() {
 }
 
 #[tokio::test]
+async fn a_trailing_wait_preserves_delivered_input_on_deadline_or_failed_evidence() {
+    for (timeout, expected) in [
+        (Some(100), "partially_sent"),
+        (None, "completed_unverified"),
+    ] {
+        let wait_ms = if timeout.is_some() { 200 } else { 1 };
+        let (content, calls) = run(
+            None,
+            json!({
+                "target_ref":"target-00000000-0000-0000-0000-000000000003",
+                "timeout_ms": timeout,
+                "steps":[{"action":"press_keys","keys":["a"]},{"action":"wait","wait_ms":wait_ms}]
+            }),
+        )
+        .await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(content["status"], expected, "{content}");
+        assert_eq!(content["input"]["sent_events"], 2);
+        assert_eq!(content["next_step"], "observe_before_input");
+        assert_eq!(content["retry_action"], false);
+    }
+}
+
+#[tokio::test]
 async fn invalid_later_steps_are_refused_before_any_input() {
     for bad in [
         json!({"action": "type_text", "text": ""}),
@@ -512,6 +536,8 @@ async fn invalid_later_steps_are_refused_before_any_input() {
 async fn final_observation_limits_are_refused_before_any_input() {
     for observation in [
         json!({"settle_ms": 10_001}),
+        json!({"region_use": "settle"}),
+        json!({"region_use": "both", "settle_ms":0,"region":{"x":0,"y":0,"width":4,"height":4}}),
         json!({"max_width": 0}),
         json!({"max_width": 7_681}),
     ] {

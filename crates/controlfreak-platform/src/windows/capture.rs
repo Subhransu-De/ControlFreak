@@ -349,7 +349,9 @@ fn capture_observation_screenshot(
     options: &ObservationOptions,
 ) -> Result<DisplayScreenshot, PlatformError> {
     let max_width = Some(options.max_width.unwrap_or(MAX_ACTION_IMAGE_WIDTH));
-    if let Some(region) = &options.region {
+    if let Some(region) = &options.region
+        && options.region_use != controlfreak_core::RegionUse::Settle
+    {
         let display = find_display(&region.display_id)?;
         let bounds =
             display_region_bounds(&display, region.x, region.y, region.width, region.height)?;
@@ -1040,6 +1042,22 @@ const SETTLE_MIN_CHANGED_PIXELS: usize = 48;
 /// each read of them costs about as much as the wait itself.
 const SETTLE_MAX_PIXELS: u64 = 2_560 * 1_600;
 
+/// Region watches never extend the approved window or the full-window pixel budget.
+pub(super) fn check_watch_bounds(
+    window: Option<DisplayBounds>,
+    region: DisplayBounds,
+) -> Result<(), PlatformError> {
+    if window.and_then(|area| part_layout(area, region)).is_none()
+        || u64::from(region.width) * u64::from(region.height) > SETTLE_MAX_PIXELS
+    {
+        return Err(PlatformError::InvalidArgument {
+            argument: "observation.region".into(),
+            reason: format!("watch inside the approved window, at most {SETTLE_MAX_PIXELS} pixels"),
+        });
+    }
+    Ok(())
+}
+
 /// Watches the approved window across an input action, so the action's evidence is read once the
 /// window has visibly responded and stopped changing, instead of after a fixed pause.
 pub(super) struct SettleWatch {
@@ -1062,7 +1080,9 @@ impl SettleWatch {
         }
         let mut grabber = FrameGrabber::new(bounds).ok()?;
         timing::time("settle_capture", || grabber.grab()).ok()?;
-        let before = grabber.buffer.clone();
+        // Move the baseline into the comparison slot. The next grab overwrites every byte.
+        let bytes = grabber.buffer.len();
+        let before = std::mem::replace(&mut grabber.buffer, vec![0; bytes]);
         Some(Self { grabber, before })
     }
 
@@ -1080,7 +1100,10 @@ impl SettleWatch {
         let mut settler = Settler::new(policy);
         // The latest frame that differed from its predecessor. Swapping it with the grabber's
         // buffer keeps both buffers at full size without copying.
-        let mut held = vec![0_u8; self.before.len()];
+        // Before the first response the reference frame is the baseline. After it, the
+        // previous baseline is scratch space for the next grab, so two buffers suffice.
+        let mut held = self.before;
+        let threshold = SETTLE_MIN_CHANGED_PIXELS.min(held.len() / 4);
         loop {
             control.wait(operation, policy.poll_interval(started.elapsed()))?;
             let elapsed = started.elapsed();
@@ -1092,8 +1115,7 @@ impl SettleWatch {
             let changed = if settler.responded() {
                 changed_pixels(&held, frame, 1) > 0
             } else {
-                changed_pixels(&self.before, frame, SETTLE_MIN_CHANGED_PIXELS)
-                    >= SETTLE_MIN_CHANGED_PIXELS
+                changed_pixels(&held, frame, threshold) >= threshold
             };
             if changed {
                 std::mem::swap(&mut held, &mut self.grabber.buffer);
@@ -1111,6 +1133,11 @@ impl SettleWatch {
 fn changed_pixels(left: &[u8], right: &[u8], limit: usize) -> usize {
     if left.len() != right.len() {
         return limit;
+    }
+    // Unchanged grabs are common while waiting. Let the optimized byte comparison accept
+    // exact equality, but still ignore alpha when the raw buffers differ.
+    if left == right {
+        return 0;
     }
     left.chunks_exact(4)
         .zip(right.chunks_exact(4))
@@ -1643,6 +1670,71 @@ fn resize_rgba_area(
     target_width: u32,
     target_height: u32,
 ) -> Vec<u8> {
+    for factor in [2, 3] {
+        if target_width.checked_mul(factor) == Some(source_width)
+            && target_height.checked_mul(factor) == Some(source_height)
+        {
+            return if factor == 2 {
+                resize_integer::<2>(source, target_width, target_height)
+            } else {
+                resize_integer::<3>(source, target_width, target_height)
+            };
+        }
+    }
+    resize_weighted(
+        source,
+        source_width,
+        source_height,
+        target_width,
+        target_height,
+    )
+}
+
+// The common 1440p and 2160p to 720p paths have the same taps at every pixel. Fuse the
+// two passes without a row buffer. Preserve the general filter's rounding, including its
+// final tap correction for thirds and the six discarded bits between passes.
+fn resize_integer<const N: usize>(source: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let width = width as usize;
+    let stride = width * N * 4;
+    let weights = if N == 2 {
+        [8192, 8192, 0]
+    } else {
+        [5461, 5461, 5462]
+    };
+    let mut output = vec![0; width * height as usize * 4];
+    for (rows, row) in source
+        .chunks_exact(stride * N)
+        .zip(output.chunks_exact_mut(width * 4))
+    {
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let mut sums = [1_u32 << 21; 4];
+            for dx in 0..N {
+                let mut vertical = [0_u32; 4];
+                for (dy, weight) in weights.iter().take(N).enumerate() {
+                    let start = dy * stride + (x * N + dx) * 4;
+                    for (value, byte) in vertical.iter_mut().zip(&rows[start..start + 4]) {
+                        *value += u32::from(*byte) * weight;
+                    }
+                }
+                for (sum, value) in sums.iter_mut().zip(vertical) {
+                    *sum += (value >> 6) * weights[dx];
+                }
+            }
+            for (byte, sum) in pixel.iter_mut().zip(sums) {
+                *byte = u8::try_from(sum >> 22).unwrap_or(u8::MAX);
+            }
+        }
+    }
+    output
+}
+
+fn resize_weighted(
+    source: &[u8],
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> Vec<u8> {
     // After the vertical pass a value is at most 255 << 14; dropping 6 bits keeps the horizontal
     // products below 2^32 while retaining 8 fractional bits.
     const VERTICAL_SHIFT: u32 = 6;
@@ -1870,6 +1962,29 @@ mod benchmarks {
     /// Run with `cargo test -p controlfreak-platform --release --lib benchmarks -- --ignored --nocapture`.
     #[test]
     #[ignore = "synthetic latency benchmark; run explicitly"]
+    fn synthetic_integer_resize_latency() {
+        for (width, height) in [(2560, 1440), (3840, 2160)] {
+            let frame = synthetic_frame(width, height);
+            let general = || resize_weighted(&frame, width, height, 1280, 720);
+            let fast = || resize_rgba_area(&frame, width, height, 1280, 720);
+            assert_eq!(general(), fast());
+            let mut samples = [Vec::new(), Vec::new()];
+            for run in 0..30 {
+                for index in [run % 2, 1 - run % 2] {
+                    let start = Instant::now();
+                    std::hint::black_box(if index == 0 { general() } else { fast() });
+                    samples[index].push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let [general, fast] = samples.map(p50_p95);
+            eprintln!(
+                "{width}x{height} to 1280x720, resize only, 30 pairs, p50/p95 ms: general {general:.2?}, integer {fast:.2?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic latency benchmark; run explicitly"]
     fn synthetic_capture_pipeline_latency() {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use controlfreak_core::limits::DEFAULT_CAPTURE_WIDTH;
@@ -2062,6 +2177,27 @@ mod resize_tests {
             0, 0, 0, 255, 100, 0, 0, 255, 0, 100, 0, 255, 100, 100, 0, 255,
         ];
         assert_eq!(resize_rgba_area(&source, 2, 2, 1, 1), [50, 50, 0, 255]);
+    }
+
+    #[test]
+    fn integer_resize_matches_both_passes_byte_for_byte() {
+        for (width, height) in [(1, 1), (19, 7), (101, 83)] {
+            for factor in [2_u32, 3] {
+                let w = width * factor;
+                let h = height * factor;
+                let source: Vec<u8> = (0..w * h * 4)
+                    .map(|n| {
+                        n.wrapping_mul(2_654_435_761)
+                            .rotate_left(n % 31)
+                            .to_le_bytes()[0]
+                    })
+                    .collect();
+                assert_eq!(
+                    resize_rgba_area(&source, w, h, width, height),
+                    resize_weighted(&source, w, h, width, height),
+                );
+            }
+        }
     }
 
     #[test]
@@ -2372,6 +2508,35 @@ mod settle_tests {
                 samples[0]
             );
         }
+    }
+
+    #[test]
+    fn region_watches_stay_inside_the_target_on_negative_origin_displays() {
+        let window = DisplayBounds {
+            left: -4000,
+            top: -120,
+            width: 3840,
+            height: 2160,
+        };
+        let region = DisplayBounds {
+            left: -200,
+            top: -120,
+            width: 40,
+            height: 50,
+        };
+        assert!(check_watch_bounds(Some(window), region).is_ok());
+        assert!(
+            check_watch_bounds(
+                Some(window),
+                DisplayBounds {
+                    width: 41,
+                    ..region
+                }
+            )
+            .is_err()
+        );
+        assert!(check_watch_bounds(Some(window), window).is_err());
+        assert!(check_watch_bounds(None, region).is_err());
     }
 
     #[test]

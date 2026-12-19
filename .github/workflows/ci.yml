@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - verify/desktop-feedback
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -186,6 +187,9 @@ jobs:
             --output "$archive"
           echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+
+      - name: Test the example client against synthetic replies
+        run: node --test examples/control-loop.test.mjs
 
       - name: Validate workflows
         run: '"${RUNNER_TEMP}/actionlint"'

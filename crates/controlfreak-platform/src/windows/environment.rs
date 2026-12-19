@@ -146,7 +146,8 @@ fn input_desktop_name() -> Result<String, PlatformError> {
 }
 
 fn environment_error(operation: &str, reason: impl Into<String>) -> PlatformError {
-    PlatformError::OperationFailed {
+    PlatformError::Failed {
+        cause: controlfreak_core::FailureCause::ControlEnvironmentUnavailable,
         operation: operation.to_owned(),
         reason: format!(
             "state-changing input was refused because ControlFreak cannot verify a visible interactive desktop: {}",
@@ -156,7 +157,9 @@ fn environment_error(operation: &str, reason: impl Into<String>) -> PlatformErro
 }
 
 fn environment_api_error(api: &str, error: &impl std::fmt::Display) -> PlatformError {
-    PlatformError::Unavailable {
+    PlatformError::Failed {
+        cause: controlfreak_core::FailureCause::ControlEnvironmentUnavailable,
+        operation: api.to_owned(),
         reason: format!("could not validate the Windows input environment with {api}: {error}"),
     }
 }

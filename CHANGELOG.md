@@ -9,8 +9,14 @@ versioned section and uses that section for the corresponding GitHub Release not
 
 ## Unreleased
 
+### Added
+
+- Input actions can watch a small region for changes. `run_actions` accepts a final wait before capture, `scroll_mouse` can read text after scrolling, and `find_elements` can stop at the first match.
+- Interrupted input reports `next_step`. Desktop availability, worker queue time and helper reuse are easier to diagnose.
+
 ### Changed
 
+- Screenshots resize faster at exact 2× and 3× reductions. Waiting for a window to settle needs one fewer full-size frame buffer.
 - `controlfreak.exe` now starts normally when launched by an elevated MCP client instead of refusing startup with `elevated_operation_requires_opt_in`. Removed the `--allow-elevated` server flag and `elevated_operation_allowed` from `get_server_status` and `--print-capabilities` (`security_context`); remove `--allow-elevated` from any client config that passed it. Elevated sessions still show the red lamp and "Administrator" tab label, report elevation and integrity level, and enforce lock-screen, UAC, and target-integrity boundaries.
 - `prompts/list`, `resources/list`, `resources/templates/list` and `completion/complete` now return JSON-RPC error `-32601` (method not found) instead of an empty result. ControlFreak advertises only tools, and rmcp 3.11.0 rejects methods for capabilities a server does not advertise.
 - A `tools/call` whose `arguments` is `null` or not an object now gets JSON-RPC error `-32602` (invalid params) (rmcp 3.13.0). Before, `null` counted as no arguments. Leave `arguments` out or send `{}` instead. The error does not repeat what was sent.

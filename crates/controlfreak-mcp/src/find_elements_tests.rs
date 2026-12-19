@@ -19,6 +19,19 @@ async fn finding_elements_claims_no_session_and_its_bounds_drive_a_normal_click(
     let owned = Arc::new(AtomicBool::new(false));
     let mut harness = harness_with_backend(desktop.clone(), Arc::clone(&owned)).await;
 
+    let first = call(
+        &mut harness,
+        FIND_ELEMENTS,
+        json!({"target_ref":target, "first_match":true}),
+    )
+    .await;
+    assert_eq!(elements(&first).len(), 1);
+    assert_eq!(first["structuredContent"]["status"], "partial");
+    assert_eq!(first["structuredContent"]["counts"]["visited"], 1);
+    assert_eq!(
+        first["structuredContent"]["limits_reached"],
+        json!(["first_match"])
+    );
     let found = call(
         &mut harness,
         FIND_ELEMENTS,

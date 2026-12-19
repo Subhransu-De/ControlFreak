@@ -37,7 +37,7 @@ pub use display::{
     ActionObservation, CaptureDisplayRequest, CaptureRegionRequest, DisplayBounds, DisplayInfo,
     DisplayLayout, DisplayScreenshot, MouseButton, MouseClickRequest, MouseDragRequest,
     MouseMoveRequest, MousePosition, MouseScrollRequest, ObservationMode, ObservationOptions,
-    ObservationRegion, PointerActionResult, SettleOutcome, SettleReport, VisualBaseline,
+    ObservationRegion, PointerActionResult, RegionUse, SettleOutcome, SettleReport, VisualBaseline,
     VisualBaselineRequest, VisualChangeResult, WaitForChangeSinceRequest,
     WaitForVisualChangeRequest, scaled_dimensions,
 };

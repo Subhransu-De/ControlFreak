@@ -91,6 +91,34 @@ pub trait BackendMetadata: Send + Sync + 'static {
 
 /// Captures displays and tracks visual changes.
 pub trait DisplayBackend {
+    /// Check the observation rectangle before input, including before a batch's first step.
+    fn check_observation_region(
+        &self,
+        options: &crate::ObservationOptions,
+        _control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        options.check_region_use()?;
+        if options.region_use != crate::RegionUse::Crop {
+            return Err(PlatformError::unsupported(
+                "settle",
+                "the backend cannot watch a region",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fresh foreground evidence after a batch's trailing waits, under its existing lease.
+    fn observe_after_wait(
+        &self,
+        _options: &crate::ObservationOptions,
+        _control: &MutationControl,
+    ) -> Result<crate::ActionObservation, PlatformError> {
+        Err(PlatformError::unsupported(
+            "run_actions",
+            "the backend cannot observe after a wait",
+        ))
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
         Err(PlatformError::unsupported(
             "list_displays",

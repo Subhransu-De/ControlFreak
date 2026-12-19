@@ -664,6 +664,39 @@ impl BackendMetadata for Backend {
 }
 
 impl DisplayBackend for Backend {
+    fn check_observation_region(
+        &self,
+        options: &ObservationOptions,
+        control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        validate_observation(options)?;
+        options.check_region_use()?;
+        if let Some(region) = &options.region {
+            let display = target::display(control, &region.display_id)?;
+            let bounds = capture::display_region_bounds(
+                &display,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+            )?;
+            if options.region_use != controlfreak_core::RegionUse::Crop {
+                capture::check_watch_bounds(target::approved_window_bounds(control), bounds)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_after_wait(
+        &self,
+        options: &ObservationOptions,
+        control: &MutationControl,
+    ) -> Result<ActionObservation, PlatformError> {
+        control.check("run_actions")?;
+        ensure_interactive_input_desktop("run_actions")?;
+        observe_foreground(options, control)
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
         ensure_dpi_awareness()?;
         enumerate_displays()

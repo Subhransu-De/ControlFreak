@@ -300,6 +300,9 @@ async fn every_action_result_validates_against_tools_list_over_transport() {
         1.5
     );
     assert_eq!(content["count"], 1);
+    assert!(
+        listed_windows["result"]["_meta"]["controlfreak"]["stages_ms"]["worker_queue"].is_number()
+    );
     let actions = action_requests();
     for (mode, status) in [
         "completed",
@@ -458,6 +461,9 @@ fn validate_action_response(
         assert!(content.get("retry_action").is_none(), "{name}: {content}");
     } else {
         assert_eq!(content["retry_action"], false, "{name}: {content}");
+        if status != "not_started" {
+            assert_eq!(content["next_step"], "observe_before_input", "{content}");
+        }
     }
     assert!(content.get("effect_verification").is_none(), "{name}");
     assert_eq!(

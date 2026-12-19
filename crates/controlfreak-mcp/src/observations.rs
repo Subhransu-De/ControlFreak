@@ -181,11 +181,12 @@ pub(super) fn resolve_display(
 pub(super) fn resolve_observation(
     backend: &dyn PlatformBackend,
     options: &mut ObservationOptions,
+    control: &controlfreak_core::MutationControl,
 ) -> Result<(), PlatformError> {
     if let Some(region) = &mut options.region {
         region.display_id = resolve_display(backend, &region.display_id)?;
     }
-    Ok(())
+    backend.check_observation_region(options, control)
 }
 
 /// Maps an image pixel to the virtual-desktop pixel under its centre, the same
