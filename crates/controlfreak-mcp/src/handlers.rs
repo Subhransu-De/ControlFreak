@@ -238,6 +238,7 @@ pub(super) fn call_get_server_status(
         "operations_started": diagnostics.next_operation_id.load(Ordering::Relaxed).saturating_sub(1),
         "operations_completed": diagnostics.completed.load(Ordering::Relaxed),
         "operations_failed": diagnostics.failed.load(Ordering::Relaxed),
+        "unverified_inputs": diagnostics.unverified_inputs.load(Ordering::Relaxed),
         "recent_operations": recent_operations,
         "backend": backend.identity(),
     }))
@@ -489,7 +490,10 @@ pub(super) fn prepare_click_text(
         click_count: input.click_count,
         modifiers: input.modifiers,
         duration_ms: input.duration_ms,
-        observation: input.observation.into(),
+        observation: input
+            .observation
+            .checked()
+            .map_err(|error| refuse(&error))?,
     };
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
@@ -521,7 +525,10 @@ pub(super) fn prepare_move_mouse(
     let input = parse_input::<MoveMouseInput>(arguments)?;
     let target = input.pointer_target().map_err(|error| refuse(&error))?;
     let duration_ms = input.duration_ms;
-    let mut observation = input.observation.into();
+    let mut observation = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
         let (result, progress) = run_encoded_mutation(
@@ -566,7 +573,10 @@ pub(super) fn prepare_click_mouse(
     });
     let modifiers = input.modifiers;
     let duration_ms = input.duration_ms;
-    let mut observation = input.observation.into();
+    let mut observation = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
         let (result, progress) = run_encoded_mutation(
@@ -614,7 +624,10 @@ pub(super) fn prepare_drag_mouse(
     let button = input.button;
     let modifiers = input.modifiers;
     let duration_ms = input.duration_ms;
-    let mut observation = input.observation.into();
+    let mut observation = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
         let (result, progress) = run_encoded_mutation(
@@ -825,7 +838,10 @@ pub(super) fn prepare_press_keys(
     let action_keys = input.keys.clone();
     let request = KeyChordRequest {
         keys: input.keys,
-        observation: input.observation.into(),
+        observation: input
+            .observation
+            .checked()
+            .map_err(|error| refuse(&error))?,
     };
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
@@ -894,7 +910,10 @@ pub(super) fn prepare_type_text(
     let request = TextInputRequest {
         text: input.text,
         timeout_ms: input.timeout_ms,
-        observation: input.observation.into(),
+        observation: input
+            .observation
+            .checked()
+            .map_err(|error| refuse(&error))?,
     };
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
@@ -939,7 +958,10 @@ pub(super) fn prepare_scroll_mouse(
     let delta_x = input.delta_x;
     let delta_y = input.delta_y;
     let duration_ms = input.duration_ms;
-    let mut observation = input.observation.into();
+    let mut observation = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
         let (result, progress) = run_mutation_operation(
@@ -1047,7 +1069,10 @@ pub(super) fn prepare_run_actions(
             }));
         }
     }
-    let final_observation: ObservationOptions = input.observation.into();
+    let final_observation: ObservationOptions = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let budget = input
         .timeout_ms
         .map(|timeout_ms| Duration::from_millis(timeout_ms.into()));

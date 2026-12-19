@@ -430,6 +430,26 @@ impl ObservationInput {
         Ok(())
     }
 
+    /// Validate shape and fixed limits before a lease. Display and target bounds need a
+    /// bound target and are checked again on the worker before the first dispatch.
+    pub(super) fn checked(self) -> Result<ObservationOptions, PlatformError> {
+        self.check_limits()?;
+        let options: ObservationOptions = self.into();
+        options.check_region_use()?;
+        if let Some(region) = &options.region
+            && (region.width == 0
+                || region.height == 0
+                || region.x.checked_add(region.width).is_none()
+                || region.y.checked_add(region.height).is_none())
+        {
+            return Err(PlatformError::InvalidArgument {
+                argument: "observation.region".into(),
+                reason: "give a nonempty rectangle in display-local physical pixels".into(),
+            });
+        }
+        Ok(options)
+    }
+
     /// The options of a tool that sends no input of its own to wait on, which refuses
     /// `settle_ms` instead of ignoring it.
     pub(super) fn without_settle(self) -> Result<ObservationOptions, PlatformError> {
@@ -446,7 +466,7 @@ impl ObservationInput {
                     .to_owned(),
             });
         }
-        Ok(self.into())
+        self.checked()
     }
 }
 
@@ -721,7 +741,7 @@ impl ActOnElementInput {
             target_ref: self.target_ref,
             element_ref: self.element_ref,
             action: self.action,
-            observation: self.observation.into(),
+            observation: self.observation.checked()?,
         };
         request.validate()?;
         Ok(request)
@@ -1293,9 +1313,6 @@ impl RunActionsInput {
         }
         // The batch takes the same range as a `type_text` step, which it caps.
         controlfreak_core::validate_text_timeout(self.timeout_ms)?;
-        // Only the last step uses these options, so the backend would check them after earlier
-        // steps had already sent input.
-        self.observation.check_limits()?;
         Ok(steps)
     }
 }

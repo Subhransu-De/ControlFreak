@@ -285,6 +285,18 @@ impl<'a> Ctx<'a> {
     pub fn ok(&mut self, tool: &str, arguments: Value) -> Result<Value, Failure> {
         let result = self.call(tool, arguments)?;
         ensure!(!result.is_error, "{tool} failed: {}", result.structured);
+        // Partially sent input is an MCP success so clients do not automatically retry it.
+        // Tasks testing an interruption explicitly inspect the raw reply with call().
+        if result.structured.get("input").is_some() {
+            ensure!(
+                result.structured["status"] == "completed"
+                    && result.structured["input"]["input_outcome"] == "input_sent"
+                    && result.structured["observation_status"] == "succeeded"
+                    && result.structured["retry_action"] != false,
+                "{tool} returned incomplete input: {}",
+                result.structured
+            );
+        }
         Ok(result.structured)
     }
 

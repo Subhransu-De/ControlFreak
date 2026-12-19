@@ -448,6 +448,7 @@ After a stop, observation tools keep working: `list_displays`, `list_windows`, `
 | `not_implemented` | The backend has no implementation. |
 
 - OCR is checked by asking the OCR helper for its languages, with a 3-second deadline. The helper reads no pixels for it and stays ready for the next OCR call. The server checks once at startup, and a status call checks again when the last check is older than one minute.
+- `operations_completed` counts successful MCP replies. The separate `unverified_inputs` counter tracks responses with `partially_sent`, `unknown` or `completed_unverified` since startup. Recent operations also distinguish a `partial` control search and a `timed_out` wait from a normal completion.
 - In `recent_operations` and the matching `_meta.controlfreak` reply, `stages_ms.worker_queue` measures the wait to start on a blocking worker. `helper_cold` and `helper_warm` time exchanges with a new or reused helper. Startup has its own stage. Nested timings overlap, so use the operation's `elapsed_ms` for its total.
 - `activation` and `lamp` are started only when needed, so `ready` means the server is configured to start them, not that they ran. A failed lamp shows as `unavailable` with `indicator_failed`.
 - `ui_automation` is not started for the report either. It is `degraded` with `not_verified` until the first `find_elements` or `act_on_element` call that reaches the helper, then `ready`, or `unavailable` with `helper_failed` if that helper could not answer.

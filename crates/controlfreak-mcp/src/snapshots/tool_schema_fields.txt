@@ -85,6 +85,7 @@ get_server_status output anyOf[0].session required
 get_server_status output anyOf[0].status required
 get_server_status output anyOf[0].stop_reason
 get_server_status output anyOf[0].stop_state required
+get_server_status output anyOf[0].unverified_inputs
 get_server_status output anyOf[0].uptime_ms required
 get_server_status output anyOf[0].version required
 get_server_status output anyOf[0].windows_integrity_level required

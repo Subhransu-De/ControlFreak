@@ -1678,6 +1678,7 @@ fn server_status_output_schema() -> Arc<JsonObject> {
                 "operations_started": { "type": "integer", "minimum": 0 },
                 "operations_completed": { "type": "integer", "minimum": 0 },
                 "operations_failed": { "type": "integer", "minimum": 0 },
+                "unverified_inputs": { "type": "integer", "minimum": 0 },
                 "recent_operations": {
                     "type": "array",
                     "items": {

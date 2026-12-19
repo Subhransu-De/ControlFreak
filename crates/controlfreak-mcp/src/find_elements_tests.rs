@@ -51,6 +51,10 @@ async fn finding_elements_claims_no_session_and_its_bounds_drive_a_normal_click(
     );
     let status = call(&mut harness, GET_SERVER_STATUS, json!({})).await;
     assert_eq!(
+        status["structuredContent"]["recent_operations"][0]["status"],
+        "partial"
+    );
+    assert_eq!(
         status["structuredContent"]["session"]["approved_target_ref"],
         Value::Null
     );

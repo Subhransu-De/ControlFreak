@@ -1132,6 +1132,11 @@ async fn every_wait_tool_accepts_the_same_timeout_range() {
     let request = backend.recorded(|r| r.visual_waits[1].clone());
     assert_eq!((request.timeout_ms, request.stable_ms), (100, 100));
     assert_eq!(request.display_id, "main");
+    let status = call(&mut harness, GET_SERVER_STATUS, json!({})).await;
+    let recent = status["structuredContent"]["recent_operations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(recent.last().unwrap()["status"], "timed_out");
     harness.finish().await;
 }
 
