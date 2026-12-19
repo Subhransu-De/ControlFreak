@@ -19,6 +19,8 @@ versioned section and uses that section for the corresponding GitHub Release not
 ### Fixed
 
 - A request larger than 16 MiB now gets a JSON-RPC `-32600` (Invalid Request) error instead of no reply, when its id can be read from the start of the message (rmcp 3.12.1).
+- Results sent to clients on protocol `2026-07-28` now include `resultType: "complete"` as that version requires (rmcp 3.15.0).
+- The server now frees the stdio buffer after a large message such as a screenshot, instead of holding memory about twice the size of its largest message until it exits (rmcp 3.15.0).
 
 ## [0.3.1] - 2026-11-23
 
