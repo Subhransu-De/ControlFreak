@@ -528,6 +528,7 @@ click_text output anyOf[1].operation
 click_text output anyOf[1].retry_action required
 click_text output anyOf[1].status required
 click_text output anyOf[1].warning
+click_text output anyOf[1].warning_reason
 click_text output $defs.bounds.height required
 click_text output $defs.bounds.left required
 click_text output $defs.bounds.top required
@@ -638,6 +639,7 @@ switch_virtual_desktop output anyOf[1].operation
 switch_virtual_desktop output anyOf[1].retry_action required
 switch_virtual_desktop output anyOf[1].status required
 switch_virtual_desktop output anyOf[1].warning
+switch_virtual_desktop output anyOf[1].warning_reason
 switch_virtual_desktop output $defs.bounds.height required
 switch_virtual_desktop output $defs.bounds.left required
 switch_virtual_desktop output $defs.bounds.top required
@@ -737,6 +739,7 @@ focus_window output anyOf[1].operation
 focus_window output anyOf[1].retry_action required
 focus_window output anyOf[1].status required
 focus_window output anyOf[1].warning
+focus_window output anyOf[1].warning_reason
 focus_window output $defs.bounds.height required
 focus_window output $defs.bounds.left required
 focus_window output $defs.bounds.top required
@@ -937,6 +940,7 @@ move_mouse output anyOf[1].operation
 move_mouse output anyOf[1].retry_action required
 move_mouse output anyOf[1].status required
 move_mouse output anyOf[1].warning
+move_mouse output anyOf[1].warning_reason
 move_mouse output $defs.bounds.height required
 move_mouse output $defs.bounds.left required
 move_mouse output $defs.bounds.top required
@@ -1030,6 +1034,7 @@ click_mouse output anyOf[1].operation
 click_mouse output anyOf[1].retry_action required
 click_mouse output anyOf[1].status required
 click_mouse output anyOf[1].warning
+click_mouse output anyOf[1].warning_reason
 click_mouse output $defs.bounds.height required
 click_mouse output $defs.bounds.left required
 click_mouse output $defs.bounds.top required
@@ -1127,6 +1132,7 @@ drag_mouse output anyOf[1].operation
 drag_mouse output anyOf[1].retry_action required
 drag_mouse output anyOf[1].status required
 drag_mouse output anyOf[1].warning
+drag_mouse output anyOf[1].warning_reason
 drag_mouse output $defs.bounds.height required
 drag_mouse output $defs.bounds.left required
 drag_mouse output $defs.bounds.top required
@@ -1243,6 +1249,7 @@ scroll_mouse output anyOf[1].operation
 scroll_mouse output anyOf[1].retry_action required
 scroll_mouse output anyOf[1].status required
 scroll_mouse output anyOf[1].warning
+scroll_mouse output anyOf[1].warning_reason
 scroll_mouse output $defs.bounds.height required
 scroll_mouse output $defs.bounds.left required
 scroll_mouse output $defs.bounds.top required
@@ -1321,6 +1328,7 @@ press_keys output anyOf[1].operation
 press_keys output anyOf[1].retry_action required
 press_keys output anyOf[1].status required
 press_keys output anyOf[1].warning
+press_keys output anyOf[1].warning_reason
 press_keys output $defs.bounds.height required
 press_keys output $defs.bounds.left required
 press_keys output $defs.bounds.top required
@@ -1400,6 +1408,7 @@ type_text output anyOf[1].operation
 type_text output anyOf[1].retry_action required
 type_text output anyOf[1].status required
 type_text output anyOf[1].warning
+type_text output anyOf[1].warning_reason
 type_text output $defs.bounds.height required
 type_text output $defs.bounds.left required
 type_text output $defs.bounds.top required
@@ -1479,6 +1488,7 @@ act_on_element output anyOf[1].operation
 act_on_element output anyOf[1].retry_action required
 act_on_element output anyOf[1].status required
 act_on_element output anyOf[1].warning
+act_on_element output anyOf[1].warning_reason
 act_on_element output $defs.bounds.height required
 act_on_element output $defs.bounds.left required
 act_on_element output $defs.bounds.top required
@@ -1574,6 +1584,7 @@ run_actions output anyOf[1].operation
 run_actions output anyOf[1].retry_action required
 run_actions output anyOf[1].status required
 run_actions output anyOf[1].warning
+run_actions output anyOf[1].warning_reason
 run_actions output $defs.bounds.height required
 run_actions output $defs.bounds.left required
 run_actions output $defs.bounds.top required

@@ -254,6 +254,7 @@ pub(super) fn observe_display(
     options: &ObservationOptions,
     control: &MutationControl,
 ) -> Result<ActionObservation, PlatformError> {
+    control.check("post_action_observation")?;
     validate_max_width(options.max_width)?;
     let target_process = super::target::approved_process_id(control);
     if options.mode == ObservationMode::None {
@@ -267,7 +268,7 @@ pub(super) fn observe_display(
     let display = find_display(display_id)?;
     let foreground_window = foreground_window(target_process);
     let screenshot = if options.mode == ObservationMode::Screenshot {
-        Some(capture_observation_screenshot(display, options)?)
+        Some(capture_observation_screenshot(display, options, control)?)
     } else {
         None
     };
@@ -284,6 +285,7 @@ pub(super) fn observe_foreground(
     options: &ObservationOptions,
     control: &MutationControl,
 ) -> Result<ActionObservation, PlatformError> {
+    control.check("post_action_observation")?;
     validate_max_width(options.max_width)?;
     let target_process = super::target::approved_process_id(control);
     if options.mode == ObservationMode::None {
@@ -307,7 +309,7 @@ pub(super) fn observe_foreground(
         reason: "Windows reported no foreground window or primary display".to_owned(),
     })?;
     let screenshot = if options.mode == ObservationMode::Screenshot {
-        Some(capture_observation_screenshot(display, options)?)
+        Some(capture_observation_screenshot(display, options, control)?)
     } else {
         None
     };
@@ -347,9 +349,11 @@ fn keyboard_observation_display(
 fn capture_observation_screenshot(
     default_display: DisplayInfo,
     options: &ObservationOptions,
+    control: &MutationControl,
 ) -> Result<DisplayScreenshot, PlatformError> {
+    control.check("post_action_observation")?;
     let max_width = Some(options.max_width.unwrap_or(MAX_ACTION_IMAGE_WIDTH));
-    if let Some(region) = &options.region
+    let captured = if let Some(region) = &options.region
         && options.region_use != controlfreak_core::RegionUse::Settle
     {
         let display = find_display(&region.display_id)?;
@@ -358,7 +362,9 @@ fn capture_observation_screenshot(
         capture_display_bounds(display, bounds, max_width, options.include_cursor)
     } else {
         capture_display_image(default_display, max_width, options.include_cursor)
-    }
+    };
+    // A stop during the native read or PNG encoding takes precedence over its result.
+    control.check("post_action_observation").and(captured)
 }
 
 /// Bitmap dimensions and byte count of a 32-bit capture, refused beyond Win32 and safety limits.
@@ -2994,6 +3000,19 @@ mod keyboard_display_tests {
     const PRIMARY: &str = r"\\.\DISPLAY1";
     // Left of and above the primary display, so its origin is negative on both axes.
     const SECONDARY: &str = r"\\.\DISPLAY2";
+
+    #[test]
+    fn a_stop_before_evidence_prevents_display_and_foreground_reads() {
+        let control = MutationControl::default();
+        control.cancel();
+        let options = ObservationOptions::default();
+        for result in [
+            observe_display("missing", &options, &control),
+            observe_foreground(&options, &control),
+        ] {
+            assert_eq!(result.unwrap_err().reason_code(), Some("cancelled"));
+        }
+    }
 
     fn displays() -> Vec<DisplayInfo> {
         let display = |id: &str, left, top, is_primary| DisplayInfo {

@@ -1594,13 +1594,6 @@ fn incomplete_input_error(operation: &str, inserted: usize, requested: usize) ->
     )
 }
 
-pub(super) fn post_action_error(operation: &str, reason: String) -> PlatformError {
-    PlatformError::PostActionObservationFailed {
-        operation: operation.to_owned(),
-        reason,
-    }
-}
-
 pub(super) fn interpolate(start: i32, end: i32, step: u64, steps: u64) -> i32 {
     let start = i64::from(start);
     let distance = i64::from(end) - start;

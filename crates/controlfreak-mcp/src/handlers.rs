@@ -994,10 +994,7 @@ pub(super) fn prepare_scroll_mouse(
                     let ocr = control
                         .check("scroll_mouse")
                         .and_then(|()| backend.read_text_in_region_controlled(&request, control))
-                        .map_err(|error| PlatformError::PostActionObservationFailed {
-                            operation: "scroll_mouse".into(),
-                            reason: format!("the scroll was sent but OCR failed: {error}"),
-                        })?;
+                        .map_err(|error| error.after_input("scroll_mouse"))?;
                     action["ocr"] = super::results::read_text_metadata(ocr);
                 }
                 Ok((Encoded::new(result), action))
@@ -1246,10 +1243,7 @@ fn run_steps(
             if index + 1 == steps.len() {
                 return backend
                     .observe_after_wait(final_observation, control)
-                    .map_err(|error| PlatformError::PostActionObservationFailed {
-                        operation: "run_actions".into(),
-                        reason: error.to_string(),
-                    });
+                    .map_err(|error| error.after_input("run_actions"));
             }
             continue;
         }
@@ -1311,12 +1305,20 @@ fn run_steps(
 /// Failure to observe an intermediate step stops the batch, so only part of it was sent.
 fn incomplete_step_error(index: usize, error: PlatformError) -> PlatformError {
     match error {
-        PlatformError::PostActionObservationFailed { operation, reason } => {
-            PlatformError::OperationFailed {
-                operation: "run_actions".to_owned(),
-                reason: format!(
-                    "step {index} ({operation}) sent its input but its post-action check failed: {reason}; later steps were skipped"
-                ),
+        PlatformError::PostActionObservationFailed {
+            operation,
+            reason,
+            cause,
+        } => {
+            let reason = format!(
+                "step {index} ({operation}) sent its input but its post-action check failed: {reason}; later steps were skipped"
+            );
+            match cause {
+                Some(cause) => PlatformError::failed(cause, "run_actions", reason),
+                None => PlatformError::OperationFailed {
+                    operation: "run_actions".to_owned(),
+                    reason,
+                },
             }
         }
         other => other,

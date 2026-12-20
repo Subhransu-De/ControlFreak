@@ -28,6 +28,7 @@ impl SyntheticBackend {
         control.input_complete();
         if self.0.load(Ordering::Relaxed) == 1 {
             return Err(PlatformError::PostActionObservationFailed {
+                cause: None,
                 operation: "synthetic".into(),
                 reason: "injected capture failure".into(),
             });

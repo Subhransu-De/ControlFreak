@@ -456,13 +456,19 @@ fn image_result(encoded: Option<String>, metadata: Value) -> CallToolResult {
 
 pub(super) fn tool_error(error: &PlatformError) -> CallToolResult {
     let code = match error {
-        PlatformError::PostActionObservationFailed { operation, reason } => {
-            return CallToolResult::structured(json!({
+        PlatformError::PostActionObservationFailed {
+            operation, reason, ..
+        } => {
+            let mut value = json!({
                 "status": "completed_unverified",
                 "operation": operation,
                 "warning": reason,
                 "retry_action": false,
-            }));
+            });
+            if let Some(cause) = error.reason_code() {
+                value["warning_reason"] = json!(cause);
+            }
+            return CallToolResult::structured(value);
         }
         PlatformError::TargetInvalidated { .. } | PlatformError::TargetRefused { .. } => {
             "target_invalidated"
@@ -566,7 +572,9 @@ pub(super) fn with_progress(
 fn next_step(metadata: &Value, status: &str) -> &'static str {
     let error = &metadata["error"];
     let code = error["code"].as_str();
-    let reason = error["reason"].as_str();
+    let reason = error["reason"]
+        .as_str()
+        .or_else(|| metadata["warning_reason"].as_str());
     if metadata["input"]["cleanup"] == "unknown" {
         return "stop";
     }

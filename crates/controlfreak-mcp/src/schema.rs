@@ -1256,6 +1256,7 @@ fn error_schema(mutating: bool) -> Value {
         // that was sent while only the evidence failed has a warning instead of an error.
         properties["operation"] = json!({"type": "string"});
         properties["warning"] = json!({"type": "string"});
+        properties["warning_reason"] = json!({"type": "string"});
         properties["details"] = json!({"type": "object"});
         properties["status"] =
             json!({"enum": ["completed_unverified", "not_started", "partially_sent", "unknown"]});

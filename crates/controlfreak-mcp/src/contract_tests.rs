@@ -227,6 +227,13 @@ impl OcrBackend for ContractBackend {
         &self,
         request: &OcrRegionRequest,
     ) -> Result<controlfreak_core::OcrResult, PlatformError> {
+        if request.x == 98 {
+            return Err(PlatformError::failed(
+                controlfreak_core::FailureCause::Cancelled,
+                "read_text_in_region",
+                "synthetic interruption",
+            ));
+        }
         if request.x == 99 {
             return Err(PlatformError::Unavailable {
                 reason: "synthetic OCR failure".into(),
@@ -1160,6 +1167,17 @@ async fn scroll_and_read_delivers_bounded_ocr_or_reports_unverified_input() {
     assert_eq!(content["observation"]["screenshot"], Value::Null);
     let failed = call(&mut harness, SCROLL_MOUSE, scroll(99)).await;
     let content = &failed["structuredContent"];
+    assert_eq!(content["status"], "completed_unverified");
+    assert_eq!(content["retry_action"], false);
+    assert_eq!(content["input"]["sent_events"], 2);
+    assert_eq!(content["next_step"], "observe_before_input");
+    assert!(content.get("warning_reason").is_none());
+    let cancelled = call(&mut harness, SCROLL_MOUSE, scroll(98)).await;
+    assert_ne!(cancelled["isError"], true);
+    let content = &cancelled["structuredContent"];
+    assert!(output_schema_tests::full_validator(SCROLL_MOUSE).is_valid(content));
+    assert_eq!(content["warning_reason"], "cancelled");
+    assert_eq!(content["next_step"], "stop");
     assert_eq!(content["status"], "completed_unverified");
     assert_eq!(content["retry_action"], false);
     assert_eq!(content["input"]["sent_events"], 2);

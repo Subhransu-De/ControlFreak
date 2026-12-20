@@ -66,10 +66,7 @@ impl Scripted {
         control.dispatch_accepted(2);
         control.input_complete();
         if self.observation_fails_at == Some(index) {
-            return Err(PlatformError::PostActionObservationFailed {
-                operation: "synthetic".into(),
-                reason: "display topology changed".into(),
-            });
+            return Err(self.failure.after_input("synthetic"));
         }
         Ok(())
     }
@@ -175,6 +172,14 @@ impl BackendMetadata for Scripted {
 }
 
 impl DisplayBackend for Scripted {
+    fn observe_after_wait(
+        &self,
+        _: &ObservationOptions,
+        _: &MutationControl,
+    ) -> Result<ActionObservation, PlatformError> {
+        Err(self.failure.clone())
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
         Ok(vec![fixture_display()])
     }
@@ -483,6 +488,53 @@ async fn a_held_modifier_refusal_stops_the_batch_at_its_step() {
         };
         assert_eq!(content["status"], status, "{content}");
         assert_eq!(content["input"]["sent_events"], sent);
+    }
+}
+
+#[tokio::test]
+async fn stops_during_observation_take_precedence_without_losing_delivery() {
+    use controlfreak_core::FailureCause;
+    let key = json!({"action":"press_keys","keys":["a"]});
+    let wait = json!({"action":"wait","wait_ms":1});
+    for (cause, reason, next) in [
+        (FailureCause::Cancelled, "cancelled", "stop"),
+        (
+            FailureCause::DesktopWorkStopped,
+            "desktop_work_stopped",
+            "stop",
+        ),
+        (
+            FailureCause::ControlEnvironmentUnavailable,
+            "control_environment_unavailable",
+            "wait_for_user",
+        ),
+    ] {
+        for (steps, fail_observation, status) in [
+            (json!([key]), Some(0), "completed_unverified"),
+            (json!([key, wait]), None, "completed_unverified"),
+            (json!([key, key]), Some(0), "partially_sent"),
+        ] {
+            let (content, calls) = run_failing(
+                None,
+                PlatformError::failed(cause, "read", "synthetic observation failure"),
+                fail_observation,
+                json!({"target_ref":TARGET, "steps":steps}),
+            )
+            .await;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(content["status"], status, "{content}");
+            assert_eq!(content["next_step"], next, "{content}");
+            assert_eq!(content["input"]["sent_events"], 2);
+            assert_eq!(content["retry_action"], false);
+            if status == "partially_sent" {
+                assert_eq!(content["error"]["reason"], reason);
+                assert_eq!(content["error"]["details"]["steps"][1]["status"], "skipped");
+            } else {
+                assert_eq!(content["warning_reason"], reason);
+                assert_eq!(content["observation_status"], "failed");
+                assert!(content.get("error").is_none());
+            }
+        }
     }
 }
 

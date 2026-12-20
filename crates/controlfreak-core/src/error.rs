@@ -62,7 +62,12 @@ pub enum PlatformError {
     #[error(
         "operation '{operation}' completed, but post-action observation failed: {reason}; do not repeat the action solely because its screenshot failed"
     )]
-    PostActionObservationFailed { operation: String, reason: String },
+    PostActionObservationFailed {
+        operation: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<FailureCause>,
+    },
     #[error("platform backend is unavailable: {reason}")]
     Unavailable { reason: String },
 }
@@ -219,6 +224,21 @@ impl FailureCause {
 }
 
 impl PlatformError {
+    /// Preserve a typed stop or other failure when only the evidence is missing.
+    #[must_use]
+    pub fn after_input(&self, operation: &str) -> Self {
+        let cause = match self {
+            Self::Failed { cause, .. } => Some(*cause),
+            Self::PostActionObservationFailed { cause, .. } => *cause,
+            _ => None,
+        };
+        Self::PostActionObservationFailed {
+            operation: operation.to_owned(),
+            reason: self.to_string(),
+            cause,
+        }
+    }
+
     /// An actionable failure; see [`FailureCause`].
     pub fn failed(
         cause: FailureCause,
@@ -262,7 +282,10 @@ impl PlatformError {
         match self {
             Self::Unavailable { .. } => Some("backend_unavailable"),
             Self::OperationFailed { .. } => Some("os_call_failed"),
-            Self::Failed { cause, .. } => Some(cause.code()),
+            Self::Failed { cause, .. }
+            | Self::PostActionObservationFailed {
+                cause: Some(cause), ..
+            } => Some(cause.code()),
             Self::TargetRefused { cause, .. } => Some(cause.code()),
             Self::TargetInvalidated { .. } => Some("target_changed"),
             Self::InvalidBaseline { cause } => Some(cause.code()),
