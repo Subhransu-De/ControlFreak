@@ -54,6 +54,50 @@ test("checks evidence, foreground, batch reports and user stop before the next i
   assert.equal(calls.length, 4);
 });
 
+test("releases once when the server arms control but the opening reply is lost", async () => {
+  const calls = [];
+  const controller = new AbortController();
+  let armed = false;
+  const callTool = async ({ name, arguments: args }) => {
+    calls.push(name);
+    if (name === "begin_control_session") {
+      armed = true;
+      controller.abort();
+      throw new Error("lost opening reply");
+    }
+    assert.equal(name, "end_control_session");
+    assert.deepEqual(args, {});
+    armed = false;
+    return wrap({ status: "closed" });
+  };
+  await assert.rejects(runApprovedPlan({
+    callTool, target: "fixture", steps: [click], signal: controller.signal,
+  }), /lost opening reply/);
+  assert.deepEqual(calls, ["begin_control_session", "end_control_session"]);
+  assert.equal(armed, false);
+});
+
+test("cleans up an ambiguous opening reply but skips a refusal or pre-cancelled plan", async () => {
+  const calls = [];
+  const controller = new AbortController();
+  const run = reply => runApprovedPlan({
+    target: "fixture", steps: [click], signal: controller.signal,
+    callTool: async ({ name }) => {
+      calls.push(name);
+      return name === "end_control_session" ? wrap({ status: "not_owned" }) : reply;
+    },
+  });
+  const uncertain = await run(undefined);
+  assert.equal(uncertain.verified, false);
+  assert.equal(uncertain.release.structuredContent.status, "not_owned");
+  assert.deepEqual(calls.splice(0), ["begin_control_session", "end_control_session"]);
+  assert.equal((await run({ isError: true })).verified, false);
+  assert.deepEqual(calls.splice(0), ["begin_control_session"]);
+  controller.abort();
+  await assert.rejects(run(), { name: "AbortError" });
+  assert.deepEqual(calls, []);
+});
+
 test("never replays a lost reply and releases the session", async () => {
   const { run, calls } = fixture(() => { throw new Error("lost reply"); });
   await assert.rejects(run, /lost reply/);

@@ -42,9 +42,13 @@ export async function runApprovedPlan({ callTool, target, steps, signal }) {
     history.push({ name, reply });
     return { request, reply };
   };
-  const { reply } = await send("begin_control_session", {});
-  if (reply?.isError || reply?.structuredContent?.status !== "armed") return result;
+  signal.throwIfAborted();
+  // A missing reply can still mean the server armed this dedicated connection.
+  let refused = false;
   try {
+    const { reply } = await send("begin_control_session", {});
+    refused = reply?.isError === true;
+    if (refused || reply?.structuredContent?.status !== "armed") return result;
     if (reply.structuredContent.session?.approved_target_ref !== target) return result;
     const focus = await send("focus_window", { observation: { mode: "metadata" } });
     if (signal.aborted || !delivered(focus.reply, focus.request)) return result;
@@ -57,6 +61,6 @@ export async function runApprovedPlan({ callTool, target, steps, signal }) {
     return result;
   } finally {
     // Cleanup is allowed after a stop. Never send more input or reopen admission here.
-    result.release = await callTool({ name: "end_control_session", arguments: {} });
+    if (!refused) result.release = await callTool({ name: "end_control_session", arguments: {} });
   }
 }
