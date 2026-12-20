@@ -155,8 +155,8 @@ use desktop::{
 };
 use environment::ensure_interactive_input_desktop;
 use input::{
-    move_cursor, post_action_error, send_click, send_drag_press, send_drag_release, send_key_chord,
-    send_scroll, send_unicode_text, validate_click_request, validate_key_chord, validate_modifiers,
+    move_cursor, send_click, send_drag_press, send_drag_release, send_key_chord, send_scroll,
+    send_unicode_text, validate_click_request, validate_key_chord, validate_modifiers,
 };
 
 use windows::{
@@ -664,6 +664,39 @@ impl BackendMetadata for Backend {
 }
 
 impl DisplayBackend for Backend {
+    fn check_observation_region(
+        &self,
+        options: &ObservationOptions,
+        control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        validate_observation(options)?;
+        options.check_region_use()?;
+        if let Some(region) = &options.region {
+            let display = target::display(control, &region.display_id)?;
+            let bounds = capture::display_region_bounds(
+                &display,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+            )?;
+            if options.region_use != controlfreak_core::RegionUse::Crop {
+                capture::check_watch_bounds(target::approved_window_bounds(control), bounds)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_after_wait(
+        &self,
+        options: &ObservationOptions,
+        control: &MutationControl,
+    ) -> Result<ActionObservation, PlatformError> {
+        control.check("run_actions")?;
+        ensure_interactive_input_desktop("run_actions")?;
+        observe_foreground(options, control)
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
         ensure_dpi_awareness()?;
         enumerate_displays()
@@ -1188,7 +1221,7 @@ impl WindowBackend for Backend {
         // starting desktop is still current is read through the window that was in front on it.
         let before_left = desktop::start_desktop_left(&manager, before_window, before);
         let observation = observe_foreground(&request.observation, control)
-            .map_err(|error| post_action_error("switch_virtual_desktop", error.to_string()))?;
+            .map_err(|error| error.after_input("switch_virtual_desktop"))?;
         // A missing reading the check above cannot settle leaves the transition unknown; the
         // input is still reported as sent.
         Ok(desktop::desktop_switch_result(
@@ -1253,10 +1286,9 @@ impl WindowBackend for Backend {
         control.input_complete();
         target::evidence(control);
 
-        let focused = window_info(hwnd)
-            .map_err(|error| post_action_error("focus_window", error.to_string()))?;
+        let focused = window_info(hwnd).map_err(|error| error.after_input("focus_window"))?;
         let observation = observe_display(&focused.display_id, &request.observation, control)
-            .map_err(|error| post_action_error("focus_window", error.to_string()))?;
+            .map_err(|error| error.after_input("focus_window"))?;
         Ok(WindowFocusResult {
             attempts,
             elapsed_ms,

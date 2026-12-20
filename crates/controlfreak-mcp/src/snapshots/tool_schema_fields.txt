@@ -85,6 +85,7 @@ get_server_status output anyOf[0].session required
 get_server_status output anyOf[0].status required
 get_server_status output anyOf[0].stop_reason
 get_server_status output anyOf[0].stop_state required
+get_server_status output anyOf[0].unverified_inputs
 get_server_status output anyOf[0].uptime_ms required
 get_server_status output anyOf[0].version required
 get_server_status output anyOf[0].windows_integrity_level required
@@ -485,6 +486,7 @@ click_text input observation.region.height required
 click_text input observation.region.width required
 click_text input observation.region.x required
 click_text input observation.region.y required
+click_text input observation.region_use
 click_text input observation.settle_ms
 click_text input query required
 click_text input target_ref required
@@ -520,11 +522,13 @@ click_text output anyOf[1].error.message required
 click_text output anyOf[1].error.reason
 click_text output anyOf[1].error.retryable
 click_text output anyOf[1].input required
+click_text output anyOf[1].next_step
 click_text output anyOf[1].observation_status required
 click_text output anyOf[1].operation
 click_text output anyOf[1].retry_action required
 click_text output anyOf[1].status required
 click_text output anyOf[1].warning
+click_text output anyOf[1].warning_reason
 click_text output $defs.bounds.height required
 click_text output $defs.bounds.left required
 click_text output $defs.bounds.top required
@@ -629,11 +633,13 @@ switch_virtual_desktop output anyOf[1].error.message required
 switch_virtual_desktop output anyOf[1].error.reason
 switch_virtual_desktop output anyOf[1].error.retryable
 switch_virtual_desktop output anyOf[1].input required
+switch_virtual_desktop output anyOf[1].next_step
 switch_virtual_desktop output anyOf[1].observation_status required
 switch_virtual_desktop output anyOf[1].operation
 switch_virtual_desktop output anyOf[1].retry_action required
 switch_virtual_desktop output anyOf[1].status required
 switch_virtual_desktop output anyOf[1].warning
+switch_virtual_desktop output anyOf[1].warning_reason
 switch_virtual_desktop output $defs.bounds.height required
 switch_virtual_desktop output $defs.bounds.left required
 switch_virtual_desktop output $defs.bounds.top required
@@ -727,11 +733,13 @@ focus_window output anyOf[1].error.message required
 focus_window output anyOf[1].error.reason
 focus_window output anyOf[1].error.retryable
 focus_window output anyOf[1].input required
+focus_window output anyOf[1].next_step
 focus_window output anyOf[1].observation_status required
 focus_window output anyOf[1].operation
 focus_window output anyOf[1].retry_action required
 focus_window output anyOf[1].status required
 focus_window output anyOf[1].warning
+focus_window output anyOf[1].warning_reason
 focus_window output $defs.bounds.height required
 focus_window output $defs.bounds.left required
 focus_window output $defs.bounds.top required
@@ -806,6 +814,7 @@ capture_window output $defs.window_screenshot.mime_type required
 capture_window output $defs.window_screenshot.observation_id
 capture_window output $defs.window_screenshot.source_bounds required
 capture_window output $defs.window_screenshot.window required
+find_elements input first_match default=false
 find_elements input max_depth default=32
 find_elements input max_elements default=100
 find_elements input name
@@ -890,6 +899,7 @@ move_mouse input observation.region.height required
 move_mouse input observation.region.width required
 move_mouse input observation.region.x required
 move_mouse input observation.region.y required
+move_mouse input observation.region_use
 move_mouse input observation.settle_ms
 move_mouse input observation_id
 move_mouse input target_ref required
@@ -924,11 +934,13 @@ move_mouse output anyOf[1].error.message required
 move_mouse output anyOf[1].error.reason
 move_mouse output anyOf[1].error.retryable
 move_mouse output anyOf[1].input required
+move_mouse output anyOf[1].next_step
 move_mouse output anyOf[1].observation_status required
 move_mouse output anyOf[1].operation
 move_mouse output anyOf[1].retry_action required
 move_mouse output anyOf[1].status required
 move_mouse output anyOf[1].warning
+move_mouse output anyOf[1].warning_reason
 move_mouse output $defs.bounds.height required
 move_mouse output $defs.bounds.left required
 move_mouse output $defs.bounds.top required
@@ -981,6 +993,7 @@ click_mouse input observation.region.height required
 click_mouse input observation.region.width required
 click_mouse input observation.region.x required
 click_mouse input observation.region.y required
+click_mouse input observation.region_use
 click_mouse input observation.settle_ms
 click_mouse input observation_id
 click_mouse input target_ref required
@@ -1015,11 +1028,13 @@ click_mouse output anyOf[1].error.message required
 click_mouse output anyOf[1].error.reason
 click_mouse output anyOf[1].error.retryable
 click_mouse output anyOf[1].input required
+click_mouse output anyOf[1].next_step
 click_mouse output anyOf[1].observation_status required
 click_mouse output anyOf[1].operation
 click_mouse output anyOf[1].retry_action required
 click_mouse output anyOf[1].status required
 click_mouse output anyOf[1].warning
+click_mouse output anyOf[1].warning_reason
 click_mouse output $defs.bounds.height required
 click_mouse output $defs.bounds.left required
 click_mouse output $defs.bounds.top required
@@ -1073,6 +1088,7 @@ drag_mouse input observation.region.height required
 drag_mouse input observation.region.width required
 drag_mouse input observation.region.x required
 drag_mouse input observation.region.y required
+drag_mouse input observation.region_use
 drag_mouse input observation.settle_ms
 drag_mouse input observation_id
 drag_mouse input start_display_id
@@ -1110,11 +1126,13 @@ drag_mouse output anyOf[1].error.message required
 drag_mouse output anyOf[1].error.reason
 drag_mouse output anyOf[1].error.retryable
 drag_mouse output anyOf[1].input required
+drag_mouse output anyOf[1].next_step
 drag_mouse output anyOf[1].observation_status required
 drag_mouse output anyOf[1].operation
 drag_mouse output anyOf[1].retry_action required
 drag_mouse output anyOf[1].status required
 drag_mouse output anyOf[1].warning
+drag_mouse output anyOf[1].warning_reason
 drag_mouse output $defs.bounds.height required
 drag_mouse output $defs.bounds.left required
 drag_mouse output $defs.bounds.top required
@@ -1166,12 +1184,37 @@ scroll_mouse input observation.region.height required
 scroll_mouse input observation.region.width required
 scroll_mouse input observation.region.x required
 scroll_mouse input observation.region.y required
+scroll_mouse input observation.region_use
 scroll_mouse input observation.settle_ms
 scroll_mouse input observation_id
+scroll_mouse input read_text default=false
 scroll_mouse input target_ref required
 scroll_mouse input x
 scroll_mouse input y
 scroll_mouse output anyOf[0].action required
+scroll_mouse output anyOf[0].action.delta_x required
+scroll_mouse output anyOf[0].action.delta_y required
+scroll_mouse output anyOf[0].action.kind required
+scroll_mouse output anyOf[0].action.ocr
+scroll_mouse output anyOf[0].action.ocr.display required
+scroll_mouse output anyOf[0].action.ocr.language required
+scroll_mouse output anyOf[0].action.ocr.limit required
+scroll_mouse output anyOf[0].action.ocr.lines required
+scroll_mouse output anyOf[0].action.ocr.lines[].height required
+scroll_mouse output anyOf[0].action.ocr.lines[].text required
+scroll_mouse output anyOf[0].action.ocr.lines[].width required
+scroll_mouse output anyOf[0].action.ocr.lines[].words required
+scroll_mouse output anyOf[0].action.ocr.lines[].words[].height required
+scroll_mouse output anyOf[0].action.ocr.lines[].words[].text required
+scroll_mouse output anyOf[0].action.ocr.lines[].words[].width required
+scroll_mouse output anyOf[0].action.ocr.lines[].words[].x required
+scroll_mouse output anyOf[0].action.ocr.lines[].words[].y required
+scroll_mouse output anyOf[0].action.ocr.lines[].x required
+scroll_mouse output anyOf[0].action.ocr.lines[].y required
+scroll_mouse output anyOf[0].action.ocr.source_bounds required
+scroll_mouse output anyOf[0].action.ocr.target_ref
+scroll_mouse output anyOf[0].action.ocr.text required
+scroll_mouse output anyOf[0].action.ocr.truncated required
 scroll_mouse output anyOf[0].input required
 scroll_mouse output anyOf[0].input.input_outcome
 scroll_mouse output anyOf[0].observation required
@@ -1200,11 +1243,13 @@ scroll_mouse output anyOf[1].error.message required
 scroll_mouse output anyOf[1].error.reason
 scroll_mouse output anyOf[1].error.retryable
 scroll_mouse output anyOf[1].input required
+scroll_mouse output anyOf[1].next_step
 scroll_mouse output anyOf[1].observation_status required
 scroll_mouse output anyOf[1].operation
 scroll_mouse output anyOf[1].retry_action required
 scroll_mouse output anyOf[1].status required
 scroll_mouse output anyOf[1].warning
+scroll_mouse output anyOf[1].warning_reason
 scroll_mouse output $defs.bounds.height required
 scroll_mouse output $defs.bounds.left required
 scroll_mouse output $defs.bounds.top required
@@ -1251,6 +1296,7 @@ press_keys input observation.region.height required
 press_keys input observation.region.width required
 press_keys input observation.region.x required
 press_keys input observation.region.y required
+press_keys input observation.region_use
 press_keys input observation.settle_ms
 press_keys input target_ref required
 press_keys output anyOf[0].action required
@@ -1276,11 +1322,13 @@ press_keys output anyOf[1].error.message required
 press_keys output anyOf[1].error.reason
 press_keys output anyOf[1].error.retryable
 press_keys output anyOf[1].input required
+press_keys output anyOf[1].next_step
 press_keys output anyOf[1].observation_status required
 press_keys output anyOf[1].operation
 press_keys output anyOf[1].retry_action required
 press_keys output anyOf[1].status required
 press_keys output anyOf[1].warning
+press_keys output anyOf[1].warning_reason
 press_keys output $defs.bounds.height required
 press_keys output $defs.bounds.left required
 press_keys output $defs.bounds.top required
@@ -1326,6 +1374,7 @@ type_text input observation.region.height required
 type_text input observation.region.width required
 type_text input observation.region.x required
 type_text input observation.region.y required
+type_text input observation.region_use
 type_text input observation.settle_ms
 type_text input target_ref required
 type_text input text required
@@ -1353,11 +1402,13 @@ type_text output anyOf[1].error.message required
 type_text output anyOf[1].error.reason
 type_text output anyOf[1].error.retryable
 type_text output anyOf[1].input required
+type_text output anyOf[1].next_step
 type_text output anyOf[1].observation_status required
 type_text output anyOf[1].operation
 type_text output anyOf[1].retry_action required
 type_text output anyOf[1].status required
 type_text output anyOf[1].warning
+type_text output anyOf[1].warning_reason
 type_text output $defs.bounds.height required
 type_text output $defs.bounds.left required
 type_text output $defs.bounds.top required
@@ -1405,6 +1456,7 @@ act_on_element input observation.region.height required
 act_on_element input observation.region.width required
 act_on_element input observation.region.x required
 act_on_element input observation.region.y required
+act_on_element input observation.region_use
 act_on_element input observation.settle_ms
 act_on_element input target_ref required
 act_on_element output anyOf[0].action required
@@ -1430,11 +1482,13 @@ act_on_element output anyOf[1].error.message required
 act_on_element output anyOf[1].error.reason
 act_on_element output anyOf[1].error.retryable
 act_on_element output anyOf[1].input required
+act_on_element output anyOf[1].next_step
 act_on_element output anyOf[1].observation_status required
 act_on_element output anyOf[1].operation
 act_on_element output anyOf[1].retry_action required
 act_on_element output anyOf[1].status required
 act_on_element output anyOf[1].warning
+act_on_element output anyOf[1].warning_reason
 act_on_element output $defs.bounds.height required
 act_on_element output $defs.bounds.left required
 act_on_element output $defs.bounds.top required
@@ -1480,6 +1534,7 @@ run_actions input observation.region.height required
 run_actions input observation.region.width required
 run_actions input observation.region.x required
 run_actions input observation.region.y required
+run_actions input observation.region_use
 run_actions input observation.settle_ms
 run_actions input steps required
 run_actions input steps[].action required
@@ -1523,11 +1578,13 @@ run_actions output anyOf[1].error.message required
 run_actions output anyOf[1].error.reason
 run_actions output anyOf[1].error.retryable
 run_actions output anyOf[1].input required
+run_actions output anyOf[1].next_step
 run_actions output anyOf[1].observation_status required
 run_actions output anyOf[1].operation
 run_actions output anyOf[1].retry_action required
 run_actions output anyOf[1].status required
 run_actions output anyOf[1].warning
+run_actions output anyOf[1].warning_reason
 run_actions output $defs.bounds.height required
 run_actions output $defs.bounds.left required
 run_actions output $defs.bounds.top required

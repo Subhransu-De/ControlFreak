@@ -89,6 +89,14 @@ pub(super) fn tools_for(profile: &Profile) -> Vec<Tool> {
         .specs()
         .map(|spec| {
             let mut tool = build_tool(spec);
+            if spec.name == super::SCROLL_MOUSE
+                && !profile.serves_tool(super::READ_TEXT_IN_REGION)
+                && let Some(properties) = Arc::make_mut(&mut tool.input_schema)
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+            {
+                properties.remove("read_text");
+            }
             if let Some(schema) = tool.output_schema.as_mut() {
                 *schema = Arc::new(compact_output_schema(schema));
             }
@@ -446,7 +454,7 @@ pub(super) fn focus_window() -> Contract {
     add_window_id(&mut properties);
     add_observation(&mut properties);
     contract(
-        "Bring the session's approved window to the foreground, restoring it if minimized, and verify it. Call it right after begin_control_session, and again whenever a window from another process took the foreground. It never sends keys or clicks to get focus: if Windows refuses, ask the user to click the window. window_id (or its alias target_ref) is the approved window or, inside a session, a dialog of the same application.",
+        "Restore and verify foreground after begin_control_session. Use window_id or target_ref for the approved window or its dialog. Set timeout_ms here, omit observation.settle_ms. If Windows refuses, ask the user to click the window.",
         object_schema(properties, &[]),
         action_output_schema(false),
     )
@@ -480,6 +488,7 @@ pub(super) fn find_elements() -> Contract {
         "name".into(),
         json!({ "type": "string", "minLength": 1, "description": "Substring, any case." }),
     );
+    properties.insert("first_match".into(), json!({"type":"boolean","default":false,"description":"Stop at one hit. Does not establish uniqueness."}));
     // A refusal lists the roles and the name limit; in the schema they would cost every
     // tools/list 600 bytes.
     properties.insert("role".into(), json!({ "type": "string" }));
@@ -496,7 +505,7 @@ pub(super) fn find_elements() -> Contract {
         json!({ "type": "integer", "minimum": MIN_ELEMENT_TIMEOUT_MS, "maximum": MAX_ELEMENT_TIMEOUT_MS, "default": DEFAULT_ELEMENT_TIMEOUT_MS }),
     );
     contract(
-        "Read-only, no session: one window's UI Automation controls with role, name, state, patterns and display-local bounds; act with act_on_element, or click inside bounds with click_mouse. Values are never read. status=partial: see limits_reached.",
+        "Read-only UI Automation tree for target_ref. Up to 500 controls with role, name, state, patterns and display-local bounds. No values. A partial search cannot prove absence. Narrow with within or increase max_depth when depth-limited.",
         object_schema(properties, &[]),
         output_schema(vec![find_elements_output_schema()], false),
     )
@@ -547,7 +556,7 @@ fn find_elements_output_schema() -> Value {
             "status": { "type": "string", "enum": ["complete", "partial"] },
             "truncated": { "type": "boolean" },
             "limits_reached": { "type": "array", "items": { "type": "string",
-                "enum": ["max_depth", "max_elements", "node_limit", "timeout", "response_bytes"] } },
+                "enum": ["max_depth", "max_elements", "first_match", "node_limit", "timeout", "response_bytes"] } },
             "counts": {
                 "type": "object",
                 "properties": {
@@ -669,6 +678,10 @@ pub(super) fn drag_mouse() -> Contract {
 
 pub(super) fn scroll_mouse() -> Contract {
     let mut properties = pointer_properties();
+    properties.insert("read_text".into(), json!({
+        "type":"boolean","default":false,
+        "description":"After scrolling, OCR observation.region in the default language into action.ocr. Use mode metadata to skip the image."
+    }));
     properties.insert(
         "delta_x".to_owned(),
         json!({
@@ -690,7 +703,20 @@ pub(super) fn scroll_mouse() -> Contract {
     contract(
         "Move to a point on the approved window, then scroll. Needs the window in the foreground. Give x and y (display_id defaults to primary) or observation_id with image_x and image_y. delta_x scrolls right when positive.",
         object_schema(properties, &["delta_y"]),
-        action_output_schema(true),
+        action_output_schema_with(
+            true,
+            &json!({
+                "type":"object",
+                "properties":{
+                    "kind":{"const":"scroll"},
+                    "delta_x":{"type":"integer"},
+                    "delta_y":{"type":"integer"},
+                    "ocr":read_text_success()
+                },
+                "required":["kind","delta_x","delta_y"],
+                "additionalProperties":false
+            }),
+        ),
     )
 }
 
@@ -814,7 +840,7 @@ pub(super) fn run_actions() -> Contract {
     );
     add_action_observation(&mut properties);
     contract(
-        "Run up to 16 click, scroll, type_text, press_keys and wait steps in order on the approved window, with one final screenshot. Needs the window in the foreground. Every step is checked before the first runs. The batch stops at the first failure and reports each step as completed, failed or skipped. Each step waits up to 0.5 s for the window to settle and reports how that ended; a wait step pauses up to 5 s for slower loads and cannot be the last step. Use it for a known sequence such as filling a form, and observe between steps when the next one depends on the result.",
+        "Run 1–16 known steps on the approved foreground window. Include input, e.g. [{\"action\":\"press_keys\",\"keys\":[\"enter\"]},{\"action\":\"wait\",\"wait_ms\":250}]. Waits (5 s each, 15 s total) delay the final screenshot. Validates all steps first. Stops on failure and reports completed, failed or skipped. Never replay a partial batch.",
         object_schema(properties, &["steps"]),
         action_output_schema(false),
     )
@@ -833,7 +859,7 @@ pub(super) fn type_text() -> Contract {
     properties.insert("timeout_ms".to_owned(), text_timeout_property());
     add_action_observation(&mut properties);
     contract(
-        "Type Unicode text into the approved window without the clipboard. Needs the window in the foreground and revalidates it before every character. Characters go one at a time, each after the application answers, so long text takes a while and a busy application slows it further. Use press_keys for shortcuts and special keys.",
+        "Type Unicode into the approved foreground window. Each UTF-16 unit needs at least 10 ms plus two app responses and target checks. Allow extra time for busy apps. Verify partial text before continuing. Use press_keys for shortcuts.",
         object_schema(properties, &["text"]),
         action_output_schema(false),
     )
@@ -934,6 +960,10 @@ fn add_observation(properties: &mut JsonObject) {
 /// The observation of an input action, which also bounds the wait for the window to settle.
 fn add_action_observation(properties: &mut JsonObject) {
     add_observation(properties);
+    properties["observation"]["properties"]["region_use"] = json!({
+        "enum": ["crop", "settle", "both"],
+        "description": "Use region for image crop (default), settling inside target, or both."
+    });
     properties["observation"]["properties"]["settle_ms"] = json!({
         "type": "integer",
         "minimum": 0,
@@ -1226,12 +1256,14 @@ fn error_schema(mutating: bool) -> Value {
         // that was sent while only the evidence failed has a warning instead of an error.
         properties["operation"] = json!({"type": "string"});
         properties["warning"] = json!({"type": "string"});
+        properties["warning_reason"] = json!({"type": "string"});
         properties["details"] = json!({"type": "object"});
         properties["status"] =
             json!({"enum": ["completed_unverified", "not_started", "partially_sent", "unknown"]});
         properties["input"] = def_ref("input");
         properties["observation_status"] = json!({"enum": ["failed", "not_attempted"]});
         properties["retry_action"] = json!({"const": false});
+        properties["next_step"] = json!({"type":"string"});
         return json!({
             "type": "object",
             "properties": properties,
@@ -1647,6 +1679,7 @@ fn server_status_output_schema() -> Arc<JsonObject> {
                 "operations_started": { "type": "integer", "minimum": 0 },
                 "operations_completed": { "type": "integer", "minimum": 0 },
                 "operations_failed": { "type": "integer", "minimum": 0 },
+                "unverified_inputs": { "type": "integer", "minimum": 0 },
                 "recent_operations": {
                     "type": "array",
                     "items": {
@@ -1738,29 +1771,30 @@ fn text_box_schema(extra: Value, extra_required: &[&str]) -> Value {
 }
 
 fn read_text_output_schema() -> Arc<JsonObject> {
+    output_schema(vec![read_text_success()], false)
+}
+
+fn read_text_success() -> Value {
     let word = text_box_schema(json!({}), &[]);
     let line = text_box_schema(
         json!({"words": {"type": "array", "items": word}}),
         &["words"],
     );
-    output_schema(
-        vec![json!({
-            "type": "object",
-            "properties": {
-                "target_ref": { "type": ["string", "null"] },
-                "display": def_ref("display"),
-                "source_bounds": def_ref("bounds"),
-                "language": { "type": "string" },
-                "text": { "type": "string" },
-                "lines": { "type": "array", "items": line },
-                "truncated": { "type": "boolean" },
-                "limit": { "enum": ["lines", "characters", "bytes", null] }
-            },
-            "required": ["display", "source_bounds", "language", "text", "lines", "truncated", "limit"],
-            "additionalProperties": false
-        })],
-        false,
-    )
+    json!({
+        "type": "object",
+        "properties": {
+            "target_ref": { "type": ["string", "null"] },
+            "display": def_ref("display"),
+            "source_bounds": def_ref("bounds"),
+            "language": { "type": "string" },
+            "text": { "type": "string" },
+            "lines": { "type": "array", "items": line },
+            "truncated": { "type": "boolean" },
+            "limit": { "enum": ["lines", "characters", "bytes", null] }
+        },
+        "required": ["display", "source_bounds", "language", "text", "lines", "truncated", "limit"],
+        "additionalProperties": false
+    })
 }
 
 /// Fields shared by `find_text_on_screen` and `wait_for_text` discovery passes.

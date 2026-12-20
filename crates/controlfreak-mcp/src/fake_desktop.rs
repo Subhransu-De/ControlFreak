@@ -708,14 +708,32 @@ impl AccessibilityBackend for FakeDesktop {
                     .as_ref()
                     .is_none_or(|name| candidate.name.to_lowercase().contains(&name.to_lowercase()))
         })
-        .take(usize::try_from(request.max_elements).unwrap_or(usize::MAX))
-        .collect();
+        .take(if request.first_match {
+            1
+        } else {
+            usize::try_from(request.max_elements).unwrap_or(usize::MAX)
+        })
+        .collect::<Vec<_>>();
+        let early = request.first_match && !elements.is_empty();
+        let limits_reached = if early {
+            vec![controlfreak_core::ElementQueryLimit::FirstMatch]
+        } else {
+            Vec::new()
+        };
         Ok(FindElementsResult {
-            status: ElementQueryStatus::Complete,
-            truncated: false,
-            limits_reached: Vec::new(),
+            status: if early {
+                ElementQueryStatus::Partial
+            } else {
+                ElementQueryStatus::Complete
+            },
+            truncated: early,
+            limits_reached,
             counts: ElementQueryCounts {
-                visited: 2,
+                visited: if early && elements[0].depth == 0 {
+                    1
+                } else {
+                    2
+                },
                 ..ElementQueryCounts::default()
             },
             elements,

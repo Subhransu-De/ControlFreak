@@ -21,6 +21,10 @@ pub(crate) fn suite() -> Suite {
         tasks: vec![
             task("focus-window", focus_window).scene("single"),
             task("click-pixel-and-button", click_pixel_and_button).scene("single"),
+            task("observe-after-last-wait", observe_after_last_wait).scene("single"),
+            task("read-after-scroll", read_after_scroll)
+                .scene("single")
+                .requires(&[Capability::Ocr]),
             task("click-outside-pointer-clip", click_outside_pointer_clip).scene("clipped"),
             task("type-unicode-enter-tab", type_unicode).scene("single"),
             task("type-into-busy-app", type_into_busy_app).scene("busy-app"),
@@ -142,6 +146,75 @@ fn focus_window(cx: &mut Ctx<'_>) -> Result<(), Failure> {
     cx.end()
 }
 
+/// The batch sends text once, watches the edit surface, then reads a fresh crop after the wait.
+fn observe_after_last_wait(cx: &mut Ctx<'_>) -> Result<(), Failure> {
+    let id = control(cx, "app")?;
+    let [left, top, right, bottom] = cx
+        .window("app")?
+        .regions
+        .get("edit")
+        .ok_or_else(|| Failure::host("no edit region"))?;
+    let region = json!({"x":left,"y":top,"width":right-left,"height":bottom-top});
+    let result = cx.ok(
+        "run_actions",
+        json!({
+            "target_ref":id,
+            "steps":[{"action":"type_text","text":"Evidence"},{"action":"wait","wait_ms":50}],
+            "observation":{"region_use":"both","region":region}
+        }),
+    )?;
+    let before_wait = &result["action"]["steps"][0]["settle"]["outcome"];
+    ensure!(
+        before_wait.is_string() && before_wait != "not_watched",
+        "missing region watch: {result}"
+    );
+    ensure!(
+        result["action"]["steps"][1]["status"] == "completed",
+        "{result}"
+    );
+    let crop = &result["observation"]["screenshot"]["source_bounds"];
+    ensure!(
+        crop["left"] == left
+            && crop["top"] == top
+            && crop["width"] == right - left
+            && crop["height"] == bottom - top,
+        "wrong crop: {result}"
+    );
+    let delivered = cx.expect("app", "the batch text", |e| events::typed(e) == "Evidence")?;
+    ensure_typed(&delivered, "Evidence")?;
+    cx.end()
+}
+
+/// A wheel event over the fixture leaves its stationary label readable without sending a PNG.
+fn read_after_scroll(cx: &mut Ctx<'_>) -> Result<(), Failure> {
+    let id = control(cx, "app")?;
+    let [left, top, right, bottom] = cx
+        .window("app")?
+        .regions
+        .get("label")
+        .ok_or_else(|| Failure::host("no label region"))?;
+    let edit = cx.center("app", "edit")?;
+    let result = cx.ok(
+        "scroll_mouse",
+        json!({
+            "target_ref":id,"x":edit.0,"y":edit.1,"delta_y":-120,"read_text":true,
+            "observation":{"mode":"metadata","region_use":"settle",
+                "region":{"x":left,"y":top,"width":right-left,"height":bottom-top}}
+        }),
+    )?;
+    ensure!(
+        result["action"]["ocr"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Banana")),
+        "did not receive the fixture label: {result}"
+    );
+    ensure!(
+        result["observation"]["screenshot"].is_null(),
+        "unexpected screenshot: {result}"
+    );
+    cx.end()
+}
+
 fn click_pixel_and_button(cx: &mut Ctx<'_>) -> Result<(), Failure> {
     let id = control(cx, "app")?;
     let edit = cx.center("app", "edit")?;
@@ -184,6 +257,17 @@ fn find_elements_of_the_window(cx: &mut Ctx<'_>) -> Result<(), Failure> {
         json!({"target_ref": id, "max_elements": 50}),
     )?;
     ensure!(all["status"] == "complete", "{all}");
+    let first = cx.ok(
+        "find_elements",
+        json!({"target_ref":id, "first_match":true}),
+    )?;
+    ensure!(
+        first["status"] == "partial"
+            && first["limits_reached"] == json!(["first_match"])
+            && first["counts"]["visited"] == 1
+            && first["elements"][0]["depth"] == 0,
+        "{first}"
+    );
     let elements = all["elements"]
         .as_array()
         .ok_or_else(|| Failure::assertion(format!("no elements: {all}")))?;
@@ -388,6 +472,8 @@ fn click_outside_pointer_clip(cx: &mut Ctx<'_>) -> Result<(), Failure> {
     )?;
     ensure!(
         refused.structured["status"] == "partially_sent"
+            && refused.structured["next_step"] == "observe_before_input"
+            && refused.structured["retry_action"] == false
             && refused.error_code() == Some("platform_operation_failed")
             && refused.error_reason() == Some("pointer_not_placed")
             && refused.structured["error"]["retryable"] == false

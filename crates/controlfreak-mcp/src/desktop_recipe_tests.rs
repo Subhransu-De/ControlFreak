@@ -117,6 +117,10 @@ async fn a_foreign_foreground_is_refused_and_focus_window_recovers_the_session()
     // The agent can tell this recoverable refusal from a fatal change without reading prose.
     let error = &refused["structuredContent"]["error"];
     assert_eq!(error["reason"], "not_foreground", "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["next_step"],
+        "inspect_foreground"
+    );
     assert_eq!(error["retryable"], true, "{refused}");
     assert!(desktop.received().is_empty(), "nothing reached any window");
 

@@ -1028,6 +1028,7 @@ fn pointer_result_without_screenshot_has_no_image_block() {
 fn completed_action_with_failed_observation_is_not_retryable_error() {
     let result = tool_error(
         &controlfreak_core::PlatformError::PostActionObservationFailed {
+            cause: None,
             operation: "click_mouse".to_owned(),
             reason: "capture failed".to_owned(),
         },

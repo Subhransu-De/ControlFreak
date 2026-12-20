@@ -97,7 +97,14 @@ impl HelperPool {
             Some(helper) => (helper, true),
             None => (WarmHelper::spawn(kind, command)?, false),
         };
-        let reply = match helper.request::<R>(kind, id, &line, control, timeout, sending) {
+        // These stages measure the exchange itself. Startup already has a separate timer.
+        let exchange = |helper: &mut WarmHelper, reused: bool| {
+            controlfreak_core::timing::time(
+                if reused { "helper_warm" } else { "helper_cold" },
+                || helper.request::<R>(kind, id, &line, control, timeout, sending),
+            )
+        };
+        let reply = match exchange(&mut helper, reused) {
             Ok(reply) => reply,
             Err(failure)
                 if kind.retry_unstarted
@@ -107,9 +114,7 @@ impl HelperPool {
             {
                 drop(helper);
                 helper = WarmHelper::spawn(kind, command)?;
-                helper
-                    .request::<R>(kind, id, &line, control, timeout, sending)
-                    .map_err(|failure| failure.error)?
+                exchange(&mut helper, false).map_err(|failure| failure.error)?
             }
             Err(failure) => return Err(failure.error),
         };

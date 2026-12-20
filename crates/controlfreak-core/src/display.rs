@@ -131,6 +131,9 @@ pub enum ObservationMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationOptions {
+    /// By default a region only crops the image. Watching it is always explicit.
+    #[serde(default)]
+    pub region_use: RegionUse,
     pub mode: ObservationMode,
     pub max_width: Option<u32>,
     pub include_cursor: bool,
@@ -150,10 +153,39 @@ pub struct ObservationRegion {
     pub height: u32,
 }
 
+/// How an action uses its display-local observation rectangle.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionUse {
+    /// Crop the returned image and keep watching the whole window.
+    #[default]
+    Crop,
+    /// Watch the rectangle and return the usual uncropped observation.
+    Settle,
+    /// Watch the rectangle and crop the returned image to it.
+    Both,
+}
+
+impl ObservationOptions {
+    /// Reject ambiguous watch requests before sending any input.
+    pub fn check_region_use(&self) -> Result<(), PlatformError> {
+        if self.region_use != RegionUse::Crop
+            && (self.region.is_none() || self.settle_ms == Some(0))
+        {
+            return Err(PlatformError::InvalidArgument {
+                argument: "observation.region_use".into(),
+                reason: "settle and both require a region and a nonzero settle budget".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 impl Default for ObservationOptions {
     fn default() -> Self {
         Self {
             mode: ObservationMode::Screenshot,
+            region_use: RegionUse::Crop,
             max_width: None,
             include_cursor: true,
             region: None,

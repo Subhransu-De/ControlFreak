@@ -6,8 +6,8 @@ use super::session_error_tests::{call, harness_with_backend};
 use super::*;
 use controlfreak_core::{
     BackendMetadata, DisplayBackend, DisplayBounds, DisplayInfo, DisplayLayout, DisplayScreenshot,
-    KeyboardBackend, MouseButton, MutationProgress, OcrBackend, PointerBackend, WindowBackend,
-    WindowBounds, WindowInfo,
+    KeyboardBackend, MouseButton, MutationProgress, ObservationMode, ObservationOptions,
+    OcrBackend, PointerBackend, WindowBackend, WindowBounds, WindowInfo,
 };
 
 fn bounds(left: i32, width: u32) -> DisplayBounds {
@@ -173,6 +173,18 @@ impl BackendMetadata for ContractBackend {
 }
 
 impl DisplayBackend for ContractBackend {
+    fn observe_after_wait(
+        &self,
+        options: &ObservationOptions,
+        control: &controlfreak_core::MutationControl,
+    ) -> Result<ActionObservation, PlatformError> {
+        control.check("run_actions")?;
+        Ok(ActionObservation {
+            screenshot: (options.mode == ObservationMode::Screenshot)
+                .then(|| self.screenshot(options.max_width)),
+            ..observation()
+        })
+    }
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
         Ok(self.displays.lock().unwrap().clone())
     }
@@ -210,9 +222,47 @@ impl DisplayBackend for ContractBackend {
     }
 }
 
-impl OcrBackend for ContractBackend {}
+impl OcrBackend for ContractBackend {
+    fn read_text_in_region(
+        &self,
+        request: &OcrRegionRequest,
+    ) -> Result<controlfreak_core::OcrResult, PlatformError> {
+        if request.x == 98 {
+            return Err(PlatformError::failed(
+                controlfreak_core::FailureCause::Cancelled,
+                "read_text_in_region",
+                "synthetic interruption",
+            ));
+        }
+        if request.x == 99 {
+            return Err(PlatformError::Unavailable {
+                reason: "synthetic OCR failure".into(),
+            });
+        }
+        Ok(controlfreak_core::OcrResult {
+            target_ref: None,
+            display: display(&request.display_id, true, 0),
+            source_bounds: DisplayBounds {
+                left: 0,
+                top: 0,
+                width: request.width,
+                height: request.height,
+            },
+            language: "en-US".into(),
+            text: "Next row".into(),
+            lines: Vec::new(),
+        })
+    }
+}
 
 impl PointerBackend for ContractBackend {
+    fn scroll_mouse_controlled(
+        &self,
+        request: &MouseScrollRequest,
+        control: &MutationControl,
+    ) -> Result<PointerActionResult, PlatformError> {
+        self.act(control, pointer(&request.display_id))
+    }
     fn move_mouse_controlled(
         &self,
         request: &MouseMoveRequest,
@@ -1089,12 +1139,54 @@ async fn every_wait_tool_accepts_the_same_timeout_range() {
     let request = backend.recorded(|r| r.visual_waits[1].clone());
     assert_eq!((request.timeout_ms, request.stable_ms), (100, 100));
     assert_eq!(request.display_id, "main");
+    let status = call(&mut harness, GET_SERVER_STATUS, json!({})).await;
+    let recent = status["structuredContent"]["recent_operations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(recent.last().unwrap()["status"], "timed_out");
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn scroll_and_read_delivers_bounded_ocr_or_reports_unverified_input() {
+    let mut harness = harness(ContractBackend::new()).await;
+    let scroll = |x| {
+        json!({
+            "target_ref":"target-00000000-0000-0000-0000-000000000001","x":1,"y":2,"delta_y":-120,"read_text":true,
+            "observation":{"mode":"metadata","region":{"x":x,"y":0,"width":120,"height":50}}
+        })
+    };
+    let success = call(&mut harness, SCROLL_MOUSE, scroll(0)).await;
+    let content = &success["structuredContent"];
+    assert_eq!(content["status"], "completed", "{content}");
+    assert!(output_schema_tests::full_validator(SCROLL_MOUSE).is_valid(content));
+    assert_eq!(content["action"]["ocr"]["text"], "Next row");
+    assert_eq!(content["action"]["ocr"]["language"], "en-US");
+    assert_eq!(content["action"]["ocr"]["source_bounds"]["width"], 120);
+    assert_eq!(content["action"]["ocr"]["truncated"], false);
+    assert_eq!(content["observation"]["screenshot"], Value::Null);
+    let failed = call(&mut harness, SCROLL_MOUSE, scroll(99)).await;
+    let content = &failed["structuredContent"];
+    assert_eq!(content["status"], "completed_unverified");
+    assert_eq!(content["retry_action"], false);
+    assert_eq!(content["input"]["sent_events"], 2);
+    assert_eq!(content["next_step"], "observe_before_input");
+    assert!(content.get("warning_reason").is_none());
+    let cancelled = call(&mut harness, SCROLL_MOUSE, scroll(98)).await;
+    assert_ne!(cancelled["isError"], true);
+    let content = &cancelled["structuredContent"];
+    assert!(output_schema_tests::full_validator(SCROLL_MOUSE).is_valid(content));
+    assert_eq!(content["warning_reason"], "cancelled");
+    assert_eq!(content["next_step"], "stop");
+    assert_eq!(content["status"], "completed_unverified");
+    assert_eq!(content["retry_action"], false);
+    assert_eq!(content["input"]["sent_events"], 2);
     harness.finish().await;
 }
 
 /// F-26: `run_actions` has a bounded wait step.
 #[tokio::test]
-async fn run_actions_waits_are_bounded_and_never_last() {
+async fn run_actions_waits_are_bounded_and_require_input() {
     let backend = ContractBackend::new();
     let mut harness = harness(backend.clone()).await;
     let run = |steps: Value| json!({"target_ref": "target-00000000-0000-0000-0000-000000000001", "steps": steps});
@@ -1120,6 +1212,21 @@ async fn run_actions_waits_are_bounded_and_never_last() {
     assert_eq!(kinds, ["press_keys", "wait", "press_keys"]);
     assert!(steps.iter().all(|step| step["status"] == "completed"));
     assert_eq!(backend.recorded(|r| r.key_chords.len()), 2);
+    let delayed = call(
+        &mut harness,
+        RUN_ACTIONS,
+        run(json!([
+            {"action": "press_keys", "keys": ["a"]},
+            {"action": "wait", "wait_ms": 1},
+            {"action": "wait", "wait_ms": 1}
+        ])),
+    )
+    .await;
+    let evidence = &delayed["structuredContent"];
+    assert_eq!(evidence["status"], "completed", "{delayed}");
+    assert!(evidence["observation"]["screenshot"].is_object());
+    assert_eq!(evidence["action"]["steps"][2]["sent_events"], 0);
+    assert_eq!(backend.recorded(|r| r.key_chords.len()), 3);
     for (steps, reason) in [
         (
             json!([{"action": "wait", "wait_ms": 10}]),

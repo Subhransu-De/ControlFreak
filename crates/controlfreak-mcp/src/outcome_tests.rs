@@ -28,6 +28,7 @@ impl SyntheticBackend {
         control.input_complete();
         if self.0.load(Ordering::Relaxed) == 1 {
             return Err(PlatformError::PostActionObservationFailed {
+                cause: None,
                 operation: "synthetic".into(),
                 reason: "injected capture failure".into(),
             });
@@ -295,10 +296,9 @@ async fn every_action_result_validates_against_tools_list_over_transport() {
     );
     assert_eq!(content["truncated"], true);
     // Worker stage timings reach the response metadata without entering structured content.
-    assert_eq!(
-        listed_windows["result"]["_meta"]["controlfreak"]["stages_ms"]["synthetic_enumerate"],
-        1.5
-    );
+    let stages = &listed_windows["result"]["_meta"]["controlfreak"]["stages_ms"];
+    assert_eq!(stages["synthetic_enumerate"], 1.5);
+    assert!(stages["worker_queue"].is_number());
     assert_eq!(content["count"], 1);
     let actions = action_requests();
     for (mode, status) in [
@@ -321,10 +321,11 @@ async fn every_action_result_validates_against_tools_list_over_transport() {
             validate_action_response(&response, &validator, name, status, mode);
         }
         let diagnostics = exchange(&mut client, json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":GET_SERVER_STATUS,"arguments":{}}})).await;
-        let recent = diagnostics["result"]["structuredContent"]["recent_operations"]
-            .as_array()
-            .unwrap();
-        assert_eq!(recent.last().unwrap()["status"], status);
+        assert_diagnostics(
+            &diagnostics["result"]["structuredContent"],
+            status,
+            mode.min(3) * actions.len(),
+        );
     }
     for (mode, code, count) in [(5, "ocr_no_match", 0), (6, "ocr_ambiguous_match", 2)] {
         backend.0.store(mode, Ordering::Relaxed);
@@ -352,6 +353,12 @@ async fn every_action_result_validates_against_tools_list_over_transport() {
         .await
         .unwrap()
         .unwrap();
+}
+
+fn assert_diagnostics(content: &Value, status: &str, unverified: usize) {
+    let recent = content["recent_operations"].as_array().unwrap();
+    assert_eq!(recent.last().unwrap()["status"], status);
+    assert_eq!(content["unverified_inputs"], unverified);
 }
 
 fn assert_window_input_schemas(tools: &[Value]) {
@@ -458,6 +465,9 @@ fn validate_action_response(
         assert!(content.get("retry_action").is_none(), "{name}: {content}");
     } else {
         assert_eq!(content["retry_action"], false, "{name}: {content}");
+        if status != "not_started" {
+            assert_eq!(content["next_step"], "observe_before_input", "{content}");
+        }
     }
     assert!(content.get("effect_verification").is_none(), "{name}");
     assert_eq!(

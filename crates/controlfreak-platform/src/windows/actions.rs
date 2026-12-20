@@ -8,10 +8,10 @@ use super::{
     POST_FOCUS_SETTLE_MS, POST_INPUT_SETTLE_MS, PlatformError, PointerActionResult,
     PointerActionSpec, PointerBackend, TextInputRequest, current_cursor_position,
     ensure_dpi_awareness, ensure_interactive_input_desktop, find_display_at_point,
-    foreground_window_handle, move_cursor, observe_display, observe_foreground, post_action_error,
-    privilege, send_click, send_drag_press, send_drag_release, send_key_chord, send_scroll,
-    send_unicode_text, validate_click_request, validate_duration, validate_key_chord,
-    validate_modifiers, validate_observation, window_info,
+    foreground_window_handle, move_cursor, observe_display, observe_foreground, privilege,
+    send_click, send_drag_press, send_drag_release, send_key_chord, send_scroll, send_unicode_text,
+    validate_click_request, validate_duration, validate_key_chord, validate_modifiers,
+    validate_observation, window_info,
 };
 use controlfreak_core::{ElementActionRequest, ElementActionResult, SettleOutcome, SettleReport};
 
@@ -209,7 +209,7 @@ impl KeyboardBackend for Backend {
         )?;
         super::target::evidence(control);
         let mut observation = observe_foreground(&request.observation, control)
-            .map_err(|error| post_action_error("press_keys", error.to_string()))?;
+            .map_err(|error| error.after_input("press_keys"))?;
         observation.settle = Some(settled);
         Ok(KeyboardActionResult { observation })
     }
@@ -256,7 +256,7 @@ impl KeyboardBackend for Backend {
         )?;
         super::target::evidence(control);
         let mut observation = observe_foreground(&request.observation, control)
-            .map_err(|error| post_action_error("type_text", error.to_string()))?;
+            .map_err(|error| error.after_input("type_text"))?;
         observation.settle = Some(settled);
         Ok(KeyboardActionResult { observation })
     }
@@ -345,7 +345,7 @@ impl Backend {
         )?;
         super::target::evidence(control);
         let mut observation = observe_foreground(&request.observation, control)
-            .map_err(|error| post_action_error(OPERATION, error.to_string()))?;
+            .map_err(|error| error.after_input(OPERATION))?;
         observation.settle = Some(settled);
         Ok(ElementActionResult { observation })
     }
@@ -477,16 +477,16 @@ impl Backend {
         settled: SettleReport,
         control: &MutationControl,
     ) -> Result<PointerActionResult, PlatformError> {
-        let actual = current_cursor_position()
-            .map_err(|error| post_action_error(operation, error.to_string()))?;
+        let actual = current_cursor_position().map_err(|error| error.after_input(operation))?;
         let actual_display = find_display_at_point(actual).ok_or_else(|| {
-            post_action_error(
-                operation,
-                format!(
+            PlatformError::PostActionObservationFailed {
+                operation: operation.to_owned(),
+                cause: None,
+                reason: format!(
                     "Windows reported cursor position ({}, {}) outside every active display",
                     actual.x, actual.y
                 ),
-            )
+            }
         })?;
         let local_x = u32::try_from(actual.x - actual_display.bounds.left).unwrap_or(0);
         let local_y = u32::try_from(actual.y - actual_display.bounds.top).unwrap_or(0);
@@ -506,7 +506,7 @@ impl Backend {
                 actual_display.id.clone()
             };
         let mut observation = observe_display(&observation_display_id, options, control)
-            .map_err(|error| post_action_error(operation, error.to_string()))?;
+            .map_err(|error| error.after_input(operation))?;
         observation.settle = Some(settled);
 
         Ok(PointerActionResult {
@@ -554,7 +554,7 @@ fn settle(
             .wait(operation, Duration::from_millis(fixed_ms))
             .map(|()| SettleOutcome::NotWatched)
     }
-    .map_err(|error| post_action_error(operation, error.to_string()))?;
+    .map_err(|error| error.after_input(operation))?;
     let elapsed = started.elapsed();
     let stage = match outcome {
         SettleOutcome::Settled => "settle_responded",
@@ -573,7 +573,23 @@ fn settle(
 /// Reads the approved window before input, unless `settle_ms` is 0 and nothing will be watched.
 fn settle_watch(control: &MutationControl, options: &ObservationOptions) -> Option<SettleWatch> {
     SettlePolicy::for_observation(options)?;
-    SettleWatch::begin(super::target::approved_window_bounds(control))
+    let window = super::target::approved_window_bounds(control);
+    if options.region_use == controlfreak_core::RegionUse::Crop {
+        return SettleWatch::begin(window);
+    }
+    // Recheck containment at dispatch. A failed read uses the bounded not_watched fallback.
+    let region = options.region.as_ref()?;
+    let display = super::target::display(control, &region.display_id).ok()?;
+    let bounds = super::capture::display_region_bounds(
+        &display,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+    )
+    .ok()?;
+    super::capture::check_watch_bounds(window, bounds).ok()?;
+    SettleWatch::begin(Some(bounds))
 }
 
 /// Checks the window at the requested point, then that the pointer is still on that point.
@@ -656,6 +672,7 @@ mod tests {
             &control,
         )
         .unwrap_err();
+        assert_eq!(error.reason_code(), Some("cancelled"));
         assert!(
             matches!(error, PlatformError::PostActionObservationFailed { .. }),
             "{error:?}"

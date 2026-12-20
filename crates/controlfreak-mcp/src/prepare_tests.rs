@@ -104,6 +104,26 @@ fn malformed(target: &str) -> Vec<(&'static str, Value, &'static str)> {
     vec![
         (TYPE_TEXT, json!({}), "invalid_arguments"),
         (
+            SCROLL_MOUSE,
+            json!({"target_ref":target,"x":1,"y":1,"delta_y":120,"read_text":true}),
+            "invalid_argument",
+        ),
+        (
+            CLICK_MOUSE,
+            json!({"target_ref":target,"x":1,"y":1,"observation":{"region_use":"settle"}}),
+            "invalid_argument",
+        ),
+        (
+            CLICK_MOUSE,
+            json!({"target_ref":target,"x":1,"y":1,"observation":{"region":{"x":u32::MAX,"y":0,"width":5,"height":5}}}),
+            "invalid_argument",
+        ),
+        (
+            FOCUS_WINDOW,
+            json!({"target_ref":target,"observation":{"settle_ms":150}}),
+            "invalid_argument",
+        ),
+        (
             TYPE_TEXT,
             json!({"target_ref": target, "text": "a", "timeout_ms": 0}),
             "invalid_argument",

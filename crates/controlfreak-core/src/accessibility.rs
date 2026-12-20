@@ -216,6 +216,9 @@ pub struct FindElementsRequest {
     pub role: Option<ElementRole>,
     /// Levels below the root that are read; 0 reads the root only.
     pub max_depth: u32,
+    /// Stop at the first matching control. A hit is partial and never proves uniqueness.
+    #[serde(default)]
+    pub first_match: bool,
     /// Most elements returned.
     pub max_elements: u32,
     /// Time the provider may take, in milliseconds.
@@ -332,6 +335,8 @@ pub enum ElementQueryStatus {
 pub enum ElementQueryLimit {
     /// Some elements had children below `max_depth`.
     MaxDepth,
+    /// A discovery query stopped at its first hit.
+    FirstMatch,
     /// More elements matched than `max_elements`.
     MaxElements,
     /// The walk visited the server's fixed node limit.
@@ -389,6 +394,7 @@ mod tests {
             name: Some("Approve".into()),
             role: Some(ElementRole::Button),
             max_depth: 8,
+            first_match: false,
             max_elements: 10,
             timeout_ms: 1_000,
         }

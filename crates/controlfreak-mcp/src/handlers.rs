@@ -64,13 +64,16 @@ where
     F: FnOnce() -> Result<T, PlatformError> + Send + 'static,
 {
     let work = super::stop::current();
+    let queued = Instant::now();
     tokio::task::spawn_blocking(move || {
+        let queue_time = queued.elapsed();
         let _operation_lease = operation_lease;
         let control = work.as_ref().map(|work| &work.control);
         if let Some(control) = control {
             control.check("observation_worker")?;
         }
         controlfreak_core::timing::reset();
+        controlfreak_core::timing::record("worker_queue", queue_time);
         let result = operation();
         let cancelled = control.map_or(Ok(()), |control| control.check("observation_worker"));
         let result = match cancelled {
@@ -126,12 +129,15 @@ where
             .map_or_else(MutationControl::default, OperationLease::mutation_control),
     );
     let worker_control = control.clone();
+    let queued = Instant::now();
     let result = tokio::task::spawn_blocking(move || {
+        let queue_time = queued.elapsed();
         let registered_work = work;
         let _operation_lease = operation_lease;
         let _cleanup = super::stop::CleanupOnDrop(registered_work.clone());
         worker_control.check("mutation_worker")?;
         controlfreak_core::timing::reset();
+        controlfreak_core::timing::record("worker_queue", queue_time);
         let result = (|| {
             let target_ref = match target_ref {
                 Some(target_ref) => target_ref,
@@ -232,6 +238,7 @@ pub(super) fn call_get_server_status(
         "operations_started": diagnostics.next_operation_id.load(Ordering::Relaxed).saturating_sub(1),
         "operations_completed": diagnostics.completed.load(Ordering::Relaxed),
         "operations_failed": diagnostics.failed.load(Ordering::Relaxed),
+        "unverified_inputs": diagnostics.unverified_inputs.load(Ordering::Relaxed),
         "recent_operations": recent_operations,
         "backend": backend.identity(),
     }))
@@ -483,7 +490,10 @@ pub(super) fn prepare_click_text(
         click_count: input.click_count,
         modifiers: input.modifiers,
         duration_ms: input.duration_ms,
-        observation: input.observation.into(),
+        observation: input
+            .observation
+            .checked()
+            .map_err(|error| refuse(&error))?,
     };
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
@@ -495,7 +505,7 @@ pub(super) fn prepare_click_text(
                 let mut request = request;
                 request.region.display_id =
                     resolve_display(backend.as_ref(), &request.region.display_id)?;
-                resolve_observation(backend.as_ref(), &mut request.observation)?;
+                resolve_observation(backend.as_ref(), &mut request.observation, control)?;
                 backend.click_text_controlled(&request, control)
             },
         )
@@ -515,7 +525,10 @@ pub(super) fn prepare_move_mouse(
     let input = parse_input::<MoveMouseInput>(arguments)?;
     let target = input.pointer_target().map_err(|error| refuse(&error))?;
     let duration_ms = input.duration_ms;
-    let mut observation = input.observation.into();
+    let mut observation = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
         let (result, progress) = run_encoded_mutation(
@@ -524,7 +537,7 @@ pub(super) fn prepare_move_mouse(
             Arc::clone(&backend),
             move |control| {
                 let (display_id, x, y) = target.resolve(backend.as_ref())?;
-                resolve_observation(backend.as_ref(), &mut observation)?;
+                resolve_observation(backend.as_ref(), &mut observation, control)?;
                 let request = MouseMoveRequest {
                     display_id,
                     x,
@@ -560,7 +573,10 @@ pub(super) fn prepare_click_mouse(
     });
     let modifiers = input.modifiers;
     let duration_ms = input.duration_ms;
-    let mut observation = input.observation.into();
+    let mut observation = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
         let (result, progress) = run_encoded_mutation(
@@ -569,7 +585,7 @@ pub(super) fn prepare_click_mouse(
             Arc::clone(&backend),
             move |control| {
                 let (display_id, x, y) = target.resolve(backend.as_ref())?;
-                resolve_observation(backend.as_ref(), &mut observation)?;
+                resolve_observation(backend.as_ref(), &mut observation, control)?;
                 let click_request = MouseClickRequest {
                     display_id,
                     x,
@@ -608,7 +624,10 @@ pub(super) fn prepare_drag_mouse(
     let button = input.button;
     let modifiers = input.modifiers;
     let duration_ms = input.duration_ms;
-    let mut observation = input.observation.into();
+    let mut observation = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
         let (result, progress) = run_encoded_mutation(
@@ -618,7 +637,7 @@ pub(super) fn prepare_drag_mouse(
             move |control| {
                 let (start_display_id, start_x, start_y) = start.resolve(backend.as_ref())?;
                 let (end_display_id, end_x, end_y) = end.resolve(backend.as_ref())?;
-                resolve_observation(backend.as_ref(), &mut observation)?;
+                resolve_observation(backend.as_ref(), &mut observation, control)?;
                 let request = MouseDragRequest {
                     start_display_id,
                     start_x,
@@ -697,7 +716,7 @@ pub(super) fn prepare_switch_virtual_desktop(
             Arc::clone(&backend),
             move |control| {
                 let mut request = request;
-                resolve_observation(backend.as_ref(), &mut request.observation)?;
+                resolve_observation(backend.as_ref(), &mut request.observation, control)?;
                 backend.switch_virtual_desktop_controlled(&request, control)
             },
         )
@@ -737,7 +756,7 @@ pub(super) fn prepare_focus_window(
             Arc::clone(&backend),
             move |control| {
                 let mut request = request;
-                resolve_observation(backend.as_ref(), &mut request.observation)?;
+                resolve_observation(backend.as_ref(), &mut request.observation, control)?;
                 backend.focus_window_controlled(&request, control)
             },
         )
@@ -819,7 +838,10 @@ pub(super) fn prepare_press_keys(
     let action_keys = input.keys.clone();
     let request = KeyChordRequest {
         keys: input.keys,
-        observation: input.observation.into(),
+        observation: input
+            .observation
+            .checked()
+            .map_err(|error| refuse(&error))?,
     };
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
@@ -829,7 +851,7 @@ pub(super) fn prepare_press_keys(
             Arc::clone(&backend),
             move |control| {
                 let mut request = request;
-                resolve_observation(backend.as_ref(), &mut request.observation)?;
+                resolve_observation(backend.as_ref(), &mut request.observation, control)?;
                 backend.press_keys_controlled(&request, control)
             },
         )
@@ -865,7 +887,7 @@ pub(super) fn prepare_act_on_element(
             Arc::clone(&backend),
             move |control| {
                 let mut request = request;
-                resolve_observation(backend.as_ref(), &mut request.observation)?;
+                resolve_observation(backend.as_ref(), &mut request.observation, control)?;
                 backend.act_on_element_controlled(&request, control)
             },
         )
@@ -888,7 +910,10 @@ pub(super) fn prepare_type_text(
     let request = TextInputRequest {
         text: input.text,
         timeout_ms: input.timeout_ms,
-        observation: input.observation.into(),
+        observation: input
+            .observation
+            .checked()
+            .map_err(|error| refuse(&error))?,
     };
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
@@ -898,7 +923,7 @@ pub(super) fn prepare_type_text(
             Arc::clone(&backend),
             move |control| {
                 let mut request = request;
-                resolve_observation(backend.as_ref(), &mut request.observation)?;
+                resolve_observation(backend.as_ref(), &mut request.observation, control)?;
                 backend.type_text_controlled(&request, control)
             },
         )
@@ -917,23 +942,35 @@ pub(super) fn prepare_type_text(
 
 pub(super) fn prepare_scroll_mouse(
     arguments: Option<JsonObject>,
-    _profile: &Profile,
+    profile: &Profile,
 ) -> PreparedInput {
     let input = parse_input::<ScrollMouseInput>(arguments)?;
+    let read_text = input.read_text;
+    if read_text
+        && (!profile.serves_tool(super::READ_TEXT_IN_REGION) || input.observation.region.is_none())
+    {
+        return Err(refuse(&PlatformError::InvalidArgument {
+            argument: "read_text".into(),
+            reason: "requires observation.region and a profile serving read_text_in_region".into(),
+        }));
+    }
     let target = input.pointer_target().map_err(|error| refuse(&error))?;
     let delta_x = input.delta_x;
     let delta_y = input.delta_y;
     let duration_ms = input.duration_ms;
-    let mut observation = input.observation.into();
+    let mut observation = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let target_ref = input.target_ref;
     Ok(run_with_lease(move |backend, operation_lease| async move {
-        let (result, progress) = run_encoded_mutation(
+        let (result, progress) = run_mutation_operation(
             operation_lease,
             Some(target_ref),
             Arc::clone(&backend),
             move |control| {
                 let (display_id, x, y) = target.resolve(backend.as_ref())?;
-                resolve_observation(backend.as_ref(), &mut observation)?;
+                resolve_observation(backend.as_ref(), &mut observation, control)?;
                 let scroll_request = MouseScrollRequest {
                     display_id,
                     x,
@@ -943,20 +980,29 @@ pub(super) fn prepare_scroll_mouse(
                     duration_ms,
                     observation,
                 };
-                backend.scroll_mouse_controlled(&scroll_request, control)
+                let result = backend.scroll_mouse_controlled(&scroll_request, control)?;
+                let mut action = json!({"kind":"scroll", "delta_x":delta_x, "delta_y":delta_y});
+                if read_text && let Some(region) = &scroll_request.observation.region {
+                    let request = OcrRegionRequest {
+                        display_id: region.display_id.clone(),
+                        x: region.x,
+                        y: region.y,
+                        width: region.width,
+                        height: region.height,
+                        language: None,
+                    };
+                    let ocr = control
+                        .check("scroll_mouse")
+                        .and_then(|()| backend.read_text_in_region_controlled(&request, control))
+                        .map_err(|error| error.after_input("scroll_mouse"))?;
+                    action["ocr"] = super::results::read_text_metadata(ocr);
+                }
+                Ok((Encoded::new(result), action))
             },
         )
         .await;
         match result {
-            Ok(result) => Ok(pointer_result(
-                result,
-                &json!({
-                    "kind": "scroll",
-                    "delta_x": delta_x,
-                    "delta_y": delta_y,
-                }),
-            )
-            .into()),
+            Ok((result, action)) => Ok(pointer_result(result, &action).into()),
             Err(error) => Ok(tool_error(&error).into()),
         }
         .map(|response| super::results::with_progress(response, progress))
@@ -1020,7 +1066,10 @@ pub(super) fn prepare_run_actions(
             }));
         }
     }
-    let final_observation: ObservationOptions = input.observation.into();
+    let final_observation: ObservationOptions = input
+        .observation
+        .checked()
+        .map_err(|error| refuse(&error))?;
     let budget = input
         .timeout_ms
         .map(|timeout_ms| Duration::from_millis(timeout_ms.into()));
@@ -1034,7 +1083,7 @@ pub(super) fn prepare_run_actions(
             Arc::clone(&backend),
             move |control| {
                 let mut final_observation = final_observation;
-                resolve_observation(backend.as_ref(), &mut final_observation)?;
+                resolve_observation(backend.as_ref(), &mut final_observation, control)?;
                 run_steps(
                     backend.as_ref(),
                     &steps,
@@ -1120,6 +1169,28 @@ fn resolve_points(
     Ok(resolved)
 }
 
+/// Choose evidence for an input step. A trailing wait defers only the screenshot.
+fn step_observation(
+    last: bool,
+    last_input: bool,
+    options: &ObservationOptions,
+    remaining_ms: Option<u32>,
+) -> ObservationOptions {
+    if last {
+        return options.clone();
+    }
+    let mut quiet = if last_input {
+        options.clone()
+    } else {
+        ObservationOptions::default()
+    };
+    quiet.mode = ObservationMode::None;
+    if let Some(left) = remaining_ms {
+        quiet.settle_ms = Some(quiet.settle_ms.unwrap_or(DEFAULT_QUIET_SETTLE_MS).min(left));
+    }
+    quiet
+}
+
 fn run_steps(
     backend: &dyn PlatformBackend,
     steps: &[ActionStep],
@@ -1145,6 +1216,9 @@ fn run_steps(
         }
     };
     let resolved = resolve_points(backend, steps)?;
+    let last_input = steps
+        .iter()
+        .rposition(|step| !matches!(step, ActionStep::Wait { .. }));
     let mut observation = None;
     for (index, (step, point)) in steps.iter().zip(resolved).enumerate() {
         // Whole milliseconds left of the batch's budget. Each step gets at most this.
@@ -1153,37 +1227,36 @@ fn run_steps(
             u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX)
         });
         if let ActionStep::Wait { wait_ms } = step {
-            // A wait sends no input and is never the last step, so it needs no evidence.
-            match run_wait(*wait_ms, remaining_ms, index, control) {
-                Ok(()) => {
-                    report(
-                        json!({ "index": index, "action": "wait", "status": "completed", "sent_events": 0, "cleanup": CleanupStatus::NotNeeded }),
-                    );
-                    continue;
+            if let Err(error) = run_wait(*wait_ms, remaining_ms, index, control) {
+                report(
+                    json!({ "index": index, "action": "wait", "status": "failed", "sent_events": 0, "cleanup": CleanupStatus::NotNeeded, "error": error.to_string() }),
+                );
+                skip_after(index);
+                if index > 0 {
+                    control.steps_incomplete();
                 }
-                Err(error) => {
-                    report(
-                        json!({ "index": index, "action": "wait", "status": "failed", "sent_events": 0, "cleanup": CleanupStatus::NotNeeded, "error": error.to_string() }),
-                    );
-                    skip_after(index);
-                    if index > 0 {
-                        control.steps_incomplete();
-                    }
-                    return Err(error);
-                }
+                return Err(error);
             }
+            report(
+                json!({ "index": index, "action": "wait", "status": "completed", "sent_events": 0, "cleanup": CleanupStatus::NotNeeded }),
+            );
+            if index + 1 == steps.len() {
+                return backend
+                    .observe_after_wait(final_observation, control)
+                    .map_err(|error| error.after_input("run_actions"));
+            }
+            continue;
         }
         let last = index + 1 == steps.len();
-        let before = control.progress();
-        let outcome = run_budgeted_step(
-            backend,
-            step,
-            point,
-            last.then_some(final_observation),
+        let options = step_observation(
+            last,
+            Some(index) == last_input,
+            final_observation,
             remaining_ms,
-            index,
-            control,
         );
+        let before = control.progress();
+        let outcome =
+            run_budgeted_step(backend, step, point, options, remaining_ms, index, control);
         let after = control.progress();
         let sent_events = after.sent_events.saturating_sub(before.sent_events);
         // Typing that stopped between the halves of a surrogate pair says so on its own step,
@@ -1219,19 +1292,7 @@ fn run_steps(
                 if index > 0 || observation_failed {
                     control.steps_incomplete();
                 }
-                // A non-final step that sent input but failed its post-action check still
-                // stopped the batch, so report it as a failure, not as unverified completion.
-                return Err(match error {
-                    PlatformError::PostActionObservationFailed { operation, reason } => {
-                        PlatformError::OperationFailed {
-                            operation: "run_actions".to_owned(),
-                            reason: format!(
-                                "step {index} ({operation}) sent its input but its post-action check failed: {reason}; later steps were skipped"
-                            ),
-                        }
-                    }
-                    other => other,
-                });
+                return Err(incomplete_step_error(index, error));
             }
         }
     }
@@ -1239,6 +1300,29 @@ fn run_steps(
         argument: "steps".to_owned(),
         reason: "at least one step is required".to_owned(),
     })
+}
+
+/// Failure to observe an intermediate step stops the batch, so only part of it was sent.
+fn incomplete_step_error(index: usize, error: PlatformError) -> PlatformError {
+    match error {
+        PlatformError::PostActionObservationFailed {
+            operation,
+            reason,
+            cause,
+        } => {
+            let reason = format!(
+                "step {index} ({operation}) sent its input but its post-action check failed: {reason}; later steps were skipped"
+            );
+            match cause {
+                Some(cause) => PlatformError::failed(cause, "run_actions", reason),
+                None => PlatformError::OperationFailed {
+                    operation: "run_actions".to_owned(),
+                    reason,
+                },
+            }
+        }
+        other => other,
+    }
 }
 
 /// Pauses for `wait_ms`, in short slices so a stop or cancellation ends the pause promptly.
@@ -1263,20 +1347,18 @@ fn run_wait(
 ) -> Result<(), PlatformError> {
     control.check("run_actions")?;
     match remaining_ms {
-        // A wait that ends at the deadline leaves no time for the input step after it, so the
-        // batch stops now instead of holding the desktop for nothing.
+        // Leave time for the next step or the final observation.
         Some(remaining_ms) if wait_ms >= remaining_ms => Err(batch_deadline_reached(index)),
         _ => pause(wait_ms, control),
     }
 }
 
-/// Runs input step `index` within `remaining_ms` of the batch's budget. Only the last step gets
-/// `final_observation`; an earlier one takes no screenshot.
+/// Runs input step `index` within `remaining_ms` of the batch's budget.
 fn run_budgeted_step(
     backend: &dyn PlatformBackend,
     step: &ActionStep,
     point: Option<ResolvedPoint>,
-    final_observation: Option<&ObservationOptions>,
+    options: ObservationOptions,
     remaining_ms: Option<u32>,
     index: usize,
     control: &MutationControl,
@@ -1285,18 +1367,6 @@ fn run_budgeted_step(
     if remaining_ms == Some(0) {
         return Err(batch_deadline_reached(index));
     }
-    let options = final_observation
-        .cloned()
-        .unwrap_or_else(|| ObservationOptions {
-            mode: ObservationMode::None,
-            // An earlier step's settle wait is cut to the time left when the step starts. The
-            // backend starts the wait after the input, so a step that ends just before the
-            // deadline can settle past it by up to this cap; the next step then fails. The last
-            // step's settle wait and screenshot keep their own limits, as after a `type_text`
-            // deadline.
-            settle_ms: remaining_ms.map(|remaining_ms| remaining_ms.min(DEFAULT_QUIET_SETTLE_MS)),
-            ..ObservationOptions::default()
-        });
     // When the batch's time is shorter than the step's own `timeout_ms`, a deadline the step
     // reaches is the batch's.
     let batch_limits_step = matches!(step, ActionStep::TypeText { timeout_ms, .. }

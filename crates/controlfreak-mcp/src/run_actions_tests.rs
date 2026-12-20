@@ -66,10 +66,7 @@ impl Scripted {
         control.dispatch_accepted(2);
         control.input_complete();
         if self.observation_fails_at == Some(index) {
-            return Err(PlatformError::PostActionObservationFailed {
-                operation: "synthetic".into(),
-                reason: "display topology changed".into(),
-            });
+            return Err(self.failure.after_input("synthetic"));
         }
         Ok(())
     }
@@ -175,6 +172,14 @@ impl BackendMetadata for Scripted {
 }
 
 impl DisplayBackend for Scripted {
+    fn observe_after_wait(
+        &self,
+        _: &ObservationOptions,
+        _: &MutationControl,
+    ) -> Result<ActionObservation, PlatformError> {
+        Err(self.failure.clone())
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
         Ok(vec![fixture_display()])
     }
@@ -487,6 +492,77 @@ async fn a_held_modifier_refusal_stops_the_batch_at_its_step() {
 }
 
 #[tokio::test]
+async fn stops_during_observation_take_precedence_without_losing_delivery() {
+    use controlfreak_core::FailureCause;
+    let key = json!({"action":"press_keys","keys":["a"]});
+    let wait = json!({"action":"wait","wait_ms":1});
+    for (cause, reason, next) in [
+        (FailureCause::Cancelled, "cancelled", "stop"),
+        (
+            FailureCause::DesktopWorkStopped,
+            "desktop_work_stopped",
+            "stop",
+        ),
+        (
+            FailureCause::ControlEnvironmentUnavailable,
+            "control_environment_unavailable",
+            "wait_for_user",
+        ),
+    ] {
+        for (steps, fail_observation, status) in [
+            (json!([key]), Some(0), "completed_unverified"),
+            (json!([key, wait]), None, "completed_unverified"),
+            (json!([key, key]), Some(0), "partially_sent"),
+        ] {
+            let (content, calls) = run_failing(
+                None,
+                PlatformError::failed(cause, "read", "synthetic observation failure"),
+                fail_observation,
+                json!({"target_ref":TARGET, "steps":steps}),
+            )
+            .await;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(content["status"], status, "{content}");
+            assert_eq!(content["next_step"], next, "{content}");
+            assert_eq!(content["input"]["sent_events"], 2);
+            assert_eq!(content["retry_action"], false);
+            if status == "partially_sent" {
+                assert_eq!(content["error"]["reason"], reason);
+                assert_eq!(content["error"]["details"]["steps"][1]["status"], "skipped");
+            } else {
+                assert_eq!(content["warning_reason"], reason);
+                assert_eq!(content["observation_status"], "failed");
+                assert!(content.get("error").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_trailing_wait_preserves_delivered_input_on_deadline_or_failed_evidence() {
+    for (timeout, expected) in [
+        (Some(100), "partially_sent"),
+        (None, "completed_unverified"),
+    ] {
+        let wait_ms = if timeout.is_some() { 200 } else { 1 };
+        let (content, calls) = run(
+            None,
+            json!({
+                "target_ref":"target-00000000-0000-0000-0000-000000000003",
+                "timeout_ms": timeout,
+                "steps":[{"action":"press_keys","keys":["a"]},{"action":"wait","wait_ms":wait_ms}]
+            }),
+        )
+        .await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(content["status"], expected, "{content}");
+        assert_eq!(content["input"]["sent_events"], 2);
+        assert_eq!(content["next_step"], "observe_before_input");
+        assert_eq!(content["retry_action"], false);
+    }
+}
+
+#[tokio::test]
 async fn invalid_later_steps_are_refused_before_any_input() {
     for bad in [
         json!({"action": "type_text", "text": ""}),
@@ -512,6 +588,8 @@ async fn invalid_later_steps_are_refused_before_any_input() {
 async fn final_observation_limits_are_refused_before_any_input() {
     for observation in [
         json!({"settle_ms": 10_001}),
+        json!({"region_use": "settle"}),
+        json!({"region_use": "both", "settle_ms":0,"region":{"x":0,"y":0,"width":4,"height":4}}),
         json!({"max_width": 0}),
         json!({"max_width": 7_681}),
     ] {

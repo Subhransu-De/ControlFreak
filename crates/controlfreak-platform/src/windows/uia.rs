@@ -127,6 +127,7 @@ pub(super) struct WalkQuery {
     pub name: Option<String>,
     pub role: Option<ElementRole>,
     pub max_depth: u32,
+    pub first_match: bool,
     pub max_elements: u32,
     pub timeout_ms: u32,
 }
@@ -421,19 +422,8 @@ pub(super) fn walk<T: Tree>(
             }
             snapshot.visited += 1;
         }
-        if depth > 0 {
-            match tree.next_sibling(&node) {
-                Ok(Some((sibling, facts))) => pending.push((sibling, facts, depth)),
-                Ok(None) => {}
-                Err(_) => lock(out).provider_errors += 1,
-            }
-        }
-        if !query.allowed_pids.contains(&facts.process_id) {
-            // Another process's window inside this one: neither it nor its subtree is read.
-            lock(out).skipped_other_process += 1;
-            continue;
-        }
-        if matches(query, &facts) {
+        let allowed = query.allowed_pids.contains(&facts.process_id);
+        if allowed && matches(query, &facts) {
             if returned == query.max_elements {
                 lock(out).limit(ElementQueryLimit::MaxElements);
                 break;
@@ -449,6 +439,23 @@ pub(super) fn walk<T: Tree>(
             snapshot.bytes += size;
             snapshot.elements.push(element);
             returned += 1;
+            // Even asking for the next sibling can block in an application provider.
+            if query.first_match {
+                snapshot.limit(ElementQueryLimit::FirstMatch);
+                break;
+            }
+        }
+        if depth > 0 {
+            match tree.next_sibling(&node) {
+                Ok(Some((sibling, facts))) => pending.push((sibling, facts, depth)),
+                Ok(None) => {}
+                Err(_) => lock(out).provider_errors += 1,
+            }
+        }
+        if !allowed {
+            // Keep the sibling, but never descend into another process.
+            lock(out).skipped_other_process += 1;
+            continue;
         }
         if Instant::now() >= deadline {
             lock(out).limit(ElementQueryLimit::Timeout);
@@ -1239,6 +1246,7 @@ pub(super) fn find_elements(
         name: request.name.clone(),
         role: request.role,
         max_depth: request.max_depth,
+        first_match: request.first_match,
         max_elements: request.max_elements,
         timeout_ms: request.timeout_ms,
     };

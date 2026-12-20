@@ -16,6 +16,8 @@ pub(super) struct Diagnostics {
     pub(super) next_operation_id: AtomicU64,
     pub(super) completed: AtomicU64,
     pub(super) failed: AtomicU64,
+    /// A subset of successful MCP replies whose input effect needs verification.
+    pub(super) unverified_inputs: AtomicU64,
     pub(super) last_completed: Mutex<Option<Instant>>,
     pub(super) recent_operations: Mutex<VecDeque<OperationRecord>>,
 }
@@ -54,6 +56,7 @@ impl Diagnostics {
             next_operation_id: AtomicU64::new(1),
             completed: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            unverified_inputs: AtomicU64::new(0),
             last_completed: Mutex::new(None),
             recent_operations: Mutex::new(VecDeque::with_capacity(32)),
         }
@@ -94,12 +97,26 @@ impl Diagnostics {
                 Some("partially_sent") => "partially_sent",
                 Some("unknown") => "unknown",
                 Some("not_started") => "not_started",
+                Some("partial") => "partial",
+                _ if result
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|value| value["timed_out"] == true) =>
+                {
+                    "timed_out"
+                }
                 _ if failed => "failed",
                 _ => "completed",
             },
             _ if failed => "failed",
             _ => "completed",
         };
+        if matches!(
+            status,
+            "completed_unverified" | "partially_sent" | "unknown"
+        ) {
+            self.unverified_inputs.fetch_add(1, Ordering::Relaxed);
+        }
         if failed {
             self.failed.fetch_add(1, Ordering::Relaxed);
         } else {
