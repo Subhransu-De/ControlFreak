@@ -1,8 +1,5 @@
-#![deny(unsafe_code)]
-
 use std::{
     ffi::c_void,
-    mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, OnceLock,
@@ -33,11 +30,7 @@ use controlfreak_core::{
 };
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
-        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC,
-        HGDIOBJ, HMONITOR, ReleaseDC, SRCCOPY, SelectObject,
-    },
+    Graphics::Gdi::HMONITOR,
     UI::{
         Input::KeyboardAndMouse::{
             KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
@@ -75,7 +68,6 @@ mod process;
 mod settle;
 mod shell;
 mod stop;
-mod sys;
 mod win32;
 pub use mark::Mark;
 pub use stop::{SessionSignals, UserStop};
@@ -1454,6 +1446,13 @@ fn last_win32_error(operation: &str) -> PlatformError {
     win32_error(operation, &windows::core::Error::from_thread())
 }
 
+fn call_error(error: controlfreak_win32::CallError) -> PlatformError {
+    PlatformError::OperationFailed {
+        operation: error.call.to_owned(),
+        reason: error.reason,
+    }
+}
+
 fn win32_error(operation: &str, error: &windows::core::Error) -> PlatformError {
     PlatformError::OperationFailed {
         operation: operation.to_owned(),
@@ -1575,6 +1574,7 @@ mod tests {
         MouseScrollRequest, ObservationOptions, OcrLine, OcrRegionRequest, OcrWord, PlatformError,
         PointerBackend, TextMatch, WaitForWindowRequest, WindowBackend, WindowBounds, WindowInfo,
     };
+    use controlfreak_win32::input::Input;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
@@ -1586,7 +1586,6 @@ mod tests {
         capture::{encode_png, image_difference, scaled_dimensions, word_union},
         display_region_bounds, frame_fingerprint,
         input::{click_inputs, interpolate, key_chord_inputs, scroll_inputs},
-        sys::input::Input,
         window_matches,
     };
 

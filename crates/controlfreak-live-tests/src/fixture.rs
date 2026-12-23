@@ -1,4 +1,4 @@
-#![allow(unsafe_code)]
+#![forbid(unsafe_code)]
 
 //! A disposable Win32 window for the live `ControlFreak` tests.
 //!
@@ -59,11 +59,16 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
+    use controlfreak_win32::{
+        input::{self, Input},
+        messages::Message,
+        monitor,
+        own_window::{OwnWindow, Procedure, WindowClass, WindowSpec},
+        settings, testing, window,
+    };
     use std::{
-        ffi::c_void,
         fs::OpenOptions,
         io::Write,
-        mem::size_of,
         path::PathBuf,
         sync::{
             Mutex, OnceLock,
@@ -74,47 +79,24 @@ mod win {
     };
     use windows::{
         Win32::{
-            Foundation::{
-                COLORREF, ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-                WPARAM,
-            },
-            Graphics::Gdi::{
-                BeginPaint, ClientToScreen, CreateFontIndirectW, CreateSolidBrush, DeleteObject,
-                EndPaint, FillRect, HDC, HGDIOBJ, InvalidateRect, LOGFONTW, PAINTSTRUCT,
-                SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
-            },
-            System::{
-                LibraryLoader::GetModuleHandleW,
-                Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW},
-            },
+            Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
             UI::{
-                HiDpi::{
-                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-                },
                 Input::KeyboardAndMouse::{
-                    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-                    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-                    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput, SetFocus,
+                    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+                    KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
                     VIRTUAL_KEY, VK_CONTROL, VK_F4, VK_LEFT, VK_LWIN, VK_RIGHT,
                 },
                 WindowsAndMessaging::{
-                    AdjustWindowRectEx, BM_CLICK, BN_CLICKED, BS_PUSHBUTTON, ClipCursor,
-                    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-                    FindWindowW, GetClassNameW, GetClipCursor, GetForegroundWindow, GetMessageW,
-                    GetWindowRect, GetWindowTextW, HMENU, IDC_ARROW, IsWindowVisible, LoadCursorW,
-                    MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-                    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-                    SetCursorPos, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-                    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR,
-                    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-                    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_PRINTCLIENT, WM_QUIT,
+                    BM_CLICK, BN_CLICKED, BS_PUSHBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
+                    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
+                    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_PRINTCLIENT,
                     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-                    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
-                    WS_SYSMENU, WS_VISIBLE, WaitMessage,
+                    WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+                    WS_VISIBLE,
                 },
             },
         },
-        core::{BOOL, GUID, PCWSTR, w},
+        core::GUID,
     };
 
     const CLIENT_WIDTH: i32 = 360;
@@ -202,9 +184,7 @@ mod win {
     }
 
     pub fn run() -> i32 {
-        // SAFETY: Called once before any window exists; the context is a constant.
-        let _ =
-            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let _ = monitor::set_per_monitor_v2();
         let mut options = Options::default();
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -282,50 +262,26 @@ mod win {
         }
     }
 
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    /// The classes of the fixture's windows, registered at the first use and kept.
+    static MAIN: OnceLock<WindowClass<MainMessages>> = OnceLock::new();
+    static DIALOG: OnceLock<WindowClass<DialogMessages>> = OnceLock::new();
+    static POPUP: OnceLock<WindowClass<PopupMessages>> = OnceLock::new();
 
-    fn module() -> windows::core::Result<HINSTANCE> {
-        // SAFETY: A null module name asks for the executable's own module handle.
-        unsafe { GetModuleHandleW(None) }.map(|module| HINSTANCE(module.0))
-    }
-
-    fn register(
-        class: PCWSTR,
-        procedure: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    ) -> windows::core::Result<()> {
-        // SAFETY: A system cursor needs no module and is never freed.
-        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }?;
-        let descriptor = WNDCLASSW {
-            lpfnWndProc: Some(procedure),
-            hInstance: module()?,
-            lpszClassName: class,
-            hCursor: cursor,
-            ..Default::default()
-        };
-        // SAFETY: The descriptor and the class name outlive the call, and the callback is a plain
-        // function that keeps no references.
-        if unsafe { RegisterClassW(&raw const descriptor) } == 0 {
-            return Err(windows::core::Error::from_thread());
+    fn class<P: Procedure>(
+        slot: &'static OnceLock<WindowClass<P>>,
+        name: &str,
+    ) -> Result<&'static WindowClass<P>, String> {
+        if slot.get().is_none() {
+            let class = WindowClass::register(name).map_err(|e| e.to_string())?;
+            let _ = slot.set(class);
         }
-        Ok(())
+        slot.get()
+            .ok_or_else(|| format!("{name} is not registered"))
     }
 
     fn screen_rect(hwnd: HWND, rect: RECT) -> RECT {
-        let mut top_left = POINT {
-            x: rect.left,
-            y: rect.top,
-        };
-        let mut bottom_right = POINT {
-            x: rect.right,
-            y: rect.bottom,
-        };
-        // SAFETY: `hwnd` is a live window of this thread and both points are writable.
-        unsafe {
-            let _ = ClientToScreen(hwnd, &raw mut top_left);
-            let _ = ClientToScreen(hwnd, &raw mut bottom_right);
-        }
+        let top_left = testing::on_screen(hwnd, rect.left, rect.top);
+        let bottom_right = testing::on_screen(hwnd, rect.right, rect.bottom);
         RECT {
             left: top_left.x,
             top: top_left.y,
@@ -342,50 +298,38 @@ mod win {
     }
 
     fn create_windows(options: &Options) -> Result<(), String> {
-        register(w!("ControlFreakFixture"), main_proc).map_err(|e| e.to_string())?;
-        register(w!("ControlFreakFixtureDialog"), dialog_proc).map_err(|e| e.to_string())?;
-        register(w!("ControlFreakFixturePopup"), popup_proc).map_err(|e| e.to_string())?;
-        let instance = module().map_err(|e| e.to_string())?;
+        let main = class(&MAIN, "ControlFreakFixture")?;
+        let dialog = class(&DIALOG, "ControlFreakFixtureDialog")?;
+        class(&POPUP, "ControlFreakFixturePopup")?;
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let ex_style = if options.topmost {
             WS_EX_TOPMOST
         } else {
             WINDOW_EX_STYLE(0)
         };
-        let mut outer = CLIENT;
-        // SAFETY: `outer` is writable for the synchronous call.
-        unsafe { AdjustWindowRectEx(&raw mut outer, style, false, ex_style) }
-            .map_err(|e| e.to_string())?;
-        let title = wide(&options.title);
-        // SAFETY: The class is registered above, the title buffer outlives the call, and the
-        // window belongs to this thread, which runs the message loop.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                w!("ControlFreakFixture"),
-                PCWSTR(title.as_ptr()),
+        let outer = testing::outer_rect(CLIENT, style, ex_style).map_err(|e| e.to_string())?;
+        // It lives until it is closed, which ends the program.
+        let hwnd = OwnWindow::new(
+            main,
+            &WindowSpec {
+                title: &options.title,
                 style,
-                options.position.0,
-                options.position.1,
-                outer.right - outer.left,
-                outer.bottom - outer.top,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        }
-        .map_err(|e| e.to_string())?;
-        // SAFETY: `hwnd` is live and owned by this thread.
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-            SetTimer(
-                Some(hwnd),
-                LIFETIME_TIMER,
-                options.lifetime_secs.saturating_mul(1000),
-                None,
-            );
-        }
+                extended: ex_style,
+                left: options.position.0,
+                top: options.position.1,
+                width: outer.right - outer.left,
+                height: outer.bottom - outer.top,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?
+        .leave();
+        testing::show(hwnd);
+        testing::set_timer(
+            hwnd,
+            LIFETIME_TIMER,
+            options.lifetime_secs.saturating_mul(1000),
+        );
         let mut ready = format!(
             "ready {} {} {} {}",
             format_rect("client", screen_rect(hwnd, CLIENT)),
@@ -396,31 +340,25 @@ mod win {
         if options.dialog {
             let origin = screen_rect(hwnd, CLIENT);
             let dialog_style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-            let mut frame = DIALOG_AREA;
-            // SAFETY: `frame` is writable for the synchronous call.
-            unsafe { AdjustWindowRectEx(&raw mut frame, dialog_style, false, WINDOW_EX_STYLE(0)) }
+            let frame = testing::outer_rect(DIALOG_AREA, dialog_style, WINDOW_EX_STYLE(0))
                 .map_err(|e| e.to_string())?;
-            // Not derived from the main title, so a title search finds only the main window.
-            let dialog_title = wide("Fixture owned dialog");
-            // SAFETY: As for the main window. The dialog is owned by `hwnd`, so Windows destroys
-            // it with its owner.
-            let dialog = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("ControlFreakFixtureDialog"),
-                    PCWSTR(dialog_title.as_ptr()),
-                    dialog_style,
-                    origin.left + 80,
-                    origin.top + 90,
-                    frame.right - frame.left,
-                    frame.bottom - frame.top,
-                    Some(hwnd),
-                    None,
-                    Some(instance),
-                    None,
-                )
-            }
-            .map_err(|e| e.to_string())?;
+            let dialog = OwnWindow::new(
+                dialog,
+                &WindowSpec {
+                    // Not derived from the main title, so a title search finds only the main
+                    // window.
+                    title: "Fixture owned dialog",
+                    style: dialog_style,
+                    left: origin.left + 80,
+                    top: origin.top + 90,
+                    width: frame.right - frame.left,
+                    height: frame.bottom - frame.top,
+                    owner: Some(hwnd),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .leave();
             ready.push(' ');
             ready.push_str(&format_rect("dialog", screen_rect(dialog, DIALOG_AREA)));
         }
@@ -433,15 +371,7 @@ mod win {
     }
 
     fn message_loop() -> i32 {
-        let mut message = MSG::default();
-        // SAFETY: `message` is writable; the loop runs on the thread that owns every window.
-        while unsafe { GetMessageW(&raw mut message, None, 0, 0) }.as_bool() {
-            // SAFETY: `message` was filled by GetMessageW just above.
-            unsafe {
-                let _ = TranslateMessage(&raw const message);
-                DispatchMessageW(&raw const message);
-            }
-        }
+        testing::run_messages();
         0
     }
 
@@ -451,41 +381,31 @@ mod win {
     /// one. Windows gives `TranslateMessage` the character of the Unicode packet taken last, so
     /// keystrokes that reach this loop in one burst all arrive as the burst's last character.
     fn busy_draining_loop(busy_ms: u32) -> i32 {
-        let mut message = MSG::default();
         loop {
-            // SAFETY: WaitMessage takes no arguments; it runs on the thread that owns the windows.
-            if unsafe { WaitMessage() }.is_err() {
+            if !testing::wait_for_message() {
                 return 1;
             }
             thread::sleep(Duration::from_millis(u64::from(busy_ms)));
+            // This thread's key-down and key-up messages, and a request to quit, which comes
+            // whatever the numbers.
             let mut keystrokes = Vec::new();
-            // SAFETY: `message` is writable; the filter takes this thread's key-down and key-up
-            // messages, and WM_QUIT, which PeekMessageW returns whatever the filter.
-            while unsafe { PeekMessageW(&raw mut message, None, WM_KEYDOWN, WM_KEYUP, PM_REMOVE) }
-                .as_bool()
-            {
-                if message.message == WM_QUIT {
+            while let Some(message) = testing::message_from(WM_KEYDOWN, WM_KEYUP) {
+                if message.is_quit() {
                     return 0;
                 }
                 keystrokes.push(message);
             }
             for keystroke in &keystrokes {
-                // SAFETY: Each message was filled by PeekMessageW above.
-                unsafe {
-                    let _ = TranslateMessage(keystroke);
-                    DispatchMessageW(keystroke);
-                }
+                keystroke.translate();
+                keystroke.dispatch();
             }
-            // SAFETY: As above, for every remaining message, including the characters just posted.
-            while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-                if message.message == WM_QUIT {
+            // Every remaining message, including the characters just posted.
+            while let Some(message) = Message::waiting() {
+                if message.is_quit() {
                     return 0;
                 }
-                // SAFETY: `message` was filled by PeekMessageW just above.
-                unsafe {
-                    let _ = TranslateMessage(&raw const message);
-                    DispatchMessageW(&raw const message);
-                }
+                message.translate();
+                message.dispatch();
             }
         }
     }
@@ -497,9 +417,7 @@ mod win {
             i32::from(i16::from_ne_bytes(word.to_ne_bytes()))
         };
         let (x, y) = (signed_word(0), signed_word(16));
-        let mut point = POINT { x, y };
-        // SAFETY: `hwnd` is the window handling the message; `point` is writable.
-        let _ = unsafe { ClientToScreen(hwnd, &raw mut point) };
+        let point = testing::on_screen(hwnd, x, y);
         (point.x, point.y)
     }
 
@@ -549,8 +467,7 @@ mod win {
                         }
                     }
                 }
-                // SAFETY: `hwnd` is live and owned by this thread.
-                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                testing::repaint(hwnd);
             }
             WM_SYSCHAR => {
                 // A character typed under Alt: a menu mnemonic, left to the default handling.
@@ -592,13 +509,11 @@ mod win {
     fn clip_pointer(hwnd: HWND, active: bool) {
         if active {
             let clip = screen_rect(hwnd, CLIP_AREA);
-            // SAFETY: `clip` is a valid RECT for the synchronous call, which keeps no reference.
-            if unsafe { ClipCursor(Some(&raw const clip)) }.is_ok() {
+            if testing::clip_pointer(Some(clip)) {
                 log("main clip on");
             }
         } else {
-            // SAFETY: A null rectangle frees the pointer; no memory is passed.
-            let _ = unsafe { ClipCursor(None) };
+            testing::clip_pointer(None);
         }
     }
 
@@ -606,17 +521,14 @@ mod win {
     /// clipping fixture never sees its own deactivation and its clip may outlive it; the harness
     /// runs this after it kills one.
     fn release_clip() -> i32 {
-        // SAFETY: A null rectangle frees the pointer; no memory is passed.
-        i32::from(unsafe { ClipCursor(None) }.is_err())
+        i32::from(!testing::clip_pointer(None))
     }
 
     /// Prints `left top right bottom` of the rectangle the pointer is confined to now.
     fn print_clip_rect() -> i32 {
-        let mut clip = RECT::default();
-        // SAFETY: `clip` is writable for the synchronous call, which keeps no reference.
-        if unsafe { GetClipCursor(&raw mut clip) }.is_err() {
+        let Some(clip) = testing::pointer_clip() else {
             return 1;
-        }
+        };
         println!("{} {} {} {}", clip.left, clip.top, clip.right, clip.bottom);
         0
     }
@@ -632,236 +544,151 @@ mod win {
             eprintln!("--move-window needs a title and DX,DY");
             return 2;
         };
-        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-        let mut rect = RECT::default();
-        // SAFETY: `title` is NUL-terminated and outlives the synchronous lookup, `rect` is
-        // writable for its call, and the found handle is only passed by value.
-        unsafe {
-            let Ok(window) = FindWindowW(None, PCWSTR(title.as_ptr())) else {
-                return 1;
-            };
-            if GetWindowRect(window, &raw mut rect).is_err() {
-                return 1;
-            }
-            i32::from(
-                SetWindowPos(
-                    window,
-                    None,
-                    rect.left + dx,
-                    rect.top + dy,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                .is_err(),
-            )
-        }
+        let Some(found) = testing::find_window(None, Some(title)) else {
+            return 1;
+        };
+        let Ok(rect) = window::rect(found) else {
+            return 1;
+        };
+        i32::from(!testing::move_window(found, rect.left + dx, rect.top + dy))
     }
 
     fn destroy(hwnd: HWND) -> LRESULT {
-        // SAFETY: `hwnd` is live and owned by this thread.
-        let _ = unsafe { DestroyWindow(hwnd) };
+        testing::destroy(hwnd);
         LRESULT(0)
     }
 
-    unsafe extern "system" fn main_proc(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if let Some(handled) = shared("main", hwnd, message, wparam, lparam) {
-            return handled;
-        }
-        match message {
-            WM_CREATE => {
-                if let Ok(instance) = module() {
-                    // SAFETY: The button is a system class child of `hwnd`; Windows destroys it
-                    // with its parent. A child control's id travels in the menu handle slot.
-                    let _ = unsafe {
-                        CreateWindowExW(
-                            WINDOW_EX_STYLE(0),
-                            w!("BUTTON"),
-                            w!("Ping"),
-                            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON.cast_unsigned()),
-                            BUTTON.left,
-                            BUTTON.top,
-                            BUTTON.right - BUTTON.left,
-                            BUTTON.bottom - BUTTON.top,
-                            Some(hwnd),
-                            Some(HMENU(BUTTON_ID as *mut c_void)),
-                            Some(instance),
-                            None,
-                        )
-                    };
-                }
-                LRESULT(0)
+    /// What the main window does with a message.
+    struct MainMessages;
+
+    impl Procedure for MainMessages {
+        fn answer(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+            if let Some(handled) = shared("main", hwnd, message, wparam, lparam) {
+                return Some(handled);
             }
-            WM_COMMAND => {
-                let id = wparam.0 & 0xFFFF;
-                let code = u32::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
-                if id == BUTTON_ID && code == BN_CLICKED {
-                    log("main button ping");
-                    // The click gave the button the focus; keys belong to the surface.
-                    // SAFETY: `hwnd` is live and owned by this thread.
-                    let _ = unsafe { SetFocus(Some(hwnd)) };
-                    if POPUP_ON_PING.load(Ordering::Relaxed) {
-                        open_popup(hwnd);
+            match message {
+                WM_CREATE => {
+                    // The window takes its button with it.
+                    let button = OwnWindow::button(&WindowSpec {
+                        title: "Ping",
+                        style: WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON.cast_unsigned()),
+                        left: BUTTON.left,
+                        top: BUTTON.top,
+                        width: BUTTON.right - BUTTON.left,
+                        height: BUTTON.bottom - BUTTON.top,
+                        owner: Some(hwnd),
+                        id: BUTTON_ID,
+                        ..Default::default()
+                    });
+                    let _ = button.map(OwnWindow::leave);
+                    Some(LRESULT(0))
+                }
+                WM_COMMAND => {
+                    let id = wparam.0 & 0xFFFF;
+                    let code = u32::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
+                    if id == BUTTON_ID && code == BN_CLICKED {
+                        log("main button ping");
+                        // The click gave the button the focus; keys belong to the surface.
+                        testing::focus(hwnd);
+                        if POPUP_ON_PING.load(Ordering::Relaxed) {
+                            open_popup(hwnd);
+                        }
                     }
+                    Some(LRESULT(0))
                 }
-                LRESULT(0)
+                WM_PAINT | WM_PRINTCLIENT => {
+                    testing::paint(hwnd, wparam, |paint| {
+                        paint.fill(CLIENT, BACKGROUND.load(Ordering::Relaxed));
+                        paint.fill(LABEL, 0x00FF_FFFF);
+                        paint.text(16, 8, 44, LABEL_TEXT);
+                        paint.fill(EDIT, 0x00FF_FFFF);
+                        let typed = TYPED.lock().map(|typed| typed.clone()).unwrap_or_default();
+                        paint.text(EDIT.left + 6, EDIT.top + 6, 24, &typed);
+                    });
+                    Some(LRESULT(0))
+                }
+                WM_TIMER if wparam.0 == LIFETIME_TIMER => Some(destroy(hwnd)),
+                WM_CLOSE => Some(destroy(hwnd)),
+                WM_DESTROY => {
+                    testing::quit();
+                    Some(LRESULT(0))
+                }
+                _ => None,
             }
-            WM_PAINT | WM_PRINTCLIENT => {
-                paint(hwnd, wparam, |hdc| {
-                    fill(hdc, CLIENT, BACKGROUND.load(Ordering::Relaxed));
-                    fill(hdc, LABEL, 0x00FF_FFFF);
-                    text(hdc, 16, 8, 44, LABEL_TEXT);
-                    fill(hdc, EDIT, 0x00FF_FFFF);
-                    let typed = TYPED.lock().map(|typed| typed.clone()).unwrap_or_default();
-                    text(hdc, EDIT.left + 6, EDIT.top + 6, 24, &typed);
-                });
-                LRESULT(0)
-            }
-            WM_TIMER if wparam.0 == LIFETIME_TIMER => destroy(hwnd),
-            WM_CLOSE => destroy(hwnd),
-            WM_DESTROY => {
-                // SAFETY: Posts the quit message to this thread's own queue.
-                unsafe { PostQuitMessage(0) };
-                LRESULT(0)
-            }
-            // SAFETY: Forwards the unchanged arguments of this window procedure.
-            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         }
     }
 
     /// Opens an untitled popup owned by `owner` over its client area and gives it the foreground,
     /// which this process may do because it holds the foreground while it handles the click.
     fn open_popup(owner: HWND) {
-        let Ok(instance) = module() else {
+        let Ok(class) = class(&POPUP, "ControlFreakFixturePopup") else {
             return;
         };
         let origin = screen_rect(owner, CLIENT);
-        // SAFETY: The class is registered at startup and the title is null, so the popup is
-        // untitled. It is owned by `owner`, so Windows destroys it with its owner.
-        let popup = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("ControlFreakFixturePopup"),
-                PCWSTR::null(),
-                WS_POPUP | WS_VISIBLE,
-                origin.left + 200,
-                origin.top + 170,
-                120,
-                60,
-                Some(owner),
-                None,
-                Some(instance),
-                None,
-            )
-        };
-        if let Ok(popup) = popup {
-            // SAFETY: `popup` is live and owned by this thread.
-            let _ = unsafe { SetForegroundWindow(popup) };
+        // Without a title. Windows destroys it with its owner.
+        let popup = OwnWindow::new(
+            class,
+            &WindowSpec {
+                style: WS_POPUP | WS_VISIBLE,
+                left: origin.left + 200,
+                top: origin.top + 170,
+                width: 120,
+                height: 60,
+                owner: Some(owner),
+                ..Default::default()
+            },
+        );
+        if let Ok(popup) = popup.map(OwnWindow::leave) {
+            window::activate(popup);
             log("main popup open");
         }
     }
 
-    unsafe extern "system" fn popup_proc(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match message {
-            WM_PAINT | WM_PRINTCLIENT => {
-                paint(hwnd, wparam, |hdc| {
-                    fill(
-                        hdc,
-                        RECT {
-                            left: 0,
-                            top: 0,
-                            right: 120,
-                            bottom: 60,
-                        },
-                        0x00FF_FFFF,
-                    );
-                });
-                LRESULT(0)
+    /// What the popup does with a message.
+    struct PopupMessages;
+
+    impl Procedure for PopupMessages {
+        fn answer(hwnd: HWND, message: u32, wparam: WPARAM, _: LPARAM) -> Option<LRESULT> {
+            match message {
+                WM_PAINT | WM_PRINTCLIENT => {
+                    testing::paint(hwnd, wparam, |paint| {
+                        paint.fill(
+                            RECT {
+                                left: 0,
+                                top: 0,
+                                right: 120,
+                                bottom: 60,
+                            },
+                            0x00FF_FFFF,
+                        );
+                    });
+                    Some(LRESULT(0))
+                }
+                WM_CLOSE => Some(destroy(hwnd)),
+                _ => None,
             }
-            WM_CLOSE => destroy(hwnd),
-            // SAFETY: Forwards the unchanged arguments of this window procedure.
-            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         }
     }
 
-    unsafe extern "system" fn dialog_proc(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if let Some(handled) = shared("dialog", hwnd, message, wparam, lparam) {
-            return handled;
-        }
-        match message {
-            WM_PAINT | WM_PRINTCLIENT => {
-                paint(hwnd, wparam, |hdc| {
-                    fill(hdc, DIALOG_AREA, 0x0080_F0FF);
-                    text(hdc, 12, 24, 22, "Fixture dialog");
-                });
-                LRESULT(0)
+    /// What the dialog does with a message.
+    struct DialogMessages;
+
+    impl Procedure for DialogMessages {
+        fn answer(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+            if let Some(handled) = shared("dialog", hwnd, message, wparam, lparam) {
+                return Some(handled);
             }
-            WM_CLOSE => destroy(hwnd),
-            // SAFETY: Forwards the unchanged arguments of this window procedure.
-            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-        }
-    }
-
-    /// Draws for `WM_PAINT`, or for `WM_PRINTCLIENT`, where `wparam` is the device context to draw
-    /// into. `PrintWindow` can reach a window through the second form.
-    fn paint(hwnd: HWND, wparam: WPARAM, draw: impl FnOnce(HDC)) {
-        if wparam.0 != 0 {
-            draw(HDC(wparam.0 as *mut c_void));
-            return;
-        }
-        let mut ps = PAINTSTRUCT::default();
-        // SAFETY: `hwnd` is the window handling WM_PAINT; `ps` is writable and the EndPaint
-        // below pairs this BeginPaint.
-        let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
-        draw(hdc);
-        // SAFETY: Pairs the BeginPaint above with the same window and paint structure.
-        let _ = unsafe { EndPaint(hwnd, &raw const ps) };
-    }
-
-    fn fill(hdc: HDC, rect: RECT, color: u32) {
-        // SAFETY: The brush is created, used for one synchronous fill and deleted here.
-        unsafe {
-            let brush = CreateSolidBrush(COLORREF(color));
-            FillRect(hdc, &raw const rect, brush);
-            let _ = DeleteObject(HGDIOBJ(brush.0));
-        }
-    }
-
-    fn text(hdc: HDC, x: i32, y: i32, height: i32, text: &str) {
-        let mut font = LOGFONTW {
-            lfHeight: -height,
-            lfWeight: 400,
-            ..Default::default()
-        };
-        for (slot, unit) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
-            *slot = unit;
-        }
-        let units: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: The font is selected into the live paint DC, used for one synchronous draw,
-        // then the previous object is restored and the font deleted.
-        unsafe {
-            let created = CreateFontIndirectW(&raw const font);
-            let previous = SelectObject(hdc, HGDIOBJ(created.0));
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0));
-            let _ = TextOutW(hdc, x, y, &units);
-            SelectObject(hdc, previous);
-            let _ = DeleteObject(HGDIOBJ(created.0));
+            match message {
+                WM_PAINT | WM_PRINTCLIENT => {
+                    testing::paint(hwnd, wparam, |paint| {
+                        paint.fill(DIALOG_AREA, 0x0080_F0FF);
+                        paint.text(12, 24, 22, "Fixture dialog");
+                    });
+                    Some(LRESULT(0))
+                }
+                WM_CLOSE => Some(destroy(hwnd)),
+                _ => None,
+            }
         }
     }
 
@@ -880,55 +707,21 @@ mod win {
         title: "Allow again, with a mouse, touch or pen only",
     };
 
-    struct Search {
-        control: &'static Control,
-        found: Option<(HWND, RECT)>,
-    }
-
-    unsafe extern "system" fn control_callback(hwnd: HWND, data: LPARAM) -> BOOL {
-        // SAFETY: `data` is the unique `Search` passed to the synchronous EnumWindows below.
-        let search = unsafe { &mut *(data.0 as *mut Search) };
-        let mut class = [0_u16; 64];
-        let mut title = [0_u16; 64];
-        // SAFETY: Both buffers are writable for these synchronous queries on an enumerated handle.
-        let (class_len, title_len, visible) = unsafe {
-            (
-                GetClassNameW(hwnd, &mut class),
-                GetWindowTextW(hwnd, &mut title),
-                IsWindowVisible(hwnd).as_bool(),
-            )
-        };
-        let class = String::from_utf16_lossy(&class[..usize::try_from(class_len).unwrap_or(0)]);
-        let title = String::from_utf16_lossy(&title[..usize::try_from(title_len).unwrap_or(0)]);
-        if visible
-            && class.eq_ignore_ascii_case(search.control.class)
-            && title == search.control.title
-        {
-            let mut rect = RECT::default();
-            // SAFETY: `rect` is writable for the synchronous call.
-            if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok() {
-                search.found = Some((hwnd, rect));
-                return BOOL(0);
-            }
-        }
-        BOOL(1)
-    }
-
     /// The visible window of `control` and its screen rectangle.
-    fn find(control: &'static Control) -> Option<(HWND, RECT)> {
-        let mut search = Search {
-            control,
-            found: None,
-        };
-        // SAFETY: The LPARAM points at `search`, which outlives this synchronous enumeration.
-        // EnumWindows reports an error when the callback stops it early, which is expected here.
-        let _ = unsafe {
-            EnumWindows(
-                Some(control_callback),
-                LPARAM((&raw mut search).cast::<c_void>() as isize),
-            )
-        };
-        search.found
+    fn find(control: &Control) -> Option<(HWND, RECT)> {
+        let mut found = None;
+        // Ending the walk early counts as an error, which is expected here.
+        let _ = window::enumerate(|hwnd| {
+            let class = window::class_name(hwnd).unwrap_or_default();
+            if window::is_visible(hwnd)
+                && class.eq_ignore_ascii_case(control.class)
+                && window::title(hwnd, 64).as_deref() == Some(control.title)
+            {
+                found = window::rect(hwnd).ok().map(|rect| (hwnd, rect));
+            }
+            found.is_none()
+        });
+        found
     }
 
     /// Prints `left top right bottom` of the visible control, or exits with 1.
@@ -949,8 +742,7 @@ mod win {
         let Some((button, _)) = find(&STOP_BUTTON) else {
             return 1;
         };
-        // SAFETY: A value-only message to a window of another process; it carries no pointers.
-        unsafe { SendMessageW(button, BM_CLICK, Some(WPARAM(0)), Some(LPARAM(0))) };
+        testing::send(button, BM_CLICK, 0, 0);
         0
     }
 
@@ -962,21 +754,15 @@ mod win {
             return 1;
         };
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        let centre = ((height / 2) << 16) | (width / 2);
-        let point = LPARAM(isize::try_from(centre).unwrap_or(0));
-        // SAFETY: Value-only messages to a window of another process; they carry no pointers.
-        unsafe {
-            SendMessageW(control, BM_CLICK, Some(WPARAM(0)), Some(LPARAM(0)));
-            for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
-                SendMessageW(control, message, Some(WPARAM(1)), Some(point));
-            }
-            for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
-                if PostMessageW(Some(control), message, WPARAM(1), point).is_err() {
-                    return 1;
-                }
-            }
+        let centre = testing::place_in(width / 2, height / 2);
+        testing::send(control, BM_CLICK, 0, 0);
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            testing::send(control, message, 1, centre);
         }
-        0
+        let posted = [WM_LBUTTONDOWN, WM_LBUTTONUP]
+            .into_iter()
+            .all(|message| testing::post(control, message, 1, centre));
+        i32::from(!posted)
     }
 
     /// Sends one real `SendInput` left click at a screen point (physical pixels), the way any
@@ -990,29 +776,22 @@ mod win {
             eprintln!("--inject-click needs X,Y");
             return 2;
         };
-        let event = |flags| INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
+        let sent = |flags| {
+            let event = Input::Mouse(MOUSEINPUT {
+                dwFlags: flags,
+                ..Default::default()
+            });
+            input::send(&[event]) == 1
         };
-        let size = i32::try_from(size_of::<INPUT>()).unwrap_or(0);
-        // SAFETY: Moving the cursor and sending one locally built INPUT retain no pointers; each
-        // slice is valid for its synchronous call and `size` is the size of INPUT.
-        unsafe {
-            if SetCursorPos(x, y).is_err() {
-                return 1;
-            }
-            thread::sleep(Duration::from_millis(50));
-            if SendInput(&[event(MOUSEEVENTF_LEFTDOWN)], size) != 1 {
-                return 1;
-            }
-            thread::sleep(Duration::from_millis(40));
-            i32::from(SendInput(&[event(MOUSEEVENTF_LEFTUP)], size) != 1)
+        if input::set_pointer(POINT { x, y }).is_err() {
+            return 1;
         }
+        thread::sleep(Duration::from_millis(50));
+        if !sent(MOUSEEVENTF_LEFTDOWN) {
+            return 1;
+        }
+        thread::sleep(Duration::from_millis(40));
+        i32::from(!sent(MOUSEEVENTF_LEFTUP))
     }
 
     /// Sends one real `SendInput` key-down or key-up for a virtual key written as `0x10`. Windows
@@ -1050,45 +829,33 @@ mod win {
         ])
     }
 
-    fn key_event(key: VIRTUAL_KEY, unit: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: key,
-                    wScan: unit,
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        }
+    fn key_event(key: VIRTUAL_KEY, unit: u16, flags: KEYBD_EVENT_FLAGS) -> Input {
+        Input::Key(KEYBDINPUT {
+            wVk: key,
+            wScan: unit,
+            dwFlags: flags,
+            ..Default::default()
+        })
     }
 
-    fn send_keys(events: &[INPUT]) -> i32 {
-        let size = i32::try_from(size_of::<INPUT>()).unwrap_or(0);
-        // SAFETY: `events` holds locally built INPUT values and is valid for the synchronous
-        // call, which keeps no reference; `size` is the size of INPUT.
-        let sent = unsafe { SendInput(events, size) };
-        i32::from(usize::try_from(sent).ok() != Some(events.len()))
+    fn send_keys(events: &[Input]) -> i32 {
+        i32::from(input::send(events) != events.len())
     }
 
     /// Asks Windows to put the taskbar in the foreground. Exit code 0 only if it got there.
     fn activate_taskbar() -> i32 {
-        // SAFETY: Class lookup and foreground change take no pointers beyond the constant string.
-        unsafe {
-            let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
-                return 1;
-            };
-            let _ = SetForegroundWindow(tray);
-            thread::sleep(Duration::from_millis(300));
-            i32::from(GetForegroundWindow() != tray)
-        }
+        let Some(tray) = testing::find_window(Some("Shell_TrayWnd"), None) else {
+            return 1;
+        };
+        window::activate(tray);
+        thread::sleep(Duration::from_millis(300));
+        i32::from(window::foreground() != tray)
     }
 
     /// Where Explorer records the virtual desktops of the signed-in user on Windows 11 and
     /// Windows Server 2025. Undocumented, so this is test evidence only, never server behavior.
-    const VIRTUAL_DESKTOPS_KEY: PCWSTR =
-        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
+    const VIRTUAL_DESKTOPS_KEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
     /// More desktops than a test runner ever has; a longer list is reported as an error.
     const MAX_LISTED_DESKTOPS: usize = 64;
 
@@ -1096,7 +863,7 @@ mod win {
     /// missing value prints `current none` or an empty `ids`, as on a profile that never had a
     /// second desktop. Exit code 0 when both values were read or are missing.
     fn print_virtual_desktops() -> i32 {
-        let current = match desktop_guids(w!("CurrentVirtualDesktop")) {
+        let current = match desktop_guids("CurrentVirtualDesktop") {
             Ok(Some(ids)) if ids.len() == 1 => Some(ids[0]),
             Ok(None) => None,
             Ok(Some(ids)) => {
@@ -1108,7 +875,7 @@ mod win {
                 return 1;
             }
         };
-        let ids = match desktop_guids(w!("VirtualDesktopIDs")) {
+        let ids = match desktop_guids("VirtualDesktopIDs") {
             Ok(ids) => ids.unwrap_or_default(),
             Err(error) => {
                 eprintln!("VirtualDesktopIDs: {error}");
@@ -1128,31 +895,12 @@ mod win {
     }
 
     /// The GUIDs a binary value under `VIRTUAL_DESKTOPS_KEY` holds, `None` when it is missing.
-    fn desktop_guids(value: PCWSTR) -> Result<Option<Vec<GUID>>, String> {
-        let mut data = [0_u8; 16 * MAX_LISTED_DESKTOPS];
-        let mut size = u32::try_from(data.len()).unwrap_or(0);
-        // SAFETY: `data` is writable for `size` bytes during this synchronous call, which writes
-        // at most `size` bytes and stores the length it wrote back into `size`.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                VIRTUAL_DESKTOPS_KEY,
-                value,
-                RRF_RT_REG_BINARY,
-                None,
-                Some(data.as_mut_ptr().cast()),
-                Some(&raw mut size),
-            )
-        };
-        if status == ERROR_FILE_NOT_FOUND {
+    fn desktop_guids(value: &str) -> Result<Option<Vec<GUID>>, String> {
+        let data = settings::user_bytes(VIRTUAL_DESKTOPS_KEY, value, 16 * MAX_LISTED_DESKTOPS)
+            .map_err(|error| format!("RegGetValueW failed with {}", error.0))?;
+        let Some(data) = data else {
             return Ok(None);
-        }
-        if status.is_err() {
-            return Err(format!("RegGetValueW failed with {}", status.0));
-        }
-        let data = data
-            .get(..usize::try_from(size).unwrap_or(0))
-            .unwrap_or_default();
+        };
         if data.len() % 16 != 0 {
             return Err(format!("{} bytes is not a list of GUIDs", data.len()));
         }

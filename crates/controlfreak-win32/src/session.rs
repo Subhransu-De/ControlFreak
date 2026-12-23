@@ -19,27 +19,13 @@ use windows::{
     core::PWSTR,
 };
 
-/// A call that failed, and what Windows or the check on its answer said.
-#[derive(Debug)]
-pub(crate) struct ApiError {
-    pub(crate) api: &'static str,
-    pub(crate) reason: String,
-}
-
-impl ApiError {
-    fn new(api: &'static str, reason: &impl ToString) -> Self {
-        Self {
-            api,
-            reason: reason.to_string(),
-        }
-    }
-}
+use crate::error::CallError;
 
 /// Whether someone is connected to the session, and the flags that say whether it is locked.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SessionState {
-    pub(crate) connection: WTS_CONNECTSTATE_CLASS,
-    pub(crate) flags: i32,
+pub struct SessionState {
+    pub connection: WTS_CONNECTSTATE_CLASS,
+    pub flags: i32,
 }
 
 /// Memory that the session service allocated.
@@ -56,12 +42,12 @@ impl Drop for SessionMemory {
 }
 
 /// The state of the session this process runs in.
-pub(crate) fn current() -> Result<SessionState, ApiError> {
+pub fn current() -> Result<SessionState, CallError> {
     const QUERY: &str = "WTSQuerySessionInformationW";
     let mut session = 0;
     // SAFETY: `session` is a writable local for this call.
     unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session) }
-        .map_err(|error| ApiError::new("ProcessIdToSessionId", &error))?;
+        .map_err(|error| CallError::new("ProcessIdToSessionId", &error))?;
 
     let (mut start, mut bytes) = (PWSTR::null(), 0);
     // SAFETY: Both outputs are writable locals for this call.
@@ -74,13 +60,13 @@ pub(crate) fn current() -> Result<SessionState, ApiError> {
             &raw mut bytes,
         )
     }
-    .map_err(|error| ApiError::new(QUERY, &error))?;
+    .map_err(|error| CallError::new(QUERY, &error))?;
     let record = SessionMemory {
         start,
         bytes: usize::try_from(bytes).unwrap_or(0),
     };
     if record.start.is_null() || record.bytes < size_of::<WTSINFOEXW>() {
-        return Err(ApiError::new(
+        return Err(CallError::new(
             QUERY,
             &"returned an undersized session record",
         ));
@@ -89,7 +75,7 @@ pub(crate) fn current() -> Result<SessionState, ApiError> {
     // `record` frees it.
     let info = unsafe { record.start.as_ptr().cast::<WTSINFOEXW>().read_unaligned() };
     if info.Level != 1 {
-        return Err(ApiError::new(
+        return Err(CallError::new(
             QUERY,
             &format!("returned unsupported WTSINFOEX level {}", info.Level),
         ));
@@ -104,18 +90,18 @@ pub(crate) fn current() -> Result<SessionState, ApiError> {
 
 /// The name of the desktop that receives input now, such as `Default`, or `Winlogon` for the lock
 /// screen.
-pub(crate) fn input_desktop_name() -> Result<String, ApiError> {
+pub fn input_desktop_name() -> Result<String, CallError> {
     // SAFETY: Takes flags and returns a new handle, which is closed below.
     let desktop =
         unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS::default(), false, DESKTOP_READOBJECTS) }
-            .map_err(|error| ApiError::new("OpenInputDesktop", &error))?;
+            .map_err(|error| CallError::new("OpenInputDesktop", &error))?;
     let name = desktop_name(desktop);
     // SAFETY: The handle was opened above and is closed once.
-    unsafe { CloseDesktop(desktop) }.map_err(|error| ApiError::new("CloseDesktop", &error))?;
+    unsafe { CloseDesktop(desktop) }.map_err(|error| CallError::new("CloseDesktop", &error))?;
     name
 }
 
-fn desktop_name(desktop: HDESK) -> Result<String, ApiError> {
+fn desktop_name(desktop: HDESK) -> Result<String, CallError> {
     const QUERY: &str = "GetUserObjectInformationW";
     let desktop = HANDLE(desktop.0);
     let mut required = 0;
@@ -126,7 +112,7 @@ fn desktop_name(desktop: HDESK) -> Result<String, ApiError> {
         .unwrap_or(0)
         .div_ceil(size_of::<u16>());
     if units == 0 {
-        return Err(ApiError::new(QUERY, &"returned an empty desktop name"));
+        return Err(CallError::new(QUERY, &"returned an empty desktop name"));
     }
     let mut name = vec![0_u16; units];
     // SAFETY: The buffer is writable for at least `required` bytes.
@@ -139,7 +125,7 @@ fn desktop_name(desktop: HDESK) -> Result<String, ApiError> {
             Some(&raw mut required),
         )
     }
-    .map_err(|error| ApiError::new(QUERY, &error))?;
+    .map_err(|error| CallError::new(QUERY, &error))?;
     let length = name.iter().position(|unit| *unit == 0).unwrap_or(units);
     Ok(String::from_utf16_lossy(&name[..length]))
 }

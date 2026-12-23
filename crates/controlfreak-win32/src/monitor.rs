@@ -19,10 +19,10 @@ use windows::{
     core::{BOOL, Error},
 };
 
-use super::walk::Walk;
+use crate::walk::Walk;
 
 /// The name, the bounds and the work area of a display.
-pub(crate) fn info(monitor: HMONITOR) -> Result<MONITORINFOEXW, Error> {
+pub fn info(monitor: HMONITOR) -> Result<MONITORINFOEXW, Error> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = u32::try_from(size_of::<MONITORINFOEXW>()).unwrap_or(0);
     // SAFETY: `info` is writable and says its own size, so Windows fills in the long form of the
@@ -35,14 +35,14 @@ pub(crate) fn info(monitor: HMONITOR) -> Result<MONITORINFOEXW, Error> {
 }
 
 /// The display that shows most of the window, or the one nearest to it.
-pub(crate) fn nearest(hwnd: HWND) -> Option<HMONITOR> {
+pub fn nearest(hwnd: HWND) -> Option<HMONITOR> {
     // SAFETY: Looks a handle up and returns another handle value.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     (!monitor.is_invalid()).then_some(monitor)
 }
 
 /// The DPI that applications draw for on this display.
-pub(crate) fn dpi(monitor: HMONITOR) -> Result<u32, Error> {
+pub fn dpi(monitor: HMONITOR) -> Result<u32, Error> {
     let (mut across, mut down) = (0, 0);
     // SAFETY: Both outputs are writable locals for this call.
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut across, &raw mut down) }?;
@@ -50,14 +50,14 @@ pub(crate) fn dpi(monitor: HMONITOR) -> Result<u32, Error> {
 }
 
 /// Asks Windows for physical pixels on every display, for the whole process.
-pub(crate) fn set_per_monitor_v2() -> Result<(), Error> {
+pub fn set_per_monitor_v2() -> Result<(), Error> {
     // SAFETY: Takes one of the constants Windows defines.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
 }
 
 /// The DPI awareness of this thread, and whether it is the second version of per-monitor
 /// awareness, which has the same number as the first.
-pub(crate) fn thread_awareness() -> (DPI_AWARENESS, bool) {
+pub fn thread_awareness() -> (DPI_AWARENESS, bool) {
     // SAFETY: The first call returns a value that stays good for as long as the thread runs, and
     // the others only compare and read it.
     unsafe {
@@ -82,7 +82,7 @@ unsafe extern "system" fn visit_monitor<F: FnMut(HMONITOR) -> bool>(
 
 /// Calls `visit` for every active display until it returns `false`, which Windows reports as an
 /// error. A panic in `visit` ends the walk and goes on from here.
-pub(crate) fn enumerate<F: FnMut(HMONITOR) -> bool>(visit: F) -> Result<(), Error> {
+pub fn enumerate<F: FnMut(HMONITOR) -> bool>(visit: F) -> Result<(), Error> {
     let mut walk = Walk::new(visit);
     // SAFETY: `walk` outlives this call and is used by nothing else during it. The callback never
     // unwinds into Windows.

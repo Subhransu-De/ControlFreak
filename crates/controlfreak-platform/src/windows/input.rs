@@ -1,12 +1,5 @@
-#![forbid(unsafe_code)]
-
 use controlfreak_core::VirtualDesktopDirection;
 
-use super::sys::{
-    self,
-    input::{Input, is_down as key_is_down},
-    monitor, window,
-};
 use super::{
     Duration, Instant, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, Key, KeyChordRequest, MAX_CHORD_KEYS, MAX_CLICK_COUNT, MOUSE_EVENT_FLAGS,
@@ -14,6 +7,10 @@ use super::{
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, MOVE_FRAME_MS, MouseButton, MouseClickRequest, MutationControl, POINT,
     PlatformError, VIRTUAL_KEY, current_cursor_position, thread, win32_error,
+};
+use controlfreak_win32::{
+    input::{Input, is_down as key_is_down},
+    monitor, window,
 };
 
 /// The foot of the text caret in the foreground window, in signed virtual-desktop pixels. `None`
@@ -74,7 +71,7 @@ where
                 point,
                 placement,
                 |point| {
-                    sys::input::set_pointer(point)
+                    controlfreak_win32::input::set_pointer(point)
                         .map_err(|error| win32_error("SetCursorPos", &error))
                 },
                 current_cursor_position,
@@ -986,7 +983,7 @@ fn native_layout_answer(character: char) -> LayoutAnswer {
         return LayoutAnswer::Unavailable;
     };
     let (thread, _) = window::thread_and_process(window::foreground());
-    layout_answer(sys::input::key_for(unit, thread))
+    layout_answer(controlfreak_win32::input::key_for(unit, thread))
 }
 
 /// Decodes a `VkKeyScan` result: -1 means no key; the high byte holds the Shift, Ctrl and Alt
@@ -1380,7 +1377,7 @@ fn send_releasing_if_idle(
 #[allow(clippy::unnecessary_wraps)]
 fn native_send_inputs(inputs: &[Input]) -> Result<usize, PlatformError> {
     let _timer = controlfreak_core::timing::start("send_input");
-    Ok(sys::input::send(inputs))
+    Ok(controlfreak_win32::input::send(inputs))
 }
 
 fn dispatch_inputs(
@@ -2738,7 +2735,7 @@ mod progress_tests {
 
     #[test]
     fn asking_a_real_window_tells_answered_busy_and_gone_apart() {
-        use super::super::sys::testing::{HiddenWindow, answer_messages};
+        use controlfreak_win32::{messages::answer_waiting, testing::HiddenWindow};
         use std::sync::mpsc;
         use windows::Win32::Foundation::HWND;
         let (window_sender, window_receiver) = mpsc::channel();
@@ -2751,7 +2748,7 @@ mod progress_tests {
             // the sender, which ends both phases so the window is still destroyed.
             let _ = step_receiver.recv();
             while matches!(step_receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                answer_messages();
+                answer_waiting();
                 thread::sleep(Duration::from_millis(1));
             }
         });

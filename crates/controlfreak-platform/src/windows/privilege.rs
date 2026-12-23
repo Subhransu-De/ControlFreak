@@ -1,9 +1,7 @@
-#![forbid(unsafe_code)]
-
 use controlfreak_core::{IntegrityLevel, PlatformError, SecurityContext};
 use windows::Win32::Foundation::{HWND, POINT};
 
-use super::sys::{
+use controlfreak_win32::{
     process::{Process, Token},
     window,
 };

@@ -1258,93 +1258,19 @@ mod tests {
 
 #[cfg(test)]
 pub(super) mod synthetic_benchmarks {
-    #![allow(unsafe_code)]
-
     use super::super::capture::{ocr_bitmap, recognize_bitmap};
     use super::*;
-    use windows::Win32::Graphics::Gdi::{
-        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_SWISS, FW_NORMAL, GdiFlush, OUT_DEFAULT_PRECIS,
-        PatBlt, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW, WHITENESS,
-    };
-
     /// Renders lines of black text on white into a memory bitmap and returns RGBA pixels. Nothing
     /// is read from or drawn on the screen.
-    #[allow(clippy::cast_possible_wrap)]
     fn synthetic_text_rgba(width: u32, height: u32) -> Vec<u8> {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap(),
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        // SAFETY: Every GDI object created here is selected out and deleted before return. `bits`
-        // points to `width * height * 4` bytes owned by the DIB section, which is read only after
-        // GdiFlush and before the section is deleted.
-        let mut pixels = unsafe {
-            let dc = CreateCompatibleDC(None);
-            assert!(!dc.is_invalid());
-            let bitmap = CreateDIBSection(
-                Some(dc),
-                &raw const info,
-                DIB_RGB_COLORS,
-                &raw mut bits,
-                None,
-                0,
-            )
-            .unwrap();
-            let previous_bitmap = SelectObject(dc, bitmap.into());
-            PatBlt(dc, 0, 0, width as i32, height as i32, WHITENESS).unwrap();
-            let font = CreateFontW(
-                -20,
-                0,
-                0,
-                0,
-                FW_NORMAL.0.cast_signed(),
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                u32::from(DEFAULT_PITCH.0 | FF_SWISS.0),
-                windows::core::w!("Segoe UI"),
-            );
-            let previous_font = SelectObject(dc, font.into());
-            SetTextColor(dc, windows::Win32::Foundation::COLORREF(0));
-            SetBkMode(dc, TRANSPARENT);
-            for (row, top) in (10..height.saturating_sub(30)).step_by(32).enumerate() {
-                let text: Vec<u16> =
-                    format!("Synthetic line {row} the quick brown fox jumps over 42 lazy dogs")
-                        .encode_utf16()
-                        .collect();
-                let _ = TextOutW(dc, 12, top as i32, &text);
+        let side = |length: u32| i32::try_from(length).unwrap();
+        controlfreak_win32::testing::picture(side(width), side(height), |paint| {
+            for (row, top) in (10..side(height) - 30).step_by(32).enumerate() {
+                let text =
+                    format!("Synthetic line {row} the quick brown fox jumps over 42 lazy dogs");
+                paint.text(12, top, 20, &text);
             }
-            let _ = GdiFlush();
-            let pixels =
-                std::slice::from_raw_parts(bits.cast::<u8>(), width as usize * height as usize * 4)
-                    .to_vec();
-            SelectObject(dc, previous_font);
-            let _ = DeleteObject(font.into());
-            SelectObject(dc, previous_bitmap);
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(dc);
-            pixels
-        };
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        pixels
+        })
     }
 
     fn median_ms(mut samples: Vec<Duration>) -> f64 {

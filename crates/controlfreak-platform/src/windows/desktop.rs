@@ -1,10 +1,3 @@
-#![forbid(unsafe_code)]
-
-use super::sys::{
-    com::{ComApartment, VirtualDesktops, keep_multithreaded_apartment},
-    input::pointer,
-    monitor, window,
-};
 use super::win32::{DpiAwarenessError, set_per_monitor_dpi_awareness, visit_monitors};
 use super::{
     AssertUnwindSafe, DisplayBounds, DisplayInfo, HMONITOR, HWND, MAX_WAIT_MS,
@@ -14,6 +7,11 @@ use super::{
 };
 use controlfreak_core::{
     DpiAwareness, DpiAwarenessStatus, FailureCause, ForegroundWindow, UnlistedWindow,
+};
+use controlfreak_win32::{
+    com::{ComApartment, VirtualDesktops, keep_multithreaded_apartment},
+    input::pointer,
+    monitor, window,
 };
 use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
 

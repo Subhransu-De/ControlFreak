@@ -7,6 +7,7 @@ members = [
     "crates/controlfreak-mcp",
     "crates/controlfreak-platform",
     "crates/controlfreak-server",
+    "crates/controlfreak-win32",
     "xtask",
 ]
 resolver = "3"
@@ -22,6 +23,7 @@ version = "0.3.1"
 controlfreak-core = { version = "=0.3.1", path = "crates/controlfreak-core" }
 controlfreak-mcp = { version = "=0.3.1", path = "crates/controlfreak-mcp" }
 controlfreak-platform = { version = "=0.3.1", path = "crates/controlfreak-platform" }
+controlfreak-win32 = { version = "=0.3.1", path = "crates/controlfreak-win32" }
 rmcp = { version = "=3.15.0", default-features = false, features = ["server", "transport-io"] }
 base64 = "0.23"
 png = "0.18"
@@ -32,9 +34,9 @@ thiserror = "2.0"
 tokio = { version = "1.0", features = ["io-std", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 windows = "0.101"
 
+# No crate has unsafe code, except controlfreak-win32, which has lints of its own.
 [workspace.lints.rust]
-unsafe_code = "deny"
-unsafe_op_in_unsafe_fn = "deny"
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -43,5 +45,4 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
-undocumented_unsafe_blocks = "warn"
 unwrap_used = "warn"

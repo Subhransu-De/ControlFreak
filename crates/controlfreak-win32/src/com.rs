@@ -25,7 +25,7 @@ enum Apartment {
 
 /// COM on the current thread, for as long as this lives. It cannot leave its thread, because it is
 /// this thread's initialization that it takes back.
-pub(crate) struct ComApartment {
+pub struct ComApartment {
     /// The one this thread is in, which is not always the one that was asked for.
     apartment: Apartment,
     thread: PhantomData<*const ()>,
@@ -33,12 +33,12 @@ pub(crate) struct ComApartment {
 
 impl ComApartment {
     /// Joins the multithreaded apartment.
-    pub(crate) fn multithreaded() -> Result<Self, Error> {
+    pub fn multithreaded() -> Result<Self, Error> {
         Self::initialize(Apartment::Multithreaded)
     }
 
     /// Joins a single-threaded apartment, as a thread that owns windows needs.
-    pub(crate) fn single_threaded() -> Result<Self, Error> {
+    pub fn single_threaded() -> Result<Self, Error> {
         Self::initialize(Apartment::SingleThreaded)
     }
 
@@ -82,7 +82,7 @@ impl Drop for ComApartment {
 
 /// Keeps the multithreaded apartment alive between worker threads, for the life of the process. Its
 /// objects are then not torn down whenever a short-lived worker leaves it.
-pub(crate) fn keep_multithreaded_apartment() -> Result<(), Error> {
+pub fn keep_multithreaded_apartment() -> Result<(), Error> {
     static USAGE: OnceLock<Result<(), Error>> = OnceLock::new();
     USAGE
         .get_or_init(|| {
@@ -94,7 +94,7 @@ pub(crate) fn keep_multithreaded_apartment() -> Result<(), Error> {
 }
 
 /// The shell's virtual desktops. It lives no longer than the apartment it is used in.
-pub(crate) struct VirtualDesktops<'com> {
+pub struct VirtualDesktops<'com> {
     manager: IVirtualDesktopManager,
     apartment: PhantomData<&'com ComApartment>,
 }
@@ -117,7 +117,7 @@ impl<'com> VirtualDesktops<'com> {
         }
     }
 
-    pub(crate) fn new(_: &'com ComApartment) -> Result<Self, Error> {
+    pub fn new(_: &'com ComApartment) -> Result<Self, Error> {
         // SAFETY: COM is initialized on this thread, and the class and the interface go together.
         unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }
             .map(Self::from_manager)
@@ -126,7 +126,7 @@ impl<'com> VirtualDesktops<'com> {
     /// One manager for the whole process: making one is a cross-process activation in the shell
     /// that costs milliseconds. `fresh` replaces it, for example after the shell restarted. A
     /// thread in a single-threaded apartment cannot use it and gets its own.
-    pub(crate) fn shared(apartment: &'com ComApartment, fresh: bool) -> Result<Self, Error> {
+    pub fn shared(apartment: &'com ComApartment, fresh: bool) -> Result<Self, Error> {
         if !apartment.is_multithreaded() {
             return Self::new(apartment);
         }
@@ -146,18 +146,18 @@ impl<'com> VirtualDesktops<'com> {
     }
 
     /// The desktop the window is on. The shell gives an all-zero ID for a window it does not track.
-    pub(crate) fn desktop_of(&self, hwnd: HWND) -> Result<GUID, Error> {
+    pub fn desktop_of(&self, hwnd: HWND) -> Result<GUID, Error> {
         // SAFETY: The manager is live and looks a handle up.
         unsafe { self.manager.GetWindowDesktopId(hwnd) }
     }
 
-    pub(crate) fn is_on_current(&self, hwnd: HWND) -> Result<bool, Error> {
+    pub fn is_on_current(&self, hwnd: HWND) -> Result<bool, Error> {
         // SAFETY: The manager is live and looks a handle up.
         unsafe { self.manager.IsWindowOnCurrentVirtualDesktop(hwnd) }.map(BOOL::as_bool)
     }
 
     /// Moves a window of this process to another desktop. The shell refuses any other window.
-    pub(crate) fn move_window(&self, hwnd: HWND, desktop: &GUID) -> Result<(), Error> {
+    pub fn move_window(&self, hwnd: HWND, desktop: &GUID) -> Result<(), Error> {
         // SAFETY: The manager is live, looks a handle up and reads `desktop` during the call.
         unsafe { self.manager.MoveWindowToDesktop(hwnd, desktop) }
     }

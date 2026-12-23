@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! What capture, input, the indicator and the line helper share about Windows: error text, DPI
 //! awareness and the walk over the displays.
 
@@ -20,16 +18,11 @@ use windows::{
     core::Error as WindowsError,
 };
 
-use super::sys::monitor;
+use controlfreak_win32::monitor;
 
 /// Formats a failed Win32 call the same way for every I/O-style error in this crate.
 pub(super) fn windows_error(context: &str, error: &WindowsError) -> io::Error {
     io::Error::other(format!("{context} failed: {error}"))
-}
-
-/// [`windows_error`] for the calling thread's last error.
-pub(super) fn last_windows_error(context: &str) -> io::Error {
-    windows_error(context, &WindowsError::from_thread())
 }
 
 /// Why the process cannot use physical-pixel coordinates.

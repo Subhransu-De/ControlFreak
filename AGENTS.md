@@ -9,7 +9,8 @@ Read README.md and docs/ for supported behavior, CONTRIBUTING.md for contributio
 ## Architecture and vocabulary
 
 - crates/controlfreak-core: domain types, validation, capability/permission models, and focused backend traits.
-- crates/controlfreak-platform: Windows APIs, capture, OCR, input, privilege checks, desktop arbitration, and native helper implementation.
+- crates/controlfreak-platform: capture, OCR, input, privilege checks, desktop arbitration, and native helper implementation.
+- crates/controlfreak-win32: the calls into Windows, behind functions that are safe to call with any argument. The only crate with unsafe code; it holds no policy.
 - crates/controlfreak-mcp: tool schemas, request/result translation, diagnostics, and control-session coordination.
 - crates/controlfreak-server: executable options, production wiring, helper entry points, and STDIO startup.
 
@@ -35,7 +36,7 @@ During MCP serving, reserve stdout for protocol traffic and send diagnostics to 
 
 ## Rust and native resources
 
-Keep Windows API calls in controlfreak-platform. Put new unsafe code in `src/windows/sys`, behind functions that are safe to call with any argument, in the smallest practical scope and with a nearby SAFETY explanation covering the actual preconditions and lifetime. Modules marked `#![forbid(unsafe_code)]` stay that way. Do not weaken lint or Hawk policy to conceal a problem.
+Keep Windows API calls in controlfreak-win32. The workspace forbids unsafe code everywhere else; keep it that way. A function there must be safe to call with any argument, with unsafe code in the smallest practical scope and a nearby SAFETY explanation covering the actual preconditions and lifetime. Decide what is allowed in controlfreak-platform, not there. Do not weaken lint or Hawk policy to conceal a problem.
 
 Prefer typed errors and existing validation over panics on external input. Keep native handles, helper processes, and operation leases owned through success, cancellation, and failure. Preserve the existing blocking-worker boundary for synchronous platform operations; do not block Tokio workers with Win32/OCR work.
 

@@ -27,6 +27,8 @@ The live end-to-end suites drive the real server against disposable fixture wind
 
 - `controlfreak-core` owns domain types and focused backend traits.
 - `controlfreak-platform` implements Windows capture, desktop, and input behavior.
+- `controlfreak-win32` holds the calls into Windows, behind functions that are safe to call with any
+  argument. It is the only crate with unsafe code.
 - `controlfreak-mcp` translates MCP requests and responses.
 - `controlfreak-server` wires the production backend to STDIO transport.
 - `controlfreak-installer` is a separate setup-only configuration utility. It cannot be invoked
@@ -36,7 +38,7 @@ The live end-to-end suites drive the real server against disposable fixture wind
 - `xtask` is developer-only Rust automation for packaging and release verification. It is never
   installed with ControlFreak or called by the application.
 
-Keep Windows API calls inside the platform crate. New unsafe operations belong in `src/windows/sys`, behind functions that are safe to call with any argument. They require a nearby `SAFETY` explanation and must pass the Hawk and Clippy checks. Modules marked `#![forbid(unsafe_code)]` stay that way.
+Keep Windows API calls inside `controlfreak-win32`; the workspace lints forbid unsafe code in every other crate. A new function there must be safe to call with any argument, needs a nearby `SAFETY` explanation for its unsafe operations, and must pass the Hawk and Clippy checks. Its `testing` feature is for tests and the live-test fixture and is never part of a release build.
 
 For a new tool, keep its domain request, result, and validation in `controlfreak-core`.
 In `controlfreak-mcp`, `requests.rs` decodes arguments, `schema.rs` owns the published contract,

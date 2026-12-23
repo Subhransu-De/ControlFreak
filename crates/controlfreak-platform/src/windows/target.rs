@@ -1,16 +1,10 @@
-#![forbid(unsafe_code)]
-
-use super::{
-    desktop,
-    environment::ensure_interactive_input_desktop,
-    privilege, shell,
-    sys::{
-        events::{EventHook, receive_events},
-        process::{Process, windows_directory as read_windows_directory},
-        window,
-    },
-};
+use super::{desktop, environment::ensure_interactive_input_desktop, privilege, shell};
 use controlfreak_core::{DisplayInfo, MutationControl, PlatformError, RefusalCause};
+use controlfreak_win32::{
+    events::{EventHook, receive_events},
+    process::{Process, windows_directory as read_windows_directory},
+    window,
+};
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -1199,8 +1193,8 @@ mod tests {
 
     #[test]
     fn native_owner_queries_accept_unowned_and_owned_fixture_windows() {
-        use super::super::sys::testing::HiddenWindow;
-        let create = |owner| HiddenWindow::new("STATIC", "ControlFreak target fixture", owner);
+        use controlfreak_win32::testing::HiddenWindow;
+        let create = |owner| HiddenWindow::new("ControlFreak target fixture", owner);
         let parent = create(None);
         assert!(window_owner(parent.0).unwrap().is_invalid());
         let owned = create(Some(parent.0));
@@ -1209,22 +1203,20 @@ mod tests {
 
     #[test]
     fn hosted_content_pid_finds_only_a_direct_child_of_the_content_class_in_fixture_windows() {
-        use super::super::sys::testing::{HiddenWindow, PlainClass};
-        const CORE: &str = shell::CORE_WINDOW_CLASS;
-        const FRAME: &str = "STATIC";
-        let _class = PlainClass::register(CORE);
-        let top = || HiddenWindow::new(FRAME, "ControlFreak hosted-content fixture", None);
+        use controlfreak_win32::testing::{HiddenWindow, PlainClass};
+        let core = PlainClass::register(shell::CORE_WINDOW_CLASS);
+        let top = || HiddenWindow::new("ControlFreak hosted-content fixture", None);
         let frame = top();
         assert_eq!(hosted_content_pid(frame.0), None);
         // A window of the content class that is not inside the frame is not found.
         let other_frame = top();
-        let elsewhere = HiddenWindow::child(CORE, other_frame.0);
+        let elsewhere = HiddenWindow::child_of_class(&core, other_frame.0);
         assert_eq!(hosted_content_pid(frame.0), None);
         // Only a direct child counts, not a deeper descendant.
-        let wrapper = HiddenWindow::child(FRAME, frame.0);
-        let nested = HiddenWindow::child(CORE, wrapper.0);
+        let wrapper = HiddenWindow::child(frame.0);
+        let nested = HiddenWindow::child_of_class(&core, wrapper.0);
         assert_eq!(hosted_content_pid(frame.0), None);
-        let content = HiddenWindow::child(CORE, frame.0);
+        let content = HiddenWindow::child_of_class(&core, frame.0);
         assert_eq!(hosted_content_pid(frame.0), Some(std::process::id()));
         assert_eq!(hosted_content_pid(other_frame.0), Some(std::process::id()));
         // The class goes last, once it has no windows.

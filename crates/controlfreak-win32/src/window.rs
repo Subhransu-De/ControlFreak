@@ -21,17 +21,19 @@ use windows::{
             WindowsAndMessaging::{
                 EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GET_ANCESTOR_FLAGS,
                 GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-                GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
-                GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-                IsWindowVisible, SMTO_NORMAL, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
-                ShowWindowAsync, WINDOW_LONG_PTR_INDEX, WM_NULL, WindowFromPoint,
+                GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW,
+                GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+                HWND_TOPMOST, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+                SET_WINDOW_POS_FLAGS, SMTO_NORMAL, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+                ShowWindow, ShowWindowAsync, WINDOW_LONG_PTR_INDEX, WM_NULL, WindowFromPoint,
             },
         },
     },
     core::{BOOL, Error, HSTRING},
 };
 
-use super::walk::Walk;
+use crate::walk::Walk;
 
 /// The longest class name Windows allows, with its terminator.
 const CLASS_NAME_UNITS: usize = 257;
@@ -41,28 +43,28 @@ fn existing(hwnd: HWND) -> Option<HWND> {
 }
 
 /// The window in front, or a null handle when there is none.
-pub(crate) fn foreground() -> HWND {
+pub fn foreground() -> HWND {
     // SAFETY: Takes no arguments and returns a handle value.
     unsafe { GetForegroundWindow() }
 }
 
-pub(crate) fn exists(hwnd: HWND) -> bool {
+pub fn exists(hwnd: HWND) -> bool {
     // SAFETY: Looks a handle up.
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
-pub(crate) fn is_visible(hwnd: HWND) -> bool {
+pub fn is_visible(hwnd: HWND) -> bool {
     // SAFETY: Looks a handle up.
     unsafe { IsWindowVisible(hwnd) }.as_bool()
 }
 
-pub(crate) fn is_minimized(hwnd: HWND) -> bool {
+pub fn is_minimized(hwnd: HWND) -> bool {
     // SAFETY: Looks a handle up.
     unsafe { IsIconic(hwnd) }.as_bool()
 }
 
 /// The thread and the process that own `hwnd`. Both are zero when it names no window.
-pub(crate) fn thread_and_process(hwnd: HWND) -> (u32, u32) {
+pub fn thread_and_process(hwnd: HWND) -> (u32, u32) {
     let mut process = 0;
     // SAFETY: `process` is a writable local for this call.
     let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process)) };
@@ -70,7 +72,7 @@ pub(crate) fn thread_and_process(hwnd: HWND) -> (u32, u32) {
 }
 
 /// The window's rectangle, with the invisible resize border Windows adds around it.
-pub(crate) fn rect(hwnd: HWND) -> Result<RECT, Error> {
+pub fn rect(hwnd: HWND) -> Result<RECT, Error> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is a writable local for this call.
     unsafe { GetWindowRect(hwnd, &raw mut rect) }?;
@@ -78,7 +80,7 @@ pub(crate) fn rect(hwnd: HWND) -> Result<RECT, Error> {
 }
 
 /// The window's rectangle as it is drawn, without the invisible resize border.
-pub(crate) fn frame_rect(hwnd: HWND) -> Result<RECT, Error> {
+pub fn frame_rect(hwnd: HWND) -> Result<RECT, Error> {
     let mut rect = RECT::default();
     let size = u32::try_from(size_of::<RECT>()).unwrap_or(0);
     // SAFETY: This attribute is a RECT; `rect` is a writable one and `size` is its size.
@@ -95,7 +97,7 @@ pub(crate) fn frame_rect(hwnd: HWND) -> Result<RECT, Error> {
 
 /// Whether the compositor hides the window although it counts as visible, as it does with the
 /// windows of another virtual desktop.
-pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
+pub fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0_u32;
     let size = u32::try_from(size_of::<u32>()).unwrap_or(0);
     // SAFETY: This attribute is a u32; `cloaked` is a writable one and `size` is its size.
@@ -115,17 +117,17 @@ fn window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> isize {
     unsafe { GetWindowLongPtrW(hwnd, index) }
 }
 
-pub(crate) fn style(hwnd: HWND) -> isize {
+pub fn style(hwnd: HWND) -> isize {
     window_long(hwnd, GWL_STYLE)
 }
 
-pub(crate) fn extended_style(hwnd: HWND) -> isize {
+pub fn extended_style(hwnd: HWND) -> isize {
     window_long(hwnd, GWL_EXSTYLE)
 }
 
 /// The window that owns `hwnd`, or `None` when it has no owner. An error means that Windows could
 /// not say.
-pub(crate) fn owner(hwnd: HWND) -> Result<Option<HWND>, Error> {
+pub fn owner(hwnd: HWND) -> Result<Option<HWND>, Error> {
     // SAFETY: Both calls only touch this thread's last-error value, which tells a window without an
     // owner from a failure; the call between them looks a handle up.
     let (owner, error) = unsafe {
@@ -145,12 +147,12 @@ fn ancestor(hwnd: HWND, which: GET_ANCESTOR_FLAGS) -> Option<HWND> {
 }
 
 /// The top-level window that holds `hwnd`.
-pub(crate) fn root(hwnd: HWND) -> Option<HWND> {
+pub fn root(hwnd: HWND) -> Option<HWND> {
     ancestor(hwnd, GA_ROOT)
 }
 
 /// The end of the chain of parents and owners that starts at `hwnd`.
-pub(crate) fn root_owner(hwnd: HWND) -> Option<HWND> {
+pub fn root_owner(hwnd: HWND) -> Option<HWND> {
     ancestor(hwnd, GA_ROOTOWNER)
 }
 
@@ -160,7 +162,7 @@ fn text(buffer: &[u16], length: i32) -> Option<String> {
     Some(String::from_utf16_lossy(buffer.get(..length)?))
 }
 
-pub(crate) fn class_name(hwnd: HWND) -> Option<String> {
+pub fn class_name(hwnd: HWND) -> Option<String> {
     let mut buffer = [0_u16; CLASS_NAME_UNITS];
     // SAFETY: The buffer is writable for the length that goes with it.
     let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
@@ -168,13 +170,13 @@ pub(crate) fn class_name(hwnd: HWND) -> Option<String> {
 }
 
 /// How many UTF-16 units the title has, zero for none.
-pub(crate) fn title_length(hwnd: HWND) -> usize {
+pub fn title_length(hwnd: HWND) -> usize {
     // SAFETY: Looks a handle up.
     usize::try_from(unsafe { GetWindowTextLengthW(hwnd) }).unwrap_or(0)
 }
 
 /// At most `most` UTF-16 units of the title, or `None` when there is none.
-pub(crate) fn title(hwnd: HWND, most: usize) -> Option<String> {
+pub fn title(hwnd: HWND, most: usize) -> Option<String> {
     let mut buffer = vec![0_u16; most.saturating_add(1)];
     // SAFETY: The buffer is writable for the length that goes with it.
     let length = unsafe { GetWindowTextW(hwnd, &mut buffer) };
@@ -182,20 +184,20 @@ pub(crate) fn title(hwnd: HWND, most: usize) -> Option<String> {
 }
 
 /// The window that a click at this place on the screen reaches.
-pub(crate) fn at_point(point: POINT) -> Option<HWND> {
+pub fn at_point(point: POINT) -> Option<HWND> {
     // SAFETY: Takes two numbers and returns a handle value.
     existing(unsafe { WindowFromPoint(point) })
 }
 
 /// The first direct child of `parent` with this class name.
-pub(crate) fn child_of_class(parent: HWND, class: &str) -> Option<HWND> {
+pub fn child_of_class(parent: HWND, class: &str) -> Option<HWND> {
     let class = HSTRING::from(class);
     // SAFETY: `class` is terminated and lives through the call.
     unsafe { FindWindowExW(Some(parent), None, &class, None) }.ok()
 }
 
 /// A place in the window's client area as a place on the screen.
-pub(crate) fn client_to_screen(hwnd: HWND, mut point: POINT) -> Option<POINT> {
+pub fn client_to_screen(hwnd: HWND, mut point: POINT) -> Option<POINT> {
     // SAFETY: `point` is a writable local for this call.
     unsafe { ClientToScreen(hwnd, &raw mut point) }
         .as_bool()
@@ -203,13 +205,13 @@ pub(crate) fn client_to_screen(hwnd: HWND, mut point: POINT) -> Option<POINT> {
 }
 
 /// The DPI the window draws for, or zero when it names no window.
-pub(crate) fn dpi(hwnd: HWND) -> u32 {
+pub fn dpi(hwnd: HWND) -> u32 {
     // SAFETY: Looks a handle up.
     unsafe { GetDpiForWindow(hwnd) }
 }
 
 /// What has the keyboard focus, the caret and the mouse in the thread of the window in front.
-pub(crate) fn foreground_gui() -> Result<GUITHREADINFO, Error> {
+pub fn foreground_gui() -> Result<GUITHREADINFO, Error> {
     let mut gui = GUITHREADINFO {
         cbSize: u32::try_from(size_of::<GUITHREADINFO>()).unwrap_or(0),
         ..Default::default()
@@ -220,20 +222,80 @@ pub(crate) fn foreground_gui() -> Result<GUITHREADINFO, Error> {
 }
 
 /// Asks the window to come back from the taskbar, without waiting for it.
-pub(crate) fn restore(hwnd: HWND) -> bool {
+pub fn restore(hwnd: HWND) -> bool {
     // SAFETY: Posts a request to the window's own thread.
     unsafe { ShowWindowAsync(hwnd, SW_RESTORE) }.as_bool()
 }
 
+/// Whether Windows considers the window's program to have stopped answering.
+pub fn is_hung(hwnd: HWND) -> bool {
+    // SAFETY: Looks a handle up.
+    unsafe { IsHungAppWindow(hwnd) }.as_bool()
+}
+
+/// The part of the window a program draws in, from its own top left corner. Empty when the handle
+/// names no window.
+pub fn client_rect(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a writable local for this call.
+    let _ = unsafe { GetClientRect(hwnd, &raw mut rect) };
+    rect
+}
+
+fn position(
+    hwnd: HWND,
+    (left, top, width, height): (i32, i32, i32, i32),
+    flags: SET_WINDOW_POS_FLAGS,
+) -> Result<(), Error> {
+    // SAFETY: Takes numbers; the window is looked up.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            left,
+            top,
+            width,
+            height,
+            flags | SWP_NOACTIVATE,
+        )
+    }
+}
+
+/// Moves and sizes the window (left, top, width, height) and puts it above every other, without
+/// activating it. `show` shows it too.
+pub fn place(hwnd: HWND, bounds: (i32, i32, i32, i32), show: bool) -> Result<(), Error> {
+    let shown = if show {
+        SWP_SHOWWINDOW
+    } else {
+        SET_WINDOW_POS_FLAGS::default()
+    };
+    position(hwnd, bounds, shown)
+}
+
+/// Puts the window above every other where it is, without activating it. `show` shows it too.
+pub fn raise(hwnd: HWND, show: bool) -> Result<(), Error> {
+    let shown = if show {
+        SWP_SHOWWINDOW
+    } else {
+        SET_WINDOW_POS_FLAGS::default()
+    };
+    position(hwnd, (0, 0, 0, 0), SWP_NOMOVE | SWP_NOSIZE | shown)
+}
+
+pub fn hide(hwnd: HWND) {
+    // SAFETY: Looks a handle up and changes whether the window shows.
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+}
+
 /// Asks Windows to put the window in front. `false` when Windows refuses.
-pub(crate) fn activate(hwnd: HWND) -> bool {
+pub fn activate(hwnd: HWND) -> bool {
     // SAFETY: Looks a handle up and changes which window is in front.
     unsafe { SetForegroundWindow(hwnd) }.as_bool()
 }
 
 /// Sends the window a message that does nothing and waits at most `timeout_ms` for its answer.
 /// `ERROR_TIMEOUT` means that it is busy.
-pub(crate) fn ask(hwnd: HWND, timeout_ms: u32) -> Result<(), WIN32_ERROR> {
+pub fn ask(hwnd: HWND, timeout_ms: u32) -> Result<(), WIN32_ERROR> {
     let mut result = 0_usize;
     // SAFETY: WM_NULL carries no pointers, and `result` is a writable local for this call. The two
     // other calls only touch this thread's last-error value, which SendMessageTimeoutW does not
@@ -261,7 +323,7 @@ unsafe extern "system" fn visit_window<F: FnMut(HWND) -> bool>(hwnd: HWND, data:
 
 /// Calls `visit` for every top-level window until it returns `false`, which Windows reports as an
 /// error. A panic in `visit` ends the walk and goes on from here.
-pub(crate) fn enumerate<F: FnMut(HWND) -> bool>(visit: F) -> Result<(), Error> {
+pub fn enumerate<F: FnMut(HWND) -> bool>(visit: F) -> Result<(), Error> {
     let mut walk = Walk::new(visit);
     // SAFETY: `walk` outlives this call and is used by nothing else during it. The callback never
     // unwinds into Windows.
@@ -297,13 +359,18 @@ mod tests {
             assert_eq!((title_length(hwnd), title(hwnd, 64)), (0, None));
             assert_eq!(client_to_screen(hwnd, POINT::default()), None);
             assert_eq!(dpi(hwnd), 0);
+            assert!(!is_hung(hwnd));
+            assert_eq!(client_rect(hwnd), RECT::default());
+            assert!(place(hwnd, (0, 0, 1, 1), false).is_err());
+            assert!(raise(hwnd, true).is_err());
+            hide(hwnd);
         }
         assert!(ask(strangers()[1], 50).is_err());
     }
 
     #[test]
     fn a_title_is_cut_at_the_length_that_was_asked_for() {
-        let window = super::super::testing::HiddenWindow::new("STATIC", "a title", None);
+        let window = crate::testing::HiddenWindow::new("a title", None);
         assert_eq!(title_length(window.0), 7);
         assert_eq!(title(window.0, 7).as_deref(), Some("a title"));
         assert_eq!(title(window.0, 3).as_deref(), Some("a t"));

@@ -2,8 +2,9 @@
 
 use std::{
     ffi::c_void,
+    io,
     mem::size_of,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{FromRawHandle, OwnedHandle},
 };
 
 use windows::{
@@ -14,6 +15,10 @@ use windows::{
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
         },
         System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
             SystemInformation::GetSystemWindowsDirectoryW,
             Threading::{
                 GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -24,28 +29,26 @@ use windows::{
     core::{Error, PWSTR},
 };
 
-fn raw(handle: &OwnedHandle) -> HANDLE {
-    HANDLE(handle.as_raw_handle())
-}
+use crate::{error::io_error, raw};
 
 /// Another process, opened only to ask about it.
-pub(crate) struct Process(OwnedHandle);
+pub struct Process(OwnedHandle);
 
 /// When a process started and ended. The end is zero while it runs.
-pub(crate) struct ProcessTimes {
-    pub(crate) created: FILETIME,
-    pub(crate) exited: FILETIME,
+pub struct ProcessTimes {
+    pub created: FILETIME,
+    pub exited: FILETIME,
 }
 
 impl Process {
-    pub(crate) fn open(id: u32) -> Result<Self, Error> {
+    pub fn open(id: u32) -> Result<Self, Error> {
         // SAFETY: Takes numbers and returns a new handle.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) }?;
         // SAFETY: The handle is ours alone and is closed once, on drop.
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
     }
 
-    pub(crate) fn times(&self) -> Result<ProcessTimes, Error> {
+    pub fn times(&self) -> Result<ProcessTimes, Error> {
         let (mut created, mut exited) = (FILETIME::default(), FILETIME::default());
         let (mut kernel, mut user) = (FILETIME::default(), FILETIME::default());
         // SAFETY: The handle is live and all four outputs are writable locals for this call.
@@ -61,32 +64,35 @@ impl Process {
         Ok(ProcessTimes { created, exited })
     }
 
-    /// The path of the executable, or `None` when Windows does not say or it is very long.
-    pub(crate) fn image_path(&self) -> Option<String> {
-        let mut buffer = [0_u16; 1024];
-        let mut length = u32::try_from(buffer.len()).ok()?;
-        // SAFETY: The buffer is writable for `length` units, and `length` is set to the number
-        // written, without the terminator.
-        unsafe {
-            QueryFullProcessImageNameW(
-                raw(&self.0),
-                PROCESS_NAME_WIN32,
-                PWSTR(buffer.as_mut_ptr()),
-                &raw mut length,
-            )
-        }
-        .ok()?;
-        let path = buffer.get(..usize::try_from(length).ok()?)?;
-        Some(String::from_utf16_lossy(path))
+    /// The path of the executable, or `None` when Windows does not say.
+    pub fn image_path(&self) -> Option<String> {
+        // Nearly every path fits the first; the second is the longest that Windows has.
+        [1024, 32_768].into_iter().find_map(|units| {
+            let mut buffer = vec![0_u16; units];
+            let mut length = u32::try_from(units).ok()?;
+            // SAFETY: The buffer is writable for `length` units, and `length` is set to the number
+            // written, without the terminator.
+            unsafe {
+                QueryFullProcessImageNameW(
+                    raw(&self.0),
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buffer.as_mut_ptr()),
+                    &raw mut length,
+                )
+            }
+            .ok()?;
+            let path = buffer.get(..usize::try_from(length).ok()?)?;
+            Some(String::from_utf16_lossy(path))
+        })
     }
 
-    pub(crate) fn token(&self) -> Result<Token, String> {
+    pub fn token(&self) -> Result<Token, String> {
         Token::open(raw(&self.0))
     }
 }
 
 /// The rights a process runs with.
-pub(crate) struct Token(OwnedHandle);
+pub struct Token(OwnedHandle);
 
 impl Token {
     fn open(process: HANDLE) -> Result<Self, String> {
@@ -99,12 +105,12 @@ impl Token {
     }
 
     /// The rights of this process.
-    pub(crate) fn current() -> Result<Self, String> {
+    pub fn current() -> Result<Self, String> {
         // SAFETY: Returns a constant that stands for this process and is never closed.
         Self::open(unsafe { GetCurrentProcess() })
     }
 
-    pub(crate) fn is_elevated(&self) -> Result<bool, String> {
+    pub fn is_elevated(&self) -> Result<bool, String> {
         let mut elevation = TOKEN_ELEVATION::default();
         let mut returned = 0;
         // SAFETY: This class of information is a TOKEN_ELEVATION; the output is a writable one, and
@@ -126,7 +132,7 @@ impl Token {
     }
 
     /// The last part of the security identifier that names the integrity level.
-    pub(crate) fn integrity_rid(&self) -> Result<u32, String> {
+    pub fn integrity_rid(&self) -> Result<u32, String> {
         let mut required = 0;
         // SAFETY: Without a buffer the call only reports the length it needs.
         let first = unsafe {
@@ -179,9 +185,30 @@ impl Token {
     }
 }
 
+/// Every process that runs now.
+pub fn snapshot() -> io::Result<Vec<PROCESSENTRY32W>> {
+    // SAFETY: Takes numbers and returns a new handle.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(io_error)?;
+    // SAFETY: The handle is ours alone and is closed once, on drop.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+        ..Default::default()
+    };
+    let mut entries = Vec::new();
+    // SAFETY: The handle is live, and `entry` is writable and says its own size.
+    let mut more = unsafe { Process32FirstW(raw(&snapshot), &raw mut entry) };
+    while more.is_ok() {
+        entries.push(entry);
+        // SAFETY: As above.
+        more = unsafe { Process32NextW(raw(&snapshot), &raw mut entry) };
+    }
+    Ok(entries)
+}
+
 /// The directory Windows is installed in. Asked from Windows, because a parent process can change
 /// the environment variable that also names it.
-pub(crate) fn windows_directory() -> Option<String> {
+pub fn windows_directory() -> Option<String> {
     let mut buffer = [0_u16; 512];
     // SAFETY: The buffer is writable for the length that goes with it.
     let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) };
@@ -207,6 +234,13 @@ mod tests {
         assert_eq!(opened.integrity_rid(), current.integrity_rid());
         assert_eq!(opened.is_elevated(), current.is_elevated());
         assert!(opened.integrity_rid().unwrap() > 0);
+    }
+
+    #[test]
+    fn this_process_is_among_those_that_run() {
+        let entries = snapshot().unwrap();
+        let own = std::process::id();
+        assert!(entries.iter().any(|entry| entry.th32ProcessID == own));
     }
 
     #[test]

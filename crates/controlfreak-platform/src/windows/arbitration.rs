@@ -1,11 +1,9 @@
-#![forbid(unsafe_code)]
-
 use std::{
     sync::{Mutex, mpsc},
     thread::{self, JoinHandle},
 };
 
-use super::sys::mutex::NamedMutex;
+use controlfreak_win32::mutex::NamedMutex;
 
 pub struct DesktopArbitrator {
     sender: mpsc::Sender<Command>,

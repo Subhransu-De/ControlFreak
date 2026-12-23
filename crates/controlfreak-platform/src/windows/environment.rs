@@ -1,9 +1,7 @@
-#![forbid(unsafe_code)]
-
 use controlfreak_core::PlatformError;
 use windows::Win32::System::RemoteDesktop::{WTS_SESSIONSTATE_UNLOCK, WTSActive};
 
-use super::sys::session::{self, ApiError};
+use controlfreak_win32::{CallError, session};
 
 pub(super) fn ensure_interactive_input_desktop(operation: &str) -> Result<(), PlatformError> {
     let session = session::current().map_err(environment_api_error)?;
@@ -43,10 +41,10 @@ fn environment_error(operation: &str, reason: impl Into<String>) -> PlatformErro
     }
 }
 
-fn environment_api_error(ApiError { api, reason }: ApiError) -> PlatformError {
+fn environment_api_error(CallError { call, reason }: CallError) -> PlatformError {
     PlatformError::Failed {
         cause: controlfreak_core::FailureCause::ControlEnvironmentUnavailable,
-        operation: api.to_owned(),
-        reason: format!("could not validate the Windows input environment with {api}: {reason}"),
+        operation: call.to_owned(),
+        reason: format!("could not validate the Windows input environment with {call}: {reason}"),
     }
 }
