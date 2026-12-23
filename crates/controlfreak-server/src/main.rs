@@ -266,7 +266,7 @@ async fn run_server(profile: Profile) -> Result<(), Box<dyn Error + Send + Sync>
             });
         }
         let glow_stop = stop.clone();
-        let backend = platform_backend(security_context)?;
+        let backend = platform_backend(security_context, Some(Arc::clone(&signals)))?;
         // Sets awareness now rather than at the first tool call. A refusal does not stop startup:
         // captures and input report it, and get_server_status shows it as degraded.
         if let Some(status) = backend.dpi_awareness()
@@ -403,6 +403,7 @@ fn run_uia_helper() -> Result<(), Box<dyn Error + Send + Sync>> {
 
 fn platform_backend(
     security_context: SecurityContext,
+    signals: Option<Arc<controlfreak_platform::SessionSignals>>,
 ) -> Result<Box<dyn PlatformBackend>, Box<dyn Error + Send + Sync>> {
     let executable = env::current_exe()?;
     let helper = OcrHelperCommand::new(&executable).arg("--ocr-helper");
@@ -410,13 +411,14 @@ fn platform_backend(
         helper,
         executable,
         security_context,
+        signals,
     ))
 }
 
 fn print_capabilities() -> Result<(), Box<dyn Error + Send + Sync>> {
     let security_context = controlfreak_platform::server_security_context()?;
     // The same helpers as the server, so the report probes OCR the way the server runs it.
-    let backend = platform_backend(security_context)?;
+    let backend = platform_backend(security_context, None)?;
     // The server starts the session lamp with every session; this process starts none.
     let report = backend
         .report()

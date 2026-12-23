@@ -28,7 +28,7 @@ pub mod packaging_tests;
 use windows as implementation;
 
 #[cfg(target_os = "windows")]
-pub use implementation::{DesktopArbitrator, ManagedChild, SessionSignals, UserStop};
+pub use implementation::{DesktopArbitrator, ManagedChild, Mark, SessionSignals, UserStop};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OcrHelperCommand {
@@ -66,17 +66,20 @@ pub fn backend() -> Box<dyn PlatformBackend> {
 
 /// The production backend: OCR runs in `ocr_helper`, UI Automation queries run in
 /// `server_executable --uia-helper`, and a refused foreground request in `focus_window` is asked
-/// once more through `server_executable --activation-helper`.
+/// once more through `server_executable --activation-helper`. Actions report what they do to `signals`,
+/// for the session tab and the glow helper; `None` is a backend without an indicator.
 #[cfg(target_os = "windows")]
 pub fn backend_with_helpers_and_security(
     ocr_helper: OcrHelperCommand,
     server_executable: PathBuf,
     security_context: SecurityContext,
+    signals: Option<std::sync::Arc<SessionSignals>>,
 ) -> Box<dyn PlatformBackend> {
     Box::new(
         implementation::Backend::with_ocr_helper_and_security(ocr_helper, security_context)
             .with_uia_helper(OcrHelperCommand::new(&server_executable).arg("--uia-helper"))
-            .with_activation_helper(server_executable),
+            .with_activation_helper(server_executable)
+            .with_signals(signals),
     )
 }
 

@@ -11,67 +11,74 @@ and shows the user that an agent is in control.
 - The hold is a backstop. If a client forgets to end the session, it closes when the hold ends. A session that starts on its own and keeps working holds for at least 20 seconds after its second action, and grows with the gaps between actions, within the same cap.
 - Only one ControlFreak server can own the desktop. A second server gets `desktop_in_use`.
 - An input tool checks its arguments before it takes the desktop. A request with invalid arguments is refused with `status: "not_started"`: it starts no session, arms no hold and shows no indicator. Checks that need the desktop, such as the target window, the display or an `observation_id`, run after the session starts.
-- Observation tools never start a session. Tools that read the screen (captures, OCR and the waits) make the tab show "ControlFreak is reading the screen" for about 1.5 seconds. That state owns nothing: no lamp, no Esc, no Stop button, and it never hides an owned session or a warning.
+- Observation tools never start a session. Tools that read the screen (captures, OCR and the waits) make the tab show "agent is reading the screen" for about 1.5 seconds. That state owns nothing: no line, no Esc, no Stop button, and it never hides an owned session or a warning.
 - The session tab and its Stop button start on the first screen read or the first session, whichever comes first, and the Esc monitor starts with the first session only. Neither starts with the server. If they cannot start, the server still runs and read-only tools work; the session is refused with `indicator_unavailable` and the reason, and the next session tries again.
 - If the tab fails after it started, admission closes for the rest of the server's life. The reason is kept: refused actions include it, `get_server_status` reports it in `safety_indicator.reason` with `status` `degraded`, and it is logged to standard error as `session_tab_failed`.
-- If Windows reports no display, or a display with no area, while no session is owned, the tab and the hidden lamp read the displays again at their next safety check instead of failing. Admission stays open. The start of such a gap is logged once: the tab logs `session_tab_display_gap` to standard error, and the lamp helper's `desktop_glow_display_gap` goes to the glow log when `CONTROLFREAK_GLOW_ERROR_LOG` is set. While a session is owned the same reading still closes admission, and the lamp refuses to confirm that it is visible, so input is refused while Windows reports no display.
+- If Windows reports no display, or a display with no area, while no session is owned, the tab and the hidden line read the displays again at their next safety check instead of failing. Admission stays open. The start of such a gap is logged once: the tab logs `session_tab_display_gap` to standard error, and the line helper's `desktop_glow_display_gap` goes to the glow log when `CONTROLFREAK_GLOW_ERROR_LOG` is set. While a session is owned the same reading still closes admission, and the line helper refuses to confirm that it is visible, so input is refused while Windows reports no display.
 
 ## Indicator
 
-While a session is active, a steady turquoise lamp runs along the top edge of every display, and
-a tab hangs from it in the middle of each display. Turquoise is the color SAE J3134 recommends for
-lamps that show an automated system is driving a car.
+While a session is active, one blue pen line runs around every display, just above the taskbar. A
+loop in each side keeps level with the pointer, and a few words in the middle of the top side say
+what the agent is doing. The words, the line beside them and the control next to them are the
+session tab.
 
-| State | Lamp | Tab |
-| --- | --- | --- |
-| Working | Turquoise | "An agent is using this PC", "ControlFreak is working", "Press Esc to stop" |
-| Waiting | Turquoise | "An agent is using this PC", "ControlFreak is waiting for the next action" once no action has run for 1 second. No Esc hint: Esc goes to the application |
-| Reading the screen | Off | "ControlFreak is reading the screen", "It is not using the keyboard or mouse", for about 1.5 seconds after a capture or OCR call, only when no session is owned |
-| Stopping | Unchanged | "Stopping desktop control", "ControlFreak is releasing held keys and mouse buttons" |
-| Cleanup failed | Amber double line | "A key or mouse button may still be held" and steps to release it |
-| Stopped by you | Off | "You stopped the agent", then how to allow input again, with an **Allow again** control. It stays until you press it or the server exits |
-| Session ended | Off | "This PC is yours again" for 1 second after `end_control_session` or a hold ending, 2.5 seconds after a client stop |
+| State | Line | Words | Control |
+| --- | --- | --- | --- |
+| Working | Blue, with loops | "an agent is using this PC" for the first 3 seconds, then "agent is clicking", "typing", "scrolling", "dragging", "pointing" or "working" | "esc to stop" |
+| Waiting | Blue, loops pulled into small knots | "agent is waiting" once no action has run for 1 second. Esc goes to the application | "stop" |
+| Reading the screen | Off | "agent is reading the screen", for about 1.5 seconds after a capture or OCR call, only when no session is owned | None |
+| Stopping | Unchanged, or cut in five places after your own stop | "stopping, letting go of every key" | None |
+| Cleanup failed | Amber double line, still | "a key or mouse button may be stuck", and a card with steps to release it | None |
+| Stopped by you | Off | "you stopped the agent", and a card that says how to allow input again. It stays until you allow it or the server exits | "allow again" |
+| Session ended | Off | "all yours again" for 1 second after `end_control_session` or a hold ending. After a client stop, "agent stopped, restart your agent app" for 2.5 seconds | None |
 
-- For the first 3 seconds of a session the tab shows two lines. It then shrinks to one row:
-  "An agent is using this PC" and "ControlFreak is working" with "Esc to stop", or "ControlFreak is waiting for the next action" without it. The tab is narrower while it waits, because Esc does not stop then. A session that starts within a minute of the last one ending, such as a run of
-  one-shot actions, starts as one row. Every change of message, including from two lines to one
-  row, appears at once at full strength; only the tab appearing and disappearing fades.
-- After a normal end, "This PC is yours again" is one row. After a client stop it has a
-  second line: "Restart your agent app to use ControlFreak".
-- After you stop the agent with Esc or the Stop button, the tab stays once the stopped work has finished. It says "You stopped the agent", "Press Allow again with a mouse, touch or pen to let ControlFreak act." and "Using a screen reader or voice control? Restart your agent app instead.", with an **Allow again** control under it. The lamp is off.
-- An elevated server shows a red lamp and an "Administrator" label on the tab. The label stays
-  while stopping and after a cleanup failure, when the lamp becomes the amber double line.
-- After a cleanup failure, the lamp becomes a double amber line and the tab stays, unchanged,
-  until the server exits. It says "ControlFreak stopped but could not confirm it released
-  everything", then three steps: "Press and release any key or mouse button that seems stuck",
-  "If typing or the pointer still misbehaves, sign out or restart Windows" and "Restart your
-  agent app to use ControlFreak again". On a display too short for all of it, the tab drops the
-  first sentence, then the last step, without rewording the rest.
+- The line grows out of the words when a session starts, with a visible piece from the first frame,
+  and runs back into them when it ends. Input waits until the helper confirms that first frame.
+- A loop trails the pointer, leans the way it goes and dips in for a click or a key. It keeps clear
+  of the words and the corners. On a display without the pointer the line has no loops.
+- The helper draws a mark around what the agent touched, for about a second and a half: a ring
+  around a click, or around the words that `click_text` found; a "?" beside the ring when the
+  watched window did not change; an arrow for a scroll; a dashed line for a drag; and a wavy line
+  under typed text, in applications that tell Windows where their text caret is. The server sends the
+  helper places on the screen only, never text, keys or window names. An action never waits for its
+  mark, and a mark that cannot be drawn is dropped.
+- A session that starts within a minute of the last one ending, such as a run of one-shot actions,
+  skips the introduction. Every change of words appears at once at full strength; only the tab
+  appearing and disappearing fades.
+- An elevated server draws the line and the words in red and adds the word "administrator". Both stay
+  while stopping. After a cleanup failure the line is amber and double, and the word stays.
+- After a cleanup failure, the tab stays, unchanged, until the server exits. The card says
+  "ControlFreak stopped but could not confirm it released everything", then three steps: "Press and
+  release any key or mouse button that seems stuck", "If typing or the pointer still misbehaves,
+  sign out or restart Windows" and "Restart your agent app to use ControlFreak again". On a display
+  too short for all of it, the card drops the first sentence, then the last step, without rewording
+  the rest.
 - Stopping and a possible held key appear at once at full strength, even mid-fade.
-- The tab follows the virtual desktop of the foreground window, like the lamp.
-- Each tab window is named with the words the tab shows, so screen readers can read it; an
-  elevated server's name says "Running as administrator", and after a cleanup failure the name
-  keeps the whole warning, even on a short display. A session that introduces itself,
-  stopping, a possible held key, your stop, and the handback after a client stop also raise a system alert once the
-  tab is fully on screen. Working and waiting, and quick returns within a minute, only rename the
-  window.
-- On a narrow display, or with a large Windows text size, the stop key moves under the message
-  instead of being cut off. If a tab still does not fit its display, its type steps down from the
-  Windows text size until it does, never below 100%. A cleanup-failure warning first gives up
-  its first sentence and last step, keeping the type size.
-- The lamp and the tab are excluded from screen capture, so screenshots never show them.
-- Both are click-through and never take the focus, except for the Stop button described below.
-- While the tab says "working" or "waiting", a **Stop agent** button hangs under it. It is a native button, so a mouse, a finger, a pen and accessibility tools that invoke it through UI Automation can press it. A tool that works by injecting pointer or key input cannot, and an on-screen keyboard sends keys, which the button drops too. It is drawn in the tab's own style, with the same colors, type and rounded corners, lightens under the pointer and darkens while pressed. It never takes focus, follows the display's DPI and the Windows text size, uses the system colors in High Contrast, and is excluded from screen capture. It appears only with a steady tab and never during stopping, a held-key warning, a handback or reading.
+- The tab follows the virtual desktop of the foreground window, like the line.
+- Each tab window is named in whole sentences that stay the same while the painted words change with
+  every action: "An agent is using this PC. ControlFreak is working. Esc to stop." An elevated
+  server's name says "Running as administrator", and after a cleanup failure the name keeps the whole
+  warning, even on a short display. A session that introduces itself, stopping, a possible held key,
+  your stop, and the handback after a client stop also raise a system alert once the tab is fully on
+  screen. Working and waiting, and quick returns within a minute, only rename the window.
+- The words follow the Windows text size, and the gap in the line grows with them. If a tab does not
+  fit its display, its type steps down until it does, never below 100% for a card. A display too
+  narrow for the words and a stretch of line on each side gives its whole top side to the words.
+- The line, the marks and the tab are excluded from screen capture, so screenshots never show them.
+- All are click-through and never take the focus, except for the control described below. The line is
+  a thin window along each edge; nothing covers the middle of the screen.
+- While the tab says the agent works or waits, a **Stop agent** button stands beside the words, labelled "esc to stop" or "stop". It is a native button, so a mouse, a finger, a pen and accessibility tools that invoke it through UI Automation can press it. A tool that works by injecting pointer or key input cannot, and an on-screen keyboard sends keys, which the button drops too. It is drawn in the tab's own ink, takes a tint under the pointer and fills with ink while pressed. Its accessible name is always "Stop agent". It never takes focus, follows the display's DPI and the Windows text size, uses the system colors in High Contrast, and is excluded from screen capture. It appears only with a steady tab and never during stopping, a held-key warning, a handback or reading.
 - The agent cannot press the button. Only mouse and key messages from input hardware are accepted: injected input (`SendInput` and its relatives), messages posted by another process and messages with an unreadable origin are dropped before the button sees them. A pointer action on the button is refused anyway, with reason `own_indicator`, because the window under the point belongs to ControlFreak, not to the approved target. Pressing it is a user stop, with the same effects as Esc.
-- **Allow again** hangs under the tab after your own stop, once the stopped work has finished. It has the Stop button's look, size and place. Only a press with a mouse, finger, pen or touchpad counts: it takes only mouse messages whose origin is input hardware from a pointing device, ignores `BM_CLICK`, `WM_CLOSE` and keys, and is not a standard button, so UI Automation offers no Invoke action for it. Screen-reader, voice-control and switch-access users therefore cannot press it; the tab tells them to restart the agent app instead, and its window name and system alert carry that sentence. Its accessible name is "Allow again, with a mouse, touch or pen only". It never takes focus and is excluded from screen capture.
-- The tab says "Press Esc to stop" only while the keyboard hook is confirmed installed and the agent is working. A session is admitted only after the monitor confirms the hook, waiting at most 2 seconds, so a physical Esc is caught from the first action. If the hook cannot be installed or is not confirmed in time, `begin_control_session` and input tools are refused with that reason, the session is released and the next session tries again.
-- Nothing pulses. With Windows animation effects off, the tab and lamp also appear and disappear
-  without fading.
-- With a High Contrast theme on, both use the theme's colors, and an elevated server's lamp is
-  thicker instead of red.
+- **Allow again** stands beside "you stopped the agent" after your own stop, once the stopped work has finished. It has the Stop button's look and place. It ignores a press that begins within a second of it appearing, so the second click of a double click on Stop cannot allow input again. Only a press with a mouse, finger, pen or touchpad counts: it takes only mouse messages whose origin is input hardware from a pointing device, ignores `BM_CLICK`, `WM_CLOSE` and keys, and is not a standard button, so UI Automation offers no Invoke action for it. Screen-reader, voice-control and switch-access users therefore cannot press it; the card tells them to restart the agent app instead, and the tab's window name and system alert carry that sentence. Its accessible name is "Allow again, with a mouse, touch or pen only". It never takes focus and is excluded from screen capture.
+- The control says "esc to stop" only while the keyboard hook is confirmed installed and the agent is working. A session is admitted only after the monitor confirms the hook, waiting at most 2 seconds, so a physical Esc is caught from the first action. If the hook cannot be installed or is not confirmed in time, `begin_control_session` and input tools are refused with that reason, the session is released and the next session tries again.
+- With Windows animation effects off, the line is whole at once and holds still without loops, and the
+  marks appear finished. Nothing fades.
+- With a High Contrast theme on, everything uses the theme's colors, and an elevated server's line is
+  thicker instead of red. A cleanup failure is told apart by its double line.
 - The tab sits at the top center of each display, where some apps put their own bars, such as the
-  Remote Desktop connection bar or a meeting app's sharing bar. Clicks pass through the tab to
-  them, but the tab can hide them while a session holds the PC.
+  Remote Desktop connection bar or a meeting app's sharing bar. Clicks pass through the words to
+  them, but the words can hide them while a session holds the PC.
 
 | Setting | Effect |
 | --- | --- |
@@ -79,9 +86,9 @@ lamps that show an automated system is driving a car.
 | `CONTROLFREAK_GLOW_MAX_HOLD_MS` | Upper bound for every hold. |
 | `CONTROLFREAK_GLOW_ERROR_LOG` | Appends indicator errors to this file. Off by default. |
 
-The lamp follows the virtual desktop of the foreground window. Windows reports no desktop for the taskbar, the desktop and the Start surfaces, which belong to every desktop. The lamp helper and the tab then stay where they are instead of failing, so a shell window in front never ends the helper or blocks a session.
+The line follows the virtual desktop of the foreground window. Windows reports no desktop for the taskbar, the desktop and the Start surfaces, which belong to every desktop. The line helper and the tab then stay where they are instead of failing, so a shell window in front never ends the helper or blocks a session.
 
-The indicator is event driven. An idle server has no polling loop for it: the tab thread, the Esc monitor and the stop notification sleep until a session, stop, observation or Windows message wakes them, with a safety check that wakes them at least every 2 to 5 seconds. While a session is owned, the session worker looks at the lock state and the input desktop every 50 ms, because ending the session on a lock or desktop switch during a hold is a safety invariant. A helper that cannot be stopped is retried with a growing delay and abandoned after about a minute, with the reason on standard error.
+The indicator is event driven. While the line is shown, its helper looks at the pointer 20 times a second and draws only when something moved. An idle server has no polling loop for it: the tab thread, the Esc monitor and the stop notification sleep until a session, stop, observation or Windows message wakes them, with a safety check that wakes them at least every 2 to 5 seconds. While a session is owned, the session worker looks at the lock state and the input desktop every 50 ms, because ending the session on a lock or desktop switch during a hold is a safety invariant. A helper that cannot be stopped is retried with a growing delay and abandoned after about a minute, with the reason on standard error.
 
 ## Stopping
 
@@ -107,7 +114,7 @@ After a stop:
 
 Only the user can allow input again. No tool can.
 
-- After your own stop with Esc or the Stop button, and once the stopped work has finished, press **Allow again** on the tab with a mouse, touch or pen. Nothing resumes on its own: the tab goes away, and the agent's next action starts a new session with the lamp, the tab and the Esc check, as any session does. The agent should ask you before it resumes.
+- After your own stop with Esc or the Stop button, and once the stopped work has finished, press **Allow again** on the tab with a mouse, touch or pen. Nothing resumes on its own: the tab goes away, and the agent's next action starts a new session with the line, the tab and the Esc check, as any session does. The agent should ask you before it resumes.
 - After a client stop (`stop_desktop_work`, even after your own stop), a failure of the tab, or a key or button that may still be held, input stays closed until you restart this server from the MCP client: use the client's server restart control, or fully quit and reopen the client. Then list windows and begin a new session.
 - With a screen reader, voice control or switch access, restart the server the same way: Allow again does not accept UI Automation or any other input that does not come from a mouse, touch screen or pen.
 
@@ -127,6 +134,6 @@ To cancel a single request without stopping the server, send the MCP `notificati
 
 ## Elevated mode
 
-ControlFreak runs with the Windows token of the MCP client that starts it and never requests elevation itself. When started by an elevated client, the server starts normally without extra flags, reports elevation and the integrity level in `get_server_status` (`server_elevated: true`, `windows_integrity_level`) and `--print-capabilities` (`security_context.elevated: true`, `security_context.windows_integrity_level`), and marks active sessions with a red lamp and an "Administrator" label on the session tab.
+ControlFreak runs with the Windows token of the MCP client that starts it and never requests elevation itself. When started by an elevated client, the server starts normally without extra flags, reports elevation and the integrity level in `get_server_status` (`server_elevated: true`, `windows_integrity_level`) and `--print-capabilities` (`security_context.elevated: true`, `security_context.windows_integrity_level`), and marks active sessions with a red line and the word "administrator" on the session tab.
 
 Even when elevated, ControlFreak never acts on the lock screen, the UAC prompt, another input desktop, or a window with a higher integrity level. See [SECURITY.md](../SECURITY.md).

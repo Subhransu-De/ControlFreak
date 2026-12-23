@@ -79,12 +79,15 @@ mod environment;
 mod glow;
 mod indicator;
 mod input;
+mod mark;
+mod pen;
 mod privilege;
 mod process;
 mod settle;
 mod shell;
 mod stop;
 mod win32;
+pub use mark::Mark;
 pub use stop::{SessionSignals, UserStop};
 
 pub use arbitration::DesktopArbitrator;
@@ -246,6 +249,8 @@ pub struct Backend {
     element_refs: uia::ElementRefs,
     accessibility: Mutex<AccessibilityState>,
     security_context: SecurityContext,
+    /// Tells the session tab and the glow helper what an action does. `None` without an indicator.
+    signals: Option<Arc<SessionSignals>>,
 }
 
 /// What the UI Automation helper last showed about the accessibility capability.
@@ -426,6 +431,7 @@ impl Backend {
             element_refs: uia::ElementRefs::default(),
             accessibility: Mutex::new(AccessibilityState::NotAsked),
             security_context,
+            signals: None,
         }
     }
 
@@ -444,6 +450,13 @@ impl Backend {
     #[must_use]
     pub fn with_uia_helper(mut self, command: OcrHelperCommand) -> Self {
         self.uia_helper = Some(command);
+        self
+    }
+
+    /// Reports what each action does to `signals`, for the words on the line and the marks.
+    #[must_use]
+    pub fn with_signals(mut self, signals: Option<Arc<SessionSignals>>) -> Self {
+        self.signals = signals;
         self
     }
 
@@ -1047,6 +1060,7 @@ impl OcrBackend for Backend {
         let x = candidate.x.saturating_add(candidate.width / 2);
         let y = candidate.y.saturating_add(candidate.height / 2);
         control.check("click_text")?;
+        let half = |length: u32| i32::try_from(length / 2).unwrap_or(0);
         let result = self.click_mouse_at_generation(
             &MouseClickRequest {
                 display_id: request.region.display_id.clone(),
@@ -1060,6 +1074,7 @@ impl OcrBackend for Backend {
             },
             control,
             Some(input_generation),
+            (half(candidate.width), half(candidate.height)),
         )?;
         Ok(ClickTextResult {
             matched_text: candidate,
@@ -1192,6 +1207,7 @@ impl WindowBackend for Backend {
         let _apartment = initialize_com()?;
         let manager = virtual_desktop_manager()?;
         let _guard = self.lock_input(control)?;
+        self.begin(indicator::Doing::Working);
         ensure_interactive_input_desktop("switch_virtual_desktop")?;
         // Read under the input lock, so another of this server's actions cannot move the
         // foreground between this reading and the first shortcut.
@@ -1241,6 +1257,7 @@ impl WindowBackend for Backend {
         ensure_dpi_awareness()?;
         validate_observation(&request.observation)?;
         let _guard = self.lock_input(control)?;
+        self.begin(indicator::Doing::Working);
         ensure_interactive_input_desktop("focus_window")?;
         control.check("focus_window")?;
         let approved = control

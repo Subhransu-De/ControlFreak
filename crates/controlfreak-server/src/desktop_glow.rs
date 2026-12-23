@@ -14,7 +14,7 @@ use std::{
 
 use controlfreak_core::{MutationControl, StopController};
 use controlfreak_mcp::{ActivityIndicator, IndicatorHealth, IndicatorLevel};
-use controlfreak_platform::{ManagedChild, SessionSignals};
+use controlfreak_platform::{ManagedChild, Mark, SessionSignals};
 
 const TEST_DISABLE_ENV: &str = "CONTROLFREAK_DISABLE_DESKTOP_GLOW_FOR_TESTS";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -79,6 +79,8 @@ enum ActorRequest {
     Shutdown {
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    /// Decoration around what an action touched. Nobody waits for it.
+    Mark(Mark),
 }
 
 enum GlowCommand {
@@ -158,6 +160,11 @@ impl DesktopGlow {
                 );
             })
             .map_err(|error| format!("desktop glow actor could not start: {error}"))?;
+        // A full queue or a stopped actor drops the mark: an action never waits for its picture.
+        let marks = sender.clone();
+        signals.draw_marks_with(move |mark| {
+            let _ = marks.try_send(ActorRequest::Mark(mark));
+        });
         Ok(Self {
             lamp_shown: false,
             draining: None,
@@ -312,6 +319,7 @@ fn actor_loop(
     let mut shutdown_requested = false;
     let mut shutdown_acknowledged = false;
     let mut warning_sent = false;
+    let mut cut_sent = false;
     let mut deferred = None;
 
     loop {
@@ -354,6 +362,20 @@ fn actor_loop(
                             },
                         );
                         sequence = sequence.wrapping_add(1);
+                    }
+                }
+                ActorRequest::Mark(mark) => {
+                    // The helper does not answer a mark, so it takes no sequence number.
+                    if visible
+                        && matches!(current_health(health), IndicatorHealth::Healthy)
+                        && let Err(error) =
+                            send_command(&mut process.stdin, generation, 0, &format!("MARK {mark}"))
+                    {
+                        mark_unhealthy(
+                            health,
+                            cancellation,
+                            format!("desktop glow mark write failed: {error}"),
+                        );
                     }
                 }
                 ActorRequest::Shutdown { reply } => {
@@ -466,7 +488,31 @@ fn actor_loop(
             }
         }
 
-        // Once input may still be held, the lamp turns amber until the helper exits. The stop
+        // The user's stop cuts the line that is still on screen; the next session draws a new one.
+        cut_sent &= visible;
+        if visible
+            && !cut_sent
+            && !shutdown_requested
+            && stop.user_may_rearm()
+            && matches!(current_health(health), IndicatorHealth::Healthy)
+        {
+            cut_sent = true;
+            if let Err(error) = watch_command(
+                &mut process.stdin,
+                generation,
+                (&mut sequence, &mut pending),
+                ("TONE CUT", "TONE_CUT"),
+                now + COMMAND_TIMEOUT,
+            ) {
+                mark_unhealthy(
+                    health,
+                    cancellation,
+                    format!("desktop glow tone write failed: {error}"),
+                );
+            }
+        }
+
+        // Once input may still be held, the line turns amber until the helper exits. The stop
         // latch never clears, so one acknowledged tone per helper is enough.
         if !warning_sent
             && !shutdown_requested
@@ -1056,7 +1102,7 @@ mod tests {
         for gone in ["HIDDEN", "STOPPED"] {
             assert_eq!(lamp_shown_after(gone), Some(false), "{gone}");
         }
-        for unchanged in ["PONG", "TONE_WARNING", "TONE_NORMAL"] {
+        for unchanged in ["PONG", "TONE_WARNING", "TONE_NORMAL", "TONE_CUT"] {
             assert_eq!(lamp_shown_after(unchanged), None, "{unchanged}");
         }
     }
