@@ -26,9 +26,8 @@ enum Apartment {
 /// COM on the current thread, for as long as this lives. It cannot leave its thread, because it is
 /// this thread's initialization that it takes back.
 pub(crate) struct ComApartment {
+    /// The one this thread is in, which is not always the one that was asked for.
     apartment: Apartment,
-    /// False when the host had already initialized this thread with another apartment model.
-    uninitialize: bool,
     thread: PhantomData<*const ()>,
 }
 
@@ -43,39 +42,41 @@ impl ComApartment {
         Self::initialize(Apartment::SingleThreaded)
     }
 
-    fn initialize(apartment: Apartment) -> Result<Self, Error> {
+    fn initialize(wanted: Apartment) -> Result<Self, Error> {
+        match Self::join(wanted) {
+            // The thread is in the other kind of apartment already and stays there, where COM works
+            // too. Joining that one counts this use of it, so COM does not end with the other.
+            Err(error) if error.code() == RPC_E_CHANGED_MODE => Self::join(match wanted {
+                Apartment::Multithreaded => Apartment::SingleThreaded,
+                Apartment::SingleThreaded => Apartment::Multithreaded,
+            }),
+            joined => joined,
+        }
+    }
+
+    fn join(apartment: Apartment) -> Result<Self, Error> {
         let model = match apartment {
             Apartment::Multithreaded => COINIT_MULTITHREADED,
             Apartment::SingleThreaded => COINIT_APARTMENTTHREADED,
         };
         // SAFETY: Initializes COM for this thread and takes no pointers.
-        let result = unsafe { CoInitializeEx(None, model) };
-        // With RPC_E_CHANGED_MODE the host initialized this thread with another apartment model.
-        // COM is still usable, and its owner remains responsible for it.
-        if result.is_ok() || result == RPC_E_CHANGED_MODE {
-            Ok(Self {
-                apartment,
-                uninitialize: result.is_ok(),
-                thread: PhantomData,
-            })
-        } else {
-            Err(Error::from_hresult(result))
-        }
+        unsafe { CoInitializeEx(None, model) }.ok()?;
+        Ok(Self {
+            apartment,
+            thread: PhantomData,
+        })
     }
 
-    /// Whether this thread is in the multithreaded apartment rather than a host-owned one.
     fn is_multithreaded(&self) -> bool {
-        self.uninitialize && self.apartment == Apartment::Multithreaded
+        self.apartment == Apartment::Multithreaded
     }
 }
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        if self.uninitialize {
-            // SAFETY: This instance initialized COM on this thread, which it never left, so this
-            // balances exactly that. What was made in the apartment borrows it and is gone.
-            unsafe { CoUninitialize() };
-        }
+        // SAFETY: This instance joined the apartment on this thread, which it never left, so this
+        // balances exactly that. What was made in the apartment borrows it and is gone.
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -124,7 +125,7 @@ impl<'com> VirtualDesktops<'com> {
 
     /// One manager for the whole process: making one is a cross-process activation in the shell
     /// that costs milliseconds. `fresh` replaces it, for example after the shell restarted. A
-    /// thread in an apartment the host set up cannot use it and gets its own.
+    /// thread in a single-threaded apartment cannot use it and gets its own.
     pub(crate) fn shared(apartment: &'com ComApartment, fresh: bool) -> Result<Self, Error> {
         if !apartment.is_multithreaded() {
             return Self::new(apartment);
@@ -159,5 +160,50 @@ impl<'com> VirtualDesktops<'com> {
     pub(crate) fn move_window(&self, hwnd: HWND, desktop: &GUID) -> Result<(), Error> {
         // SAFETY: The manager is live, looks a handle up and reads `desktop` during the call.
         unsafe { self.manager.MoveWindowToDesktop(hwnd, desktop) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{
+        APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, APTTYPEQUALIFIER_IMPLICIT_MTA, CoGetApartmentType,
+    };
+
+    /// The apartment this thread joined itself. `None` when it joined none, even while other
+    /// threads keep a multithreaded apartment that it could use.
+    fn joined() -> Option<APTTYPE> {
+        let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+        // SAFETY: Both outputs are writable locals for this call.
+        unsafe { CoGetApartmentType(&raw mut kind, &raw mut qualifier) }.ok()?;
+        (qualifier != APTTYPEQUALIFIER_IMPLICIT_MTA).then_some(kind)
+    }
+
+    /// Runs on a thread of its own, which starts without COM.
+    fn on_a_new_thread(test: fn()) {
+        std::thread::spawn(test).join().unwrap();
+    }
+
+    #[test]
+    fn com_stays_for_as_long_as_any_guard_whichever_goes_first() {
+        on_a_new_thread(|| {
+            let first = ComApartment::multithreaded().unwrap();
+            let second = ComApartment::single_threaded().unwrap();
+            drop(first);
+            assert_eq!(joined(), Some(APTTYPE_MTA), "the second still needs it");
+            assert!(second.is_multithreaded(), "the thread already was");
+            drop(second);
+            assert_eq!(joined(), None);
+        });
+        on_a_new_thread(|| {
+            let first = ComApartment::single_threaded().unwrap();
+            let kind = joined();
+            let second = ComApartment::multithreaded().unwrap();
+            assert!(!second.is_multithreaded(), "a thread keeps its apartment");
+            drop(first);
+            assert!(kind.is_some() && joined() == kind);
+            drop(second);
+            assert_eq!(joined(), None);
+        });
     }
 }
