@@ -812,12 +812,16 @@ impl Doing {
     }
 }
 
+const INTRO_WORDS: &str = "an agent is using this PC";
+const WAITING_WORDS: &str = "agent is waiting";
+const ESC_LABEL: &str = "esc to stop";
+
 /// The few words written on the line. The whole message is in [`content`], for the window name.
 const fn line_words(view: TabView, doing: Doing) -> &'static str {
     match view.kind {
-        TabKind::Working if view.expanded => "an agent is using this PC",
+        TabKind::Working if view.expanded => INTRO_WORDS,
         TabKind::Working => doing.words(),
-        TabKind::Waiting => "agent is waiting",
+        TabKind::Waiting => WAITING_WORDS,
         TabKind::Stopping => "stopping, letting go of every key",
         TabKind::InputHeld => "a key or mouse button may be stuck",
         TabKind::HandedBack { after_stop: false } => "all yours again",
@@ -830,7 +834,7 @@ const fn line_words(view: TabView, doing: Doing) -> &'static str {
 /// What the control beside the words says. `esc` is whether Esc stops the agent right now.
 const fn control_label(kind: TabKind, esc: bool) -> Option<&'static str> {
     match kind {
-        TabKind::Working if esc => Some("esc to stop"),
+        TabKind::Working if esc => Some(ESC_LABEL),
         TabKind::Working | TabKind::Waiting => Some("stop"),
         TabKind::Stopped => Some("allow again"),
         _ => None,
@@ -1424,13 +1428,19 @@ impl Painter {
         } else {
             None
         };
+        let session = matches!(view.kind, TabKind::Working | TabKind::Waiting);
         let control = match control_label(view.kind, esc) {
             Some(label) => Some(ControlLook {
                 label,
                 admin: view.admin,
                 dpi,
                 text_scale: t / s,
-                width: to_px(control_width(&hand(label)?)),
+                // One width for both labels of the Stop button.
+                width: to_px(control_width(&hand(if session {
+                    ESC_LABEL
+                } else {
+                    label
+                })?)),
                 height: to_px(CONTROL_HEIGHT * t),
             }),
             None => None,
@@ -1442,15 +1452,25 @@ impl Painter {
             + control
                 .as_ref()
                 .map_or(between, |control| after(to_f(control.width)));
-        // The Stop button keeps its place while the words of a session change, so it never moves
-        // away from a pointer on its way to it: "agent is working" is centred with it, and other
-        // words reach further or less far to the left.
-        let from_middle = if matches!(view.kind, TabKind::Working | TabKind::Waiting) {
+        // The Stop button keeps its size and place while the words of a session change, so it never
+        // moves away from a pointer on its way to it: "agent is working" is centred with it, and
+        // other words reach further or less far to the left. Every message of the session claims
+        // the room of the longest one, so a narrow display makes all of them equally small.
+        let (title_end, reach) = if session {
             let usual = hand(Doing::Working.words())?.width;
-            let whole = usual + after(control_width(&hand("esc to stop")?));
-            usual - whole / 2.0 - title.width
+            let whole = usual + after(width - title.width - between - space);
+            let mut longest = usual;
+            for words in Doing::ALL
+                .map(Doing::words)
+                .into_iter()
+                .chain([INTRO_WORDS, WAITING_WORDS])
+            {
+                longest = longest.max(hand(words)?.width);
+            }
+            let title_end = usual - whole / 2.0;
+            (title_end, (longest - title_end).max(whole / 2.0))
         } else {
-            -width / 2.0
+            (title.width - width / 2.0, width / 2.0)
         };
         Ok(Row {
             title,
@@ -1458,7 +1478,8 @@ impl Painter {
             control,
             space,
             width,
-            from_middle,
+            title_end,
+            reach,
             t,
         })
     }
@@ -1521,9 +1542,9 @@ impl Painter {
             to_f(max_width) - 2.0 * margin
         };
         let mut row = self.row(view, words.esc, monitor.dpi, t)?;
-        if row.reach() * 2.0 > room {
+        if row.reach * 2.0 > room {
             // Shorter words would say less, so the same words are written smaller.
-            let smaller = t * room / (row.reach() * 2.0) * 0.96;
+            let smaller = t * room / (row.reach * 2.0) * 0.96;
             row = self.row(view, words.esc, monitor.dpi, smaller)?;
         }
 
@@ -1538,7 +1559,7 @@ impl Painter {
 
         // The bitmap: at least the columns the glow helper leaves clear, and even with them, so
         // both are centred on the same pixel.
-        let needed = to_px((2.0 * row.reach()).max(card_width) + 2.0 * margin);
+        let needed = to_px((2.0 * row.reach).max(card_width) + 2.0 * margin);
         let width = needed.max(gap);
         let width = width + (monitor.width() - width).rem_euclid(2);
         let centre = to_f(width) / 2.0;
@@ -1575,36 +1596,30 @@ struct Row {
     /// Between two of them.
     space: f32,
     width: f32,
-    /// Where the row starts, from the middle of the display.
-    from_middle: f32,
+    /// Where the title ends and the rest follows, from the middle of the display.
+    title_end: f32,
+    /// How far from the middle the row needs room, on its longer side.
+    reach: f32,
     /// Pixels per design unit of its letters.
     t: f32,
-}
-
-impl Row {
-    /// How far the row reaches from the middle, on its longer side.
-    fn reach(&self) -> f32 {
-        (-self.from_middle).max(self.from_middle + self.width)
-    }
 }
 
 impl Layout {
     /// Puts the words and the control side by side on the line.
     fn place_row(&mut self, row: Row, centre: f32, middle: f32, color: Rgb) {
         let baseline = hand_baseline(middle, HAND_SIZE * row.t);
-        // Rounded only where something is placed, so the control does not shift by a pixel with the
-        // width of the words.
-        let mut x = centre + row.from_middle;
-        self.row = (x, x + row.width);
+        // Counted from the end of the title and rounded only where something is placed, so the
+        // control does not shift by a pixel with the width of the words.
+        let mut x = centre + row.title_end;
+        let from = x - row.title.width;
+        self.row = (from, from + row.width);
         let place = |text: Text, x: f32| Placed {
             x: x.round(),
             y: baseline - text.baseline,
             text,
             color,
         };
-        let title_width = row.title.width;
-        self.words.push(place(row.title, x));
-        x += title_width;
+        self.words.push(place(row.title, from));
         if let Some(text) = row.admin {
             let from = x + row.space;
             x = from + text.width;
@@ -2361,32 +2376,45 @@ mod tests {
     }
 
     #[test]
-    fn the_stop_button_keeps_its_place_while_the_words_change() {
+    fn the_stop_button_keeps_its_size_and_place_while_the_words_change() {
         let painter = Painter::new().unwrap();
-        let monitor = display(96);
-        for admin in [false, true] {
-            let place = |kind, expanded| {
-                let layout = painter
-                    .layout(
-                        view(kind, admin, expanded),
-                        &Palette::STANDARD,
-                        monitor,
-                        1.0,
-                    )
-                    .unwrap();
-                let control = layout.control.unwrap();
-                let left = (monitor.width() - layout.width) / 2 + control.left;
-                (left, control.top)
-            };
-            let first = place(TabKind::Working, true);
-            assert_eq!(place(TabKind::Waiting, false), first);
-            for doing in Doing::ALL {
-                painter.set_doing(doing);
-                assert_eq!(place(TabKind::Working, false), first, "{doing:?}");
+        // Wide displays with a line beside the words, and narrow ones that need smaller words.
+        for (width, dpi, text_scale) in [
+            (1920, 96, 1.0),
+            (1921, 144, 2.25),
+            (1024, 96, 2.25),
+            (600, 96, 1.0),
+            (420, 96, 1.0),
+            (333, 96, 1.5),
+            (320, 144, 1.0),
+        ] {
+            let monitor = Monitor::synthetic(width, 1040, dpi);
+            for admin in [false, true] {
+                let place = |kind, expanded| {
+                    let layout = painter
+                        .layout(
+                            view(kind, admin, expanded),
+                            &Palette::STANDARD,
+                            monitor,
+                            text_scale,
+                        )
+                        .unwrap();
+                    let Control { left, top, look } = layout.control.unwrap();
+                    let left = (monitor.width() - layout.width) / 2 + left;
+                    assert!(left >= 0 && left + look.width <= width, "{width} wide");
+                    (left, top, look.width, look.height)
+                };
+                let first = place(TabKind::Working, true);
+                let case = format!("{width} wide, admin {admin}");
+                assert_eq!(place(TabKind::Waiting, false), first, "{case}");
+                for doing in Doing::ALL {
+                    painter.set_doing(doing);
+                    assert_eq!(place(TabKind::Working, false), first, "{case} {doing:?}");
+                }
+                painter.set_esc_hint(false);
+                assert_eq!(place(TabKind::Working, false), first, "{case}, no key");
+                painter.set_esc_hint(true);
             }
-            painter.set_esc_hint(false);
-            assert_eq!(place(TabKind::Working, false), first, "without the key");
-            painter.set_esc_hint(true);
         }
     }
 

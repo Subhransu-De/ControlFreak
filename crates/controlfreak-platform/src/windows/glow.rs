@@ -1306,7 +1306,8 @@ struct ShownMark {
     /// When the server said that the click changed nothing.
     unchanged: Option<Instant>,
     s: f32,
-    window: Option<InkWindow>,
+    /// One for each of its areas.
+    windows: Vec<InkWindow>,
     /// The ink and opacity the finished picture was last shown with. `None` while there is still
     /// something to draw.
     finished: Option<(Inks, u8)>,
@@ -1314,6 +1315,67 @@ struct ShownMark {
 
 /// More marks than this at once would be noise; the oldest makes room.
 const MOST_MARKS: usize = 6;
+/// A mark that covers more pixels than this is cut into slices, up to so many.
+const SLICE_PIXELS: i64 = 512 * 512;
+const MOST_SLICES: i64 = 12;
+
+/// The whole-pixel areas that hold `strokes` with `room` for their ink. A long drag crosses much of
+/// a display but is only a thin line, so a large mark is cut along its longer side into slices that
+/// are only as deep as the ink in them. Slices never overlap, so no ink is laid down twice.
+fn areas(strokes: &[Vec<Dab>], room: f32) -> Vec<Area> {
+    // Left, top, right and bottom of every straight piece.
+    type Bounds = (i32, i32, i32, i32);
+    #[allow(clippy::cast_possible_truncation)]
+    // Desktop places, which `Mark::parse` bounds.
+    let whole = |value: f32| value as i32;
+    let pieces: Vec<Bounds> = strokes
+        .iter()
+        .flat_map(|stroke| {
+            stroke
+                .iter()
+                .zip(stroke.iter().skip(1).chain(stroke.last()))
+        })
+        .map(|(a, b)| {
+            (
+                whole((a.x.min(b.x) - room).floor()),
+                whole((a.y.min(b.y) - room).floor()),
+                whole((a.x.max(b.x) + room).ceil()),
+                whole((a.y.max(b.y) + room).ceil()),
+            )
+        })
+        .collect();
+    let around = |a: Bounds, b: Bounds| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+    let Some(all) = pieces.iter().copied().reduce(around) else {
+        return Vec::new();
+    };
+    let (width, height) = (all.2 - all.0, all.3 - all.1);
+    let slices = (i64::from(width) * i64::from(height) / SLICE_PIXELS + 1).min(MOST_SLICES);
+    let slices = i32::try_from(slices).unwrap_or(1);
+    let across = width >= height;
+    let step = width.max(height) / slices + 1;
+    (0..slices)
+        .filter_map(|slice| {
+            let from = if across { all.0 } else { all.1 } + slice * step;
+            pieces
+                .iter()
+                .filter_map(|&(left, top, right, bottom)| {
+                    let (left, top, right, bottom) = if across {
+                        (left.max(from), top, right.min(from + step), bottom)
+                    } else {
+                        (left, top.max(from), right, bottom.min(from + step))
+                    };
+                    (left < right && top < bottom).then_some((left, top, right, bottom))
+                })
+                .reduce(around)
+        })
+        .map(|(left, top, right, bottom)| Area {
+            left,
+            top,
+            width: right - left,
+            height: bottom - top,
+        })
+        .collect()
+}
 
 impl ShownMark {
     /// How long the mark stays, in seconds.
@@ -1380,27 +1442,10 @@ impl ShownMark {
         })
     }
 
-    /// The smallest whole-pixel area that holds the finished mark, on the virtual desktop.
-    fn area(&self) -> Option<Area> {
-        let strokes = self.strokes(0.0, Some(0.0), false)?;
-        let mut dabs = strokes.iter().flatten();
-        let first = dabs.next()?;
-        let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
-        for dab in dabs {
-            (x0, y0) = (x0.min(dab.x), y0.min(dab.y));
-            (x1, y1) = (x1.max(dab.x), y1.max(dab.y));
-        }
-        let room = 6.0 * self.s;
-        #[allow(clippy::cast_possible_truncation)]
-        // Desktop places, which `Mark::parse` bounds.
-        let whole = |value: f32| value as i32;
-        let (left, top) = (whole((x0 - room).floor()), whole((y0 - room).floor()));
-        Some(Area {
-            left,
-            top,
-            width: whole((x1 + room).ceil()) - left,
-            height: whole((y1 + room).ceil()) - top,
-        })
+    /// Where the finished mark is, on the virtual desktop.
+    fn areas(&self) -> Vec<Area> {
+        self.strokes(0.0, Some(0.0), false)
+            .map_or_else(Vec::new, |strokes| areas(&strokes, 6.0 * self.s))
     }
 
     fn draw(&mut self, inks: Inks, animated: bool, now: Instant) -> io::Result<bool> {
@@ -1414,12 +1459,14 @@ impl ShownMark {
         } else {
             1.0
         });
-        // A long drag covers much of the screen, so a finished picture is not drawn again.
-        if let (Some((ink, shown)), Some(window)) = (self.finished, &self.window)
+        // A finished picture is not drawn again.
+        if let Some((ink, shown)) = self.finished
             && ink == inks
         {
             if shown != alpha {
-                window.present(alpha, None)?;
+                for window in &self.windows {
+                    window.present(alpha, None)?;
+                }
                 self.finished = Some((inks, alpha));
             }
             return Ok(true);
@@ -1427,32 +1474,27 @@ impl ShownMark {
         let Some(strokes) = self.strokes(age, self.unchanged.map(since), animated) else {
             return Ok(false);
         };
-        let Some(area) = self.area() else {
-            return Ok(false);
-        };
-        let window = match &mut self.window {
-            Some(window) => {
+        let areas = self.areas();
+        self.windows.truncate(areas.len());
+        for (index, area) in areas.into_iter().enumerate() {
+            if let Some(window) = self.windows.get_mut(index) {
                 window.resize(area)?;
-                window
+            } else {
+                self.windows.push(InkWindow::create(area)?);
             }
-            empty => empty.insert(InkWindow::create(area)?),
-        };
-        let mut canvas = Canvas::new(
-            area.left,
-            area.top,
-            window.surface.width,
-            window.surface.height,
-        );
-        for stroke in &strokes {
-            canvas.stroke(stroke, self.s);
-        }
-        let stride = window.surface.width;
-        let pixels = window.surface.pixels();
-        pixels.fill(0);
-        canvas.blend(inks, pixels, stride, (0, 0));
-        window.present(alpha, None)?;
-        if !window.visible {
-            window.show(true)?;
+            let window = &mut self.windows[index];
+            let stride = window.surface.width;
+            let mut canvas = Canvas::new(area.left, area.top, stride, window.surface.height);
+            for stroke in &strokes {
+                canvas.stroke(stroke, self.s);
+            }
+            let pixels = window.surface.pixels();
+            pixels.fill(0);
+            canvas.blend(inks, pixels, stride, (0, 0));
+            window.present(alpha, None)?;
+            if !window.visible {
+                window.show(true)?;
+            }
         }
         self.finished = (!animated || age >= self.drawing()).then_some((inks, alpha));
         Ok(true)
@@ -1523,7 +1565,7 @@ impl Marks {
             born: now,
             unchanged: None,
             s,
-            window: None,
+            windows: Vec::new(),
             finished: None,
         });
     }
@@ -2075,8 +2117,9 @@ mod tests {
             &monitors,
             Instant::now(),
         );
-        let area = marks.shown[0].area().unwrap();
-        assert!(area.width < 1_920, "it ends with the display: {area:?}");
+        for area in marks.shown[0].areas() {
+            assert!(area.left + area.width < 1_940, "it ends there: {area:?}");
+        }
     }
 
     #[test]
@@ -2101,12 +2144,11 @@ mod tests {
 
         // Wiping the picture shows whether a later frame draws it again.
         let wipe = |marks: &mut Marks| {
-            let window = marks.shown[0].window.as_mut().unwrap();
-            window.surface.pixels().fill(0);
+            marks.shown[0].windows[0].surface.pixels().fill(0);
         };
         let drawn = |marks: &mut Marks| {
-            let window = marks.shown[0].window.as_mut().unwrap();
-            window.surface.pixels().iter().any(|pixel| *pixel != 0)
+            let surface = &mut marks.shown[0].windows[0].surface;
+            surface.pixels().iter().any(|pixel| *pixel != 0)
         };
         assert!(drawn(&mut marks));
         wipe(&mut marks);
@@ -2145,7 +2187,9 @@ mod tests {
             let mut marks = Marks::default();
             marks.add(mark, &monitors, Instant::now());
             let shown = &marks.shown[0];
-            let area = shown.area().unwrap();
+            let [area] = shown.areas()[..] else {
+                panic!("a small mark is one piece: {mark:?}");
+            };
             for age in [0.0, 0.1, 0.3, 0.9] {
                 for animated in [true, false] {
                     let Some(strokes) = shown.strokes(age, None, animated) else {
@@ -2160,6 +2204,49 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_long_drag_is_cut_into_small_pieces_that_show_the_same_picture() {
+        let monitors = [Monitor::synthetic(3840, 2160, 96)];
+        for (from, to) in [
+            ((100, 100), (3700, 2000)),
+            ((3700, 150), (90, 1900)),
+            ((400, 60), (1100, 2050)),
+            ((60, 700), (3780, 700)),
+        ] {
+            let mut marks = Marks::default();
+            marks.add(Mark::Drag { from, to }, &monitors, Instant::now());
+            let shown = &marks.shown[0];
+            let strokes = shown.strokes(1.0, None, true).unwrap();
+            let areas = shown.areas();
+            let covered: i32 = areas.iter().map(|area| area.width * area.height).sum();
+            assert!(covered < 1_100_000, "{covered} pixels for {from:?} {to:?}");
+            assert!(areas.len() <= 12);
+
+            let paint = |area: Area, scene: &mut [u32]| {
+                let size = |length: i32| usize::try_from(length).unwrap();
+                let mut canvas =
+                    Canvas::new(area.left, area.top, size(area.width), size(area.height));
+                for stroke in &strokes {
+                    canvas.stroke(stroke, shown.s);
+                }
+                canvas.blend(INKS, scene, 3840, (size(area.left), size(area.top)));
+            };
+            let whole = Area {
+                left: 0,
+                top: 0,
+                width: 3840,
+                height: 2160,
+            };
+            let mut expected = vec![0_u32; 3840 * 2160];
+            paint(whole, &mut expected);
+            let mut pieces = vec![0_u32; 3840 * 2160];
+            for area in areas {
+                paint(area, &mut pieces);
+            }
+            assert!(pieces == expected, "the pieces of {from:?} {to:?} differ");
         }
     }
 
