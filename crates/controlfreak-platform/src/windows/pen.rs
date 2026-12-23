@@ -93,16 +93,16 @@ pub(crate) enum LineStyle {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Bump {
     /// Where along the side, in pixels from the left or the top.
-    pub(crate) at: f32,
+    at: f32,
     /// Height, in DIPs, and half width.
-    pub(crate) high: f32,
-    pub(crate) wide: f32,
+    high: f32,
+    wide: f32,
     /// How far it leans towards where it is going, -0.55 to 0.55.
-    pub(crate) lean: f32,
+    lean: f32,
     /// 0 while the agent works, 1 once it waits.
-    pub(crate) rest: f32,
+    rest: f32,
     /// 0 to 1 while a click or a key pushes it in.
-    pub(crate) push: f32,
+    push: f32,
 }
 
 /// Where the pointer is and what it is doing, which decides the four loops.

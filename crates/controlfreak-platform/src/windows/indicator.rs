@@ -121,7 +121,7 @@ impl Monitor {
     }
 
     /// The width and height a tab may take on this display, keeping clear of each edge.
-    pub(crate) fn tab_space(self) -> (i32, i32) {
+    fn tab_space(self) -> (i32, i32) {
         let clearance = scale_px(TAB_CLEARANCE_DIP, self.dpi);
         (
             (self.width() - 2 * clearance).max(1),
@@ -253,9 +253,9 @@ impl Rgb {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Palette {
-    pub(crate) high_contrast: bool,
+    high_contrast: bool,
     /// The paper inside boxes and around the words.
-    pub(crate) paper: Rgb,
+    paper: Rgb,
     /// The instructions on a card, and the less important ones.
     ink: Rgb,
     quiet: Rgb,

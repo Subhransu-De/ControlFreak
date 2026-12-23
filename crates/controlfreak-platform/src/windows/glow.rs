@@ -376,10 +376,9 @@ fn parse_command(line: &str, expected_generation: u64) -> io::Result<Option<Prot
             tone: Tone::parse(fields[4])
                 .ok_or_else(|| protocol_error("TONE requires NORMAL, CUT or WARNING"))?,
         },
-        "MARK" => ProtocolCommand::Mark(
-            Mark::parse(&fields[4..])
-                .ok_or_else(|| protocol_error("MARK requires a known mark and its places"))?,
-        ),
+        // A mark is decoration, and typing marks hold places another application reports. One that
+        // makes no sense is dropped, because an error here ends the helper and cancels the input.
+        "MARK" => return Ok(Mark::parse(&fields[4..]).map(ProtocolCommand::Mark)),
         "PING" if fields.len() == 4 => ProtocolCommand::Ping { sequence },
         "HIDE" if fields.len() == 4 => ProtocolCommand::Hide {
             sequence,
@@ -1308,6 +1307,9 @@ struct ShownMark {
     unchanged: Option<Instant>,
     s: f32,
     window: Option<InkWindow>,
+    /// The ink and opacity the finished picture was last shown with. `None` while there is still
+    /// something to draw.
+    finished: Option<(Inks, u8)>,
 }
 
 /// More marks than this at once would be noise; the oldest makes room.
@@ -1322,6 +1324,16 @@ impl ShownMark {
         }
     }
 
+    /// How long the pen takes to draw the mark, in seconds. The picture stays the same after it.
+    const fn drawing(&self) -> f32 {
+        match self.mark {
+            Mark::Click { presses, .. } if presses > 1 => 0.62,
+            Mark::Click { .. } | Mark::Drag { .. } => 0.4,
+            Mark::Scroll { .. } => 0.5,
+            Mark::Typed { .. } | Mark::Unchanged | Mark::Press => 0.0,
+        }
+    }
+
     /// The strokes of the mark `age` seconds after it was made. `None` once it is over.
     fn strokes(&self, age: f32, unchanged: Option<f32>, animated: bool) -> Option<Vec<Vec<Dab>>> {
         if age >= self.stay() {
@@ -1330,12 +1342,10 @@ impl ShownMark {
         let s = self.s;
         let place = |(x, y): (i32, i32)| (pixels(x), pixels(y));
         // Quick at first and slow at the end, as a hand draws.
-        let drawn = |seconds: f32| {
-            if animated && age < seconds {
-                1.0 - (-10.0 * age / seconds).exp2()
-            } else {
-                1.0
-            }
+        let drawn = if animated && age < self.drawing() {
+            1.0 - (-10.0 * age / self.drawing()).exp2()
+        } else {
+            1.0
         };
         Some(match self.mark {
             Mark::Click { at, half, presses } => {
@@ -1345,13 +1355,9 @@ impl ShownMark {
                 } else {
                     (pixels(half.0) + 13.0 * s, pixels(half.1) + 8.0 * s)
                 };
-                let (turns, seconds) = if presses > 1 {
-                    (2.1, 0.62)
-                } else {
-                    (1.12, 0.4)
-                };
+                let turns = if presses > 1 { 2.1 } else { 1.12 };
                 let centre = place(at);
-                let mut strokes = vec![circle(centre, radii, turns, drawn(seconds), s)];
+                let mut strokes = vec![circle(centre, radii, turns, drawn, s)];
                 if unchanged.is_some() {
                     let beside = (
                         centre.0 + radii.0 * 0.86 + 8.0 * s,
@@ -1364,10 +1370,10 @@ impl ShownMark {
             Mark::Typed { left, right, foot } => {
                 vec![wave(pixels(left), pixels(right), pixels(foot) + 6.0 * s, s)]
             }
-            Mark::Scroll { at, way } => arrow(place(at), place(way), drawn(0.5), s).to_vec(),
+            Mark::Scroll { at, way } => arrow(place(at), place(way), drawn, s).to_vec(),
             Mark::Drag { from, to } => {
                 let mut strokes = dashes(place(from), place(to), s);
-                strokes.push(circle(place(to), (44.0 * s, 35.0 * s), 1.12, drawn(0.4), s));
+                strokes.push(circle(place(to), (44.0 * s, 35.0 * s), 1.12, drawn, s));
                 strokes
             }
             Mark::Unchanged | Mark::Press => return None,
@@ -1400,16 +1406,29 @@ impl ShownMark {
     fn draw(&mut self, inks: Inks, animated: bool, now: Instant) -> io::Result<bool> {
         let since = |then: Instant| now.saturating_duration_since(then).as_secs_f32();
         let age = since(self.born);
+        if age >= self.stay() {
+            return Ok(false);
+        }
+        let alpha = opacity_byte(if animated {
+            f64::from(((self.stay() - age) / 0.3).min(1.0))
+        } else {
+            1.0
+        });
+        // A long drag covers much of the screen, so a finished picture is not drawn again.
+        if let (Some((ink, shown)), Some(window)) = (self.finished, &self.window)
+            && ink == inks
+        {
+            if shown != alpha {
+                window.present(alpha, None)?;
+                self.finished = Some((inks, alpha));
+            }
+            return Ok(true);
+        }
         let Some(strokes) = self.strokes(age, self.unchanged.map(since), animated) else {
             return Ok(false);
         };
         let Some(area) = self.area() else {
             return Ok(false);
-        };
-        let fade = if animated {
-            ((self.stay() - age) / 0.3).min(1.0)
-        } else {
-            1.0
         };
         let window = match &mut self.window {
             Some(window) => {
@@ -1431,10 +1450,11 @@ impl ShownMark {
         let pixels = window.surface.pixels();
         pixels.fill(0);
         canvas.blend(inks, pixels, stride, (0, 0));
-        window.present(opacity_byte(f64::from(fade)), None)?;
+        window.present(alpha, None)?;
         if !window.visible {
             window.show(true)?;
         }
+        self.finished = (!animated || age >= self.drawing()).then_some((inks, alpha));
         Ok(true)
     }
 }
@@ -1444,7 +1464,21 @@ impl Marks {
         self.shown.clear();
     }
 
-    fn add(&mut self, mark: Mark, monitors: &[Monitor], now: Instant) {
+    fn add(&mut self, mut mark: Mark, monitors: &[Monitor], now: Instant) {
+        let home = |(x, y): (i32, i32)| {
+            monitors.iter().find(|monitor| {
+                (monitor.left..monitor.right).contains(&x)
+                    && (monitor.top..monitor.bottom).contains(&y)
+            })
+        };
+        if let Mark::Typed { left, right, foot } = &mut mark {
+            // Another application says where its caret is. Only a line on a display is drawn, and
+            // only as far as the display goes.
+            let Some(monitor) = home((*left, *foot)) else {
+                return;
+            };
+            *right = (*right).clamp(*left, monitor.right);
+        }
         let at = match mark {
             Mark::Press => return,
             Mark::Unchanged => {
@@ -1455,6 +1489,7 @@ impl Marks {
                     .find(|shown| matches!(shown.mark, Mark::Click { .. }))
                 {
                     click.unchanged = Some(now);
+                    click.finished = None;
                     // The question stays as long as any mark, however late the answer came.
                     click.born = click.born.max(
                         now.checked_sub(Duration::from_millis(450))
@@ -1471,17 +1506,13 @@ impl Marks {
                 {
                     typed.mark = mark;
                     typed.born = now;
+                    typed.finished = None;
                     return;
                 }
                 (left, foot)
             }
         };
-        let s = monitors
-            .iter()
-            .find(|monitor| {
-                (monitor.left..monitor.right).contains(&at.0)
-                    && (monitor.top..monitor.bottom).contains(&at.1)
-            })
+        let s = home(at)
             .or(monitors.first())
             .map_or(1.0, |monitor| monitor.sheet().s);
         if self.shown.len() >= MOST_MARKS {
@@ -1493,6 +1524,7 @@ impl Marks {
             unchanged: None,
             s,
             window: None,
+            finished: None,
         });
     }
 
@@ -1752,7 +1784,14 @@ mod tests {
             parse_command("CFP/1 42 0 MARK CLICK -20 30 0 0 1", 42).unwrap(),
             Some(ProtocolCommand::Mark(Mark::Click { at: (-20, 30), .. }))
         ));
-        assert!(parse_command("CFP/1 42 0 MARK CLICK", 42).is_err());
+        for nonsense in ["CLICK", "WINK", "TYPED 1 2147483647 30"] {
+            assert!(
+                parse_command(&format!("CFP/1 42 0 MARK {nonsense}"), 42)
+                    .unwrap()
+                    .is_none(),
+                "{nonsense} is dropped and never ends the helper"
+            );
+        }
         assert!(parse_command("CFP/1 42 3 TONE LOUD", 42).is_err());
         assert!(parse_command("CFP/1 42 1 EXPLODE", 42).is_err());
     }
@@ -2017,6 +2056,67 @@ mod tests {
         }
         assert_eq!(marks.shown.len(), 2);
         assert_eq!(marks.shown[0].mark, typed(240, 50));
+    }
+
+    #[test]
+    fn a_caret_another_application_puts_off_the_display_draws_nothing_there() {
+        let monitors = [Monitor::synthetic(1920, 1032, 96)];
+        let mut marks = Marks::default();
+        for (left, right, foot) in [(-32_000, -31_000, 400), (100, 300, 90_000)] {
+            marks.add(Mark::Typed { left, right, foot }, &monitors, Instant::now());
+        }
+        assert!(marks.shown.is_empty());
+        marks.add(
+            Mark::Typed {
+                left: 100,
+                right: 1_000_000,
+                foot: 400,
+            },
+            &monitors,
+            Instant::now(),
+        );
+        let area = marks.shown[0].area().unwrap();
+        assert!(area.width < 1_920, "it ends with the display: {area:?}");
+    }
+
+    #[test]
+    fn a_finished_mark_is_drawn_once_and_then_only_faded() {
+        ensure_dpi_awareness().unwrap();
+        window_class();
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let monitors = [Monitor::synthetic(1920, 1032, 96)];
+        let mut marks = Marks::default();
+        // Off every display, so running the test shows nothing on the desktop.
+        let click = Mark::Click {
+            at: (-30_000, 400),
+            half: (0, 0),
+            presses: 1,
+        };
+        marks.add(click, &monitors, start);
+        assert!(marks.render(INKS, true, after(100)));
+        assert_eq!(marks.shown[0].finished, None, "the pen is still moving");
+        assert!(marks.render(INKS, true, after(500)));
+        assert_eq!(marks.shown[0].finished, Some((INKS, 255)));
+
+        // Wiping the picture shows whether a later frame draws it again.
+        let wipe = |marks: &mut Marks| {
+            let window = marks.shown[0].window.as_mut().unwrap();
+            window.surface.pixels().fill(0);
+        };
+        let drawn = |marks: &mut Marks| {
+            let window = marks.shown[0].window.as_mut().unwrap();
+            window.surface.pixels().iter().any(|pixel| *pixel != 0)
+        };
+        assert!(drawn(&mut marks));
+        wipe(&mut marks);
+        assert!(marks.render(INKS, true, after(1_400)));
+        assert!(!drawn(&mut marks), "a fade only changes the opacity");
+        assert!(marks.shown[0].finished.unwrap().1 < 255);
+        marks.add(Mark::Unchanged, &monitors, after(1_410));
+        assert!(marks.render(INKS, true, after(1_420)));
+        assert!(drawn(&mut marks), "the question mark is new");
+        assert!(!marks.render(INKS, true, after(4_000)), "then it is gone");
     }
 
     #[test]
