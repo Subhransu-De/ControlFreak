@@ -237,7 +237,8 @@ impl Easel {
     }
 
     /// Clears the surface and draws on it. A target that Direct2D lost is made again and the
-    /// picture drawn once more; losing the new one too is an error.
+    /// picture drawn once more; losing the new one too is an error. A drawing begun inside `paint`
+    /// is refused.
     pub fn draw(
         &self,
         surface: &mut Surface,
@@ -256,7 +257,11 @@ impl Easel {
     ) -> Result<(), CallError> {
         for _ in 0..2 {
             let end = {
-                let target = self.target.borrow();
+                // Held for the whole drawing: a drawing begun inside `paint` would bind the one
+                // target to its own surface under this one.
+                let target = self.target.try_borrow_mut().map_err(|_| {
+                    CallError::new("BeginDraw", &"a drawing is already under way on this easel")
+                })?;
                 begin(&target, surface)?;
                 let painted = paint(&Drawing {
                     d2d: &self.d2d,
@@ -472,6 +477,23 @@ mod tests {
         let twice = easel.draw_with(&mut surface, &paint, |_| lost());
         assert!(twice.unwrap_err().reason.contains("twice in a row"));
         easel.draw(&mut surface, &paint).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_inside_a_drawing_is_refused() {
+        let easel = Easel::new(true).unwrap();
+        let mut outer = Surface::new(8, 8).unwrap();
+        let nested = std::cell::Cell::new(None);
+        easel
+            .draw(&mut outer, &|drawing| {
+                let mut inner = Surface::new(8, 8).unwrap();
+                nested.set(Some(easel.draw(&mut inner, &|_| Ok(()))));
+                drawing.fill_rect((0.0, 0.0, 8.0, 8.0), RED)
+            })
+            .unwrap();
+        let refused = nested.take().unwrap().unwrap_err();
+        assert!(refused.reason.contains("already under way"));
+        assert_eq!(middle(&mut outer), 0xffff_0000, "drawn on its own surface");
     }
 
     #[test]
