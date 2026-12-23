@@ -1,11 +1,13 @@
-#![allow(unsafe_code)]
-
 use super::{desktop, environment::ensure_interactive_input_desktop, privilege, shell};
 use controlfreak_core::{DisplayInfo, MutationControl, PlatformError, RefusalCause};
+use controlfreak_win32::{
+    events::{EventHook, receive_events},
+    process::{Process, windows_directory as read_windows_directory},
+    window,
+};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    os::windows::io::{FromRawHandle, OwnedHandle},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -13,28 +15,19 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
-use windows::Win32::{
-    Foundation::{ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HWND, SetLastError},
-    System::{
-        Com::CoCreateGuid,
-        SystemInformation::GetSystemWindowsDirectoryW,
-        Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
+use windows::{
+    Win32::{
+        Foundation::HWND,
+        UI::{
+            Accessibility::HWINEVENTHOOK,
+            WindowsAndMessaging::{
+                EVENT_OBJECT_DESTROY, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
+                OBJID_WINDOW,
+            },
         },
     },
-    UI::{
-        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
-        WindowsAndMessaging::{
-            EVENT_OBJECT_DESTROY, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
-            FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GetAncestor, GetClassNameW,
-            GetMessageW, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-            MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WindowFromPoint,
-        },
-    },
+    core::GUID,
 };
-use windows::core::PWSTR;
 
 const MAX_REFERENCES: usize = 512;
 const REFERENCE_TTL: Duration = Duration::from_mins(5);
@@ -298,47 +291,22 @@ fn unavailable(reason: impl std::fmt::Display) -> PlatformError {
 
 fn identity(hwnd: HWND) -> Result<Identity, PlatformError> {
     let _timer = controlfreak_core::timing::start("identity");
-    let mut pid = 0;
-    // SAFETY: These queries retain no pointers; pid is writable for the synchronous call.
-    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    let (thread, pid) = window::thread_and_process(hwnd);
     if thread == 0 || pid == 0 {
         return Err(invalid("window identity is unavailable"));
     }
-    // SAFETY: Query-only process handle is immediately wrapped in an owning RAII handle.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+    let process = Process::open(pid).map_err(|_| invalid("process lifetime cannot be verified"))?;
+    let times = process
+        .times()
         .map_err(|_| invalid("process lifetime cannot be verified"))?;
-    // SAFETY: OpenProcess returned an owned, closeable handle.
-    let _owned = unsafe { OwnedHandle::from_raw_handle(process.0) };
-    let (mut created, mut exited, mut kernel, mut user) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    // SAFETY: The process handle and four writable FILETIME records outlive the call.
-    unsafe {
-        GetProcessTimes(
-            process,
-            &raw mut created,
-            &raw mut exited,
-            &raw mut kernel,
-            &raw mut user,
-        )
-    }
-    .map_err(|_| invalid("process lifetime cannot be verified"))?;
+    let (created, exited) = (times.created, times.exited);
     if exited.dwLowDateTime != 0 || exited.dwHighDateTime != 0 {
         return Err(invalid("approved process exited"));
     }
-    let mut class = [0_u16; 256];
-    // SAFETY: class is writable and GetClassNameW does not retain the buffer.
-    let length = unsafe { GetClassNameW(hwnd, &mut class) };
-    let length = usize::try_from(length)
-        .ok()
-        .filter(|length| *length > 0)
-        .ok_or_else(|| invalid("window class cannot be verified"))?;
+    let class =
+        window::class_name(hwnd).ok_or_else(|| invalid("window class cannot be verified"))?;
     let owner = window_owner(hwnd)?;
-    let class = String::from_utf16_lossy(&class[..length]);
-    let image = process_image(process);
+    let image = process.image_path();
     let windows_directory = windows_directory();
     // Failing to read the image must narrow the same-process rule, never widen it.
     let shell_host = is_shared_host(image.as_deref(), windows_directory.as_deref());
@@ -347,7 +315,7 @@ fn identity(hwnd: HWND) -> Result<Identity, PlatformError> {
         (Some(image), Some(directory)) if shell::is_app_frame_host_image(image, directory)
     );
     let desktop = controlfreak_core::timing::time("identity_desktop", || {
-        desktop::with_virtual_desktop_manager(|manager| desktop::window_desktop_id(manager, hwnd))
+        desktop::with_virtual_desktops(|desktops| desktops.desktop_of(hwnd))
     })
     .map_err(unavailable)?;
     let desktop = match desktop {
@@ -388,95 +356,40 @@ fn is_shared_host(image: Option<&str>, windows_directory: Option<&str>) -> bool 
     }
 }
 
-/// The Win32 path of the executable a process runs, or `None` if it cannot be read, in which
-/// case no shell exemption applies.
-fn process_image(process: HANDLE) -> Option<String> {
-    let mut buffer = [0_u16; 1024];
-    let mut length = u32::try_from(buffer.len()).ok()?;
-    // SAFETY: `process` is a live handle with query rights; the buffer is writable for `length`
-    // units, and `length` is updated to the count written, excluding the terminator.
-    unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &raw mut length,
-        )
-    }
-    .ok()?;
-    Some(String::from_utf16_lossy(
-        &buffer[..usize::try_from(length).ok()?],
-    ))
-}
-
-/// The Windows directory, read from the system rather than from an environment variable that
-/// the user's process environment could change.
+/// The Windows directory, read once.
 fn windows_directory() -> Option<String> {
     static DIRECTORY: OnceLock<Option<String>> = OnceLock::new();
-    DIRECTORY
-        .get_or_init(|| {
-            let mut buffer = [0_u16; 512];
-            // SAFETY: The buffer is writable for its full length; the call returns the number of
-            // units written excluding the terminator, or zero on failure.
-            let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) };
-            let length = usize::try_from(length).ok()?;
-            (length > 0 && length < buffer.len())
-                .then(|| String::from_utf16_lossy(&buffer[..length]))
-        })
-        .clone()
+    DIRECTORY.get_or_init(read_windows_directory).clone()
 }
 
 fn window_facts(hwnd: HWND) -> Result<WindowFacts, PlatformError> {
-    let mut pid = 0;
-    // SAFETY: pid is writable and the query retains no pointers.
-    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    let (thread, pid) = window::thread_and_process(hwnd);
     if thread == 0 || pid == 0 {
         return Err(invalid("window identity is unavailable"));
     }
-    let mut class = [0_u16; 256];
-    // SAFETY: class is writable and GetClassNameW does not retain the buffer.
-    let length = unsafe { GetClassNameW(hwnd, &mut class) };
-    let length = usize::try_from(length).unwrap_or(0);
-    // SAFETY: GetAncestor reads window metadata for a borrowed handle.
-    let root_owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
     Ok(WindowFacts {
         hwnd: hwnd.0 as usize,
         pid,
-        class: String::from_utf16_lossy(&class[..length]),
-        root_owner: if root_owner.is_invalid() {
-            hwnd.0 as usize
-        } else {
-            root_owner.0 as usize
-        },
+        class: window::class_name(hwnd).unwrap_or_default(),
+        root_owner: window::root_owner(hwnd).unwrap_or(hwnd).0 as usize,
     })
 }
 
+/// The owner of a window, or a null handle for a top-level window without one.
 fn window_owner(hwnd: HWND) -> Result<HWND, PlatformError> {
-    // SAFETY: Last-error state is thread-local; GetWindow only reads a borrowed handle.
-    // A null result with no error means a valid unowned top-level window.
-    let (owner, error) = unsafe {
-        SetLastError(ERROR_SUCCESS);
-        let owner = GetWindow(hwnd, GW_OWNER);
-        (owner, GetLastError())
-    };
-    match owner {
-        Ok(owner) => Ok(owner),
-        Err(_) if error == ERROR_SUCCESS => Ok(HWND::default()),
-        Err(_) => Err(invalid("window ownership cannot be verified")),
-    }
+    window::owner(hwnd)
+        .map(Option::unwrap_or_default)
+        .map_err(|_| invalid("window ownership cannot be verified"))
 }
 
 fn bounds(hwnd: HWND) -> Result<[i32; 4], PlatformError> {
-    let mut rect = windows::Win32::Foundation::RECT::default();
-    // SAFETY: rect is writable and the synchronous call retains no references.
-    unsafe { GetWindowRect(hwnd, &raw mut rect) }
-        .map_err(|_| invalid("window bounds are unavailable"))?;
+    let rect = window::rect(hwnd).map_err(|_| invalid("window bounds are unavailable"))?;
     Ok([rect.left, rect.top, rect.right, rect.bottom])
 }
 
 // Out-of-context WinEvents require a message pump on the installing thread.
 // Destroy events retire references even if Windows reuses a handle within the same process.
-unsafe extern "system" fn destroyed(
+extern "system" fn destroyed(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -524,51 +437,27 @@ pub(super) fn ensure_available() -> Result<(), PlatformError> {
             std::thread::Builder::new()
                 .name("window-lifetimes".into())
                 .spawn(move || {
-                    // SAFETY: The static callback remains valid until unhooked on this thread.
-                    let hook = unsafe {
-                        SetWinEventHook(
-                            EVENT_OBJECT_DESTROY,
-                            EVENT_OBJECT_DESTROY,
-                            None,
-                            Some(destroyed),
-                            0,
-                            0,
-                            WINEVENT_OUTOFCONTEXT,
-                        )
-                    };
-                    if hook.is_invalid() {
+                    let Some(hook) =
+                        EventHook::new(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, destroyed)
+                    else {
                         let _ = sender.send(Err("window lifetime watcher unavailable".into()));
                         return;
-                    }
-                    // SAFETY: Same static callback and installing-thread lifetime as the destroy hook.
-                    let focus_hook = unsafe {
-                        SetWinEventHook(
-                            EVENT_SYSTEM_FOREGROUND,
-                            EVENT_SYSTEM_DESKTOPSWITCH,
-                            None,
-                            Some(destroyed),
-                            0,
-                            0,
-                            WINEVENT_OUTOFCONTEXT,
-                        )
                     };
-                    WATCHING.store(!focus_hook.is_invalid(), Ordering::Release);
-                    let ready = if focus_hook.is_invalid() {
-                        Err("desktop watcher unavailable".into())
-                    } else {
+                    let focus_hook = EventHook::new(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        destroyed,
+                    );
+                    WATCHING.store(focus_hook.is_some(), Ordering::Release);
+                    let ready = if focus_hook.is_some() {
                         Ok(())
+                    } else {
+                        Err("desktop watcher unavailable".into())
                     };
                     if sender.send(ready).is_ok() && WATCHING.load(Ordering::Acquire) {
-                        let mut message = MSG::default();
-                        // SAFETY: message is writable throughout the pump. WinEvents are dispatched by GetMessageW.
-                        while unsafe { GetMessageW(&raw mut message, None, 0, 0) }.0 > 0 {}
+                        receive_events();
                     }
-                    // SAFETY: hook was installed by this thread and is unhooked exactly once.
-                    let _ = unsafe { UnhookWinEvent(hook) };
-                    if !focus_hook.is_invalid() {
-                        // SAFETY: This thread owns the successfully installed hook and unhooks once.
-                        let _ = unsafe { UnhookWinEvent(focus_hook) };
-                    }
+                    drop((hook, focus_hook));
                     WATCHING.store(false, Ordering::Release);
                     REFERENCES
                         .lock()
@@ -609,8 +498,7 @@ pub(super) fn issue(hwnd: HWND) -> Result<String, PlatformError> {
     if let Some(id) = refresh_reference(&mut references, &identity, &displays, Instant::now()) {
         return Ok(id);
     }
-    // SAFETY: CoCreateGuid takes no borrowed input and the generated value is returned by value.
-    let guid = unsafe { CoCreateGuid() }.map_err(unavailable)?;
+    let guid = GUID::new().map_err(unavailable)?;
     let id = format!("target-{guid:?}");
     evict_for_capacity(&mut references);
     references.push_back(Reference {
@@ -673,8 +561,7 @@ fn lookup(id: &str) -> Result<Reference, PlatformError> {
 pub(super) fn resolve(id: &str) -> Result<(HWND, u32), PlatformError> {
     let reference = lookup(id)?;
     let hwnd = HWND(reference.identity.hwnd as *mut std::ffi::c_void);
-    // SAFETY: IsWindow only inspects a borrowed handle.
-    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || identity(hwnd)? != reference.identity {
+    if !window::exists(hwnd) || identity(hwnd)? != reference.identity {
         REFERENCES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -891,14 +778,7 @@ fn validate_switch_hop(id: &str, operation: &str, started: Instant) -> Result<()
         desktop::foreground_window_handle,
         |window| privilege::ensure_window_integrity(operation, window),
         || {
-            let mut gui = GUITHREADINFO {
-                cbSize: u32::try_from(std::mem::size_of::<GUITHREADINFO>())
-                    .map_err(|_| invalid("GUI thread record size is unavailable"))?,
-                ..Default::default()
-            };
-            // SAFETY: gui is a correctly sized writable record; zero queries the foreground
-            // thread.
-            unsafe { GetGUIThreadInfo(0, &raw mut gui) }.map_err(|_| {
+            let gui = window::foreground_gui().map_err(|_| {
                 refused(
                     RefusalCause::DestinationUnidentified,
                     "keyboard focus cannot be verified; observe again",
@@ -946,8 +826,7 @@ fn validate_reference(
     let hwnd = HWND(lookup(id)?.identity.hwnd as *mut std::ffi::c_void);
     let current_identity = cached_identity(hwnd)?;
     let reference = lookup(id)?;
-    // SAFETY: IsWindow only inspects a borrowed handle.
-    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || current_identity != reference.identity {
+    if !window::exists(hwnd) || current_identity != reference.identity {
         REFERENCES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -974,9 +853,7 @@ fn validate_reference(
     // A shell surface is on every virtual desktop and has no desktop query result to compare.
     if reference.identity.desktop != shell::ALL_DESKTOPS {
         let on_current = controlfreak_core::timing::time("check_virtual_desktop", || {
-            desktop::with_virtual_desktop_manager(|manager| {
-                desktop::window_on_current_desktop(manager, hwnd)
-            })
+            desktop::with_virtual_desktops(|desktops| desktops.is_on_current(hwnd))
         })?
         .unwrap_or(false);
         if !on_current {
@@ -1032,21 +909,14 @@ fn destination_hit(
     point: Option<windows::Win32::Foundation::POINT>,
 ) -> Result<Option<Hit>, Failure> {
     Ok(if let Some(point) = point {
-        // SAFETY: These APIs inspect value coordinates and return borrowed window handles.
-        let hit = unsafe { WindowFromPoint(point) };
+        let hit = window::at_point(point).unwrap_or_default();
         recoverable(privilege::ensure_point_integrity(operation, point))?;
         Some(hit_facts(hit)?)
     } else if matches!(
         operation,
         "press_keys" | "type_text" | "switch_virtual_desktop"
     ) {
-        let mut gui = GUITHREADINFO {
-            cbSize: u32::try_from(std::mem::size_of::<GUITHREADINFO>())
-                .map_err(|_| invalid("GUI thread record size is unavailable"))?,
-            ..Default::default()
-        };
-        // SAFETY: gui is a correctly sized writable record; zero queries the foreground thread.
-        unsafe { GetGUIThreadInfo(0, &raw mut gui) }.map_err(|_| {
+        let gui = window::foreground_gui().map_err(|_| {
             Failure::Recoverable(refused(
                 RefusalCause::DestinationUnidentified,
                 "keyboard focus cannot be verified; observe again",
@@ -1061,37 +931,30 @@ fn destination_hit(
 
 /// The window an input event would reach, as the root window and the process of the window itself.
 /// A window that cannot be read is treated as belonging to a different process.
-fn hit_facts(window: HWND) -> Result<Hit, Failure> {
+fn hit_facts(hit: HWND) -> Result<Hit, Failure> {
     let unreadable = || {
         Failure::Recoverable(refused(
             RefusalCause::DestinationUnidentified,
             "the input destination window cannot be identified; observe again",
         ))
     };
-    if window.is_invalid() {
+    if hit.is_invalid() {
         return Err(unreadable());
     }
-    // SAFETY: GetAncestor reads metadata for the borrowed window handle.
-    let root = unsafe { GetAncestor(window, GA_ROOT) };
-    let root = if root.is_invalid() { window } else { root };
-    let window = window_facts(window).map_err(|_| unreadable())?;
+    let root = window::root(hit).unwrap_or(hit);
+    let hit = window_facts(hit).map_err(|_| unreadable())?;
     let root = window_facts(root).map_err(|_| unreadable())?;
     Ok(Hit {
         root,
-        window_pid: window.pid,
+        window_pid: hit.pid,
         hosted_pid: None,
     })
 }
 
 /// The process of the content window a packaged app hosts inside `frame`, if it has one.
 fn hosted_content_pid(frame: HWND) -> Option<u32> {
-    let class = windows::core::HSTRING::from(shell::CORE_WINDOW_CLASS);
-    // SAFETY: FindWindowExW only reads window metadata; `frame` is a handle value, a stale one
-    // simply finds nothing, and `class` outlives the synchronous call.
-    let content = unsafe { FindWindowExW(Some(frame), None, &class, None) }.ok()?;
-    let mut pid = 0;
-    // SAFETY: `pid` is writable for the synchronous call.
-    unsafe { GetWindowThreadProcessId(content, Some(&raw mut pid)) };
+    let content = window::child_of_class(frame, shell::CORE_WINDOW_CLASS)?;
+    let (_, pid) = window::thread_and_process(content);
     (pid != 0).then_some(pid)
 }
 
@@ -1178,9 +1041,7 @@ fn cached_identity(hwnd: HWND) -> Result<Identity, PlatformError> {
 fn cached_integrity(operation: &str, hwnd: HWND) -> Result<(), PlatformError> {
     let now = Instant::now();
     let key = hwnd.0 as usize;
-    let mut pid = 0;
-    // SAFETY: pid is writable and the query retains no pointers; an invalid handle reports zero.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    let (_, pid) = window::thread_and_process(hwnd);
     if pid != 0
         && SCOPE.with(|scope| {
             scope
@@ -1211,10 +1072,9 @@ pub(super) fn ensure_target_in_front(control: &MutationControl) -> Result<(), Pl
         .approved_target()
         .ok_or_else(|| invalid("an approved target reference is required"))?;
     let hwnd = HWND(lookup(&id)?.identity.hwnd as *mut std::ffi::c_void);
-    // SAFETY: IsIconic only inspects a borrowed handle; a stale one reads as not minimized and
-    // is then refused by the foreground comparison or the identity checks.
-    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-    if minimized || desktop::foreground_window_handle() != hwnd {
+    // A stale handle reads as not minimized and is then refused by the foreground comparison or
+    // the identity checks.
+    if window::is_minimized(hwnd) || desktop::foreground_window_handle() != hwnd {
         return Err(refused(
             RefusalCause::NotForeground,
             "a semantic action needs the approved window itself in the foreground and not minimized; call focus_window on it",
@@ -1333,42 +1193,8 @@ mod tests {
 
     #[test]
     fn native_owner_queries_accept_unowned_and_owned_fixture_windows() {
-        use windows::{
-            Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
-            },
-            core::w,
-        };
-        struct Fixture(HWND);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                // SAFETY: The fixture owns this window, created and destroyed on this thread.
-                let _ = unsafe { DestroyWindow(self.0) };
-            }
-        }
-        let create = |owner| {
-            // SAFETY: STATIC is a system class; strings are static, no borrowed creation data.
-            // The hidden window belongs to this test thread and never receives injected input.
-            Fixture(
-                unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        w!("STATIC"),
-                        w!("ControlFreak target fixture"),
-                        WS_POPUP,
-                        0,
-                        0,
-                        10,
-                        10,
-                        owner,
-                        None,
-                        None,
-                        None,
-                    )
-                }
-                .unwrap(),
-            )
-        };
+        use controlfreak_win32::testing::HiddenWindow;
+        let create = |owner| HiddenWindow::new("ControlFreak target fixture", owner);
         let parent = create(None);
         assert!(window_owner(parent.0).unwrap().is_invalid());
         let owned = create(Some(parent.0));
@@ -1377,86 +1203,24 @@ mod tests {
 
     #[test]
     fn hosted_content_pid_finds_only_a_direct_child_of_the_content_class_in_fixture_windows() {
-        use windows::{
-            Win32::{
-                System::LibraryLoader::GetModuleHandleW,
-                UI::WindowsAndMessaging::{
-                    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
-                    UnregisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_POPUP,
-                },
-            },
-            core::{HSTRING, w},
-        };
-        struct Fixture(HWND);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                // SAFETY: The fixture owns this window, created and destroyed on this thread.
-                // Destroying a parent first destroys its children, which makes this a no-op error.
-                let _ = unsafe { DestroyWindow(self.0) };
-            }
-        }
-        unsafe extern "system" fn default_proc(
-            window: HWND,
-            message: u32,
-            wparam: windows::Win32::Foundation::WPARAM,
-            lparam: windows::Win32::Foundation::LPARAM,
-        ) -> windows::Win32::Foundation::LRESULT {
-            // SAFETY: The arguments are the ones the system passed to this window procedure.
-            unsafe { DefWindowProcW(window, message, wparam, lparam) }
-        }
-        // SAFETY: A null module name asks for this executable's handle; nothing is retained.
-        let instance = unsafe { GetModuleHandleW(None) }.unwrap();
-        let class = HSTRING::from(shell::CORE_WINDOW_CLASS);
-        let registration = WNDCLASSW {
-            lpfnWndProc: Some(default_proc),
-            hInstance: instance.into(),
-            lpszClassName: windows::core::PCWSTR(class.as_ptr()),
-            ..Default::default()
-        };
-        // SAFETY: The record and the class name outlive the call; the class is unregistered
-        // below once every window of it is gone.
-        assert_ne!(unsafe { RegisterClassW(&raw const registration) }, 0);
-        let create = |class: &windows::core::PCWSTR, style, parent: Option<HWND>| {
-            // SAFETY: Class and title strings outlive the call. Every window is created hidden,
-            // belongs to this test thread and never receives injected input or focus.
-            Fixture(
-                unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        *class,
-                        w!("ControlFreak hosted-content fixture"),
-                        style,
-                        0,
-                        0,
-                        10,
-                        10,
-                        parent,
-                        None,
-                        Some(instance.into()),
-                        None,
-                    )
-                }
-                .unwrap(),
-            )
-        };
-        let core = windows::core::PCWSTR(class.as_ptr());
-        let static_class = w!("STATIC");
-        let frame = create(&static_class, WS_POPUP, None);
+        use controlfreak_win32::testing::{HiddenWindow, PlainClass};
+        let core = PlainClass::register(shell::CORE_WINDOW_CLASS);
+        let top = || HiddenWindow::new("ControlFreak hosted-content fixture", None);
+        let frame = top();
         assert_eq!(hosted_content_pid(frame.0), None);
         // A window of the content class that is not inside the frame is not found.
-        let other_frame = create(&static_class, WS_POPUP, None);
-        let elsewhere = create(&core, WS_CHILD, Some(other_frame.0));
+        let other_frame = top();
+        let elsewhere = HiddenWindow::child_of_class(&core, other_frame.0);
         assert_eq!(hosted_content_pid(frame.0), None);
         // Only a direct child counts, not a deeper descendant.
-        let wrapper = create(&static_class, WS_CHILD, Some(frame.0));
-        let nested = create(&core, WS_CHILD, Some(wrapper.0));
+        let wrapper = HiddenWindow::child(frame.0);
+        let nested = HiddenWindow::child_of_class(&core, wrapper.0);
         assert_eq!(hosted_content_pid(frame.0), None);
-        let content = create(&core, WS_CHILD, Some(frame.0));
+        let content = HiddenWindow::child_of_class(&core, frame.0);
         assert_eq!(hosted_content_pid(frame.0), Some(std::process::id()));
         assert_eq!(hosted_content_pid(other_frame.0), Some(std::process::id()));
+        // The class goes last, once it has no windows.
         drop((content, nested, wrapper, elsewhere, other_frame, frame));
-        // SAFETY: Every window of the class was destroyed above.
-        let _ = unsafe { UnregisterClassW(core, Some(instance.into())) };
     }
 
     fn reference() -> Reference {

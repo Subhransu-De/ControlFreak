@@ -1,17 +1,9 @@
-#![allow(unsafe_code)]
-
 use std::{
     sync::{Mutex, mpsc},
     thread::{self, JoinHandle},
 };
 
-use windows::{
-    Win32::{
-        Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
-        System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
-    },
-    core::w,
-};
+use controlfreak_win32::mutex::NamedMutex;
 
 pub struct DesktopArbitrator {
     sender: mpsc::Sender<Command>,
@@ -79,9 +71,7 @@ impl Drop for DesktopArbitrator {
 }
 
 fn owner_loop(receiver: &mpsc::Receiver<Command>, ready: &mpsc::SyncSender<Result<(), String>>) {
-    // SAFETY: The name is a static, valid UTF-16 string and the handle is closed below.
-    let mutex = match unsafe { CreateMutexW(None, false, w!("Local\\ControlFreakDesktopControl")) }
-    {
+    let mutex = match NamedMutex::open("Local\\ControlFreakDesktopControl") {
         Ok(mutex) => mutex,
         Err(error) => {
             let _ = ready.send(Err(format!(
@@ -99,9 +89,7 @@ fn owner_loop(receiver: &mpsc::Receiver<Command>, ready: &mpsc::SyncSender<Resul
                     let _ = reply.send(Ok(()));
                     continue;
                 }
-                // SAFETY: `mutex` remains valid for the whole owner-loop lifetime.
-                let outcome = unsafe { WaitForSingleObject(mutex, 0) };
-                if outcome == WAIT_OBJECT_0 || outcome == WAIT_ABANDONED {
+                if mutex.try_lock() {
                     owned = true;
                     let _ = reply.send(Ok(()));
                 } else {
@@ -109,8 +97,7 @@ fn owner_loop(receiver: &mpsc::Receiver<Command>, ready: &mpsc::SyncSender<Resul
                 }
             }
             Command::Release if owned => {
-                // SAFETY: The same thread that acquired the mutex releases it exactly once.
-                let _ = unsafe { ReleaseMutex(mutex) };
+                mutex.unlock();
                 owned = false;
             }
             Command::Release => {}
@@ -118,9 +105,6 @@ fn owner_loop(receiver: &mpsc::Receiver<Command>, ready: &mpsc::SyncSender<Resul
         }
     }
     if owned {
-        // SAFETY: The same thread that acquired the mutex releases it during shutdown.
-        let _ = unsafe { ReleaseMutex(mutex) };
+        mutex.unlock();
     }
-    // SAFETY: The mutex handle is valid and no longer used.
-    let _ = unsafe { CloseHandle(mutex) };
 }

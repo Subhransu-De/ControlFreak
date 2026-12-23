@@ -1,13 +1,8 @@
-#![allow(unsafe_code)]
-
 pub(super) use controlfreak_core::scaled_dimensions;
 use controlfreak_core::{DisplayLayout, ForegroundWindow, MutationControl, SettleOutcome, timing};
+use controlfreak_win32::{gdi::ScreenCopy, window};
 use windows::System::UserProfile::GlobalizationPreferences;
-use windows::Win32::{
-    Foundation::{HWND, RECT},
-    Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-    UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow},
-};
+use windows::Win32::Foundation::HWND;
 
 use super::desktop::{
     describe_foreground, foreground_window, foreground_window_handle, window_display_id,
@@ -15,113 +10,14 @@ use super::desktop::{
 use super::settle::{SettlePolicy, Settler};
 use super::visual_change::{ComparisonFrames, SystemPollClock, poll_for_change};
 use super::{
-    ActionObservation, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, BitmapPixelFormat, CAPTUREBLT,
-    CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DataWriter, DeleteDC, DeleteObject,
-    DisplayBounds, DisplayInfo, DisplayScreenshot, Duration, GetDC, GetDIBits, HBITMAP, HDC,
-    HGDIOBJ, HSTRING, Instant, Language, MAX_ACTION_IMAGE_WIDTH, MAX_CAPTURE_BYTES,
-    MAX_CAPTURE_WIDTH, MAX_WAIT_MS, ObservationMode, ObservationOptions, OcrEngine, OcrLine,
-    OcrRegionRequest, OcrResult, OcrWord, OnceLock, PlatformError, ReleaseDC, SRCCOPY,
-    SelectObject, SoftwareBitmap, SystemTime, UNIX_EPOCH, VISUAL_COMPARE_WIDTH, VisualChangeResult,
-    WaitForVisualChangeRequest, WindowBounds, c_void, current_cursor_position,
-    ensure_dpi_awareness, enumerate_displays, find_display, initialize_com, last_win32_error,
-    size_of, win32_error,
+    ActionObservation, BitmapPixelFormat, DataWriter, DisplayBounds, DisplayInfo,
+    DisplayScreenshot, Duration, HSTRING, Instant, Language, MAX_ACTION_IMAGE_WIDTH,
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_WIDTH, MAX_WAIT_MS, ObservationMode, ObservationOptions,
+    OcrEngine, OcrLine, OcrRegionRequest, OcrResult, OcrWord, OnceLock, PlatformError,
+    SoftwareBitmap, SystemTime, UNIX_EPOCH, VISUAL_COMPARE_WIDTH, VisualChangeResult,
+    WaitForVisualChangeRequest, WindowBounds, c_void, call_error, current_cursor_position,
+    ensure_dpi_awareness, enumerate_displays, find_display, initialize_com,
 };
-
-struct ScreenDc(HDC);
-
-impl ScreenDc {
-    fn acquire() -> Result<Self, PlatformError> {
-        // SAFETY: A null HWND requests the desktop DC; the returned handle is released by Drop.
-        let dc = unsafe { GetDC(None) };
-        if dc.is_invalid() {
-            Err(last_win32_error("GetDC"))
-        } else {
-            Ok(Self(dc))
-        }
-    }
-}
-
-impl Drop for ScreenDc {
-    fn drop(&mut self) {
-        // SAFETY: This DC was acquired by GetDC(None) and is released exactly once here.
-        unsafe {
-            ReleaseDC(None, self.0);
-        }
-    }
-}
-
-struct MemoryDc(HDC);
-
-impl MemoryDc {
-    fn create(compatible_with: HDC) -> Result<Self, PlatformError> {
-        // SAFETY: `compatible_with` is a live screen DC held by ScreenDc for this call.
-        let dc = unsafe { CreateCompatibleDC(Some(compatible_with)) };
-        if dc.is_invalid() {
-            Err(last_win32_error("CreateCompatibleDC"))
-        } else {
-            Ok(Self(dc))
-        }
-    }
-}
-
-impl Drop for MemoryDc {
-    fn drop(&mut self) {
-        // SAFETY: This memory DC was created by CreateCompatibleDC and is deleted exactly once.
-        unsafe {
-            let _ = DeleteDC(self.0);
-        }
-    }
-}
-
-struct Bitmap(HBITMAP);
-
-impl Bitmap {
-    fn create(compatible_with: HDC, width: i32, height: i32) -> Result<Self, PlatformError> {
-        // SAFETY: The DC is live and the caller validated positive, bounded dimensions.
-        let bitmap = unsafe { CreateCompatibleBitmap(compatible_with, width, height) };
-        if bitmap.is_invalid() {
-            Err(last_win32_error("CreateCompatibleBitmap"))
-        } else {
-            Ok(Self(bitmap))
-        }
-    }
-}
-
-impl Drop for Bitmap {
-    fn drop(&mut self) {
-        // SAFETY: This bitmap was created by CreateCompatibleBitmap and is deleted exactly once
-        // after SelectedObject has restored the previous object.
-        unsafe {
-            let _ = DeleteObject(self.0.into());
-        }
-    }
-}
-
-struct SelectedObject {
-    dc: HDC,
-    previous: HGDIOBJ,
-}
-
-impl SelectedObject {
-    fn select(dc: HDC, object: HGDIOBJ) -> Result<Self, PlatformError> {
-        // SAFETY: Both handles are live and compatible; Drop restores the returned prior object.
-        let previous = unsafe { SelectObject(dc, object) };
-        if previous.is_invalid() {
-            Err(last_win32_error("SelectObject"))
-        } else {
-            Ok(Self { dc, previous })
-        }
-    }
-}
-
-impl Drop for SelectedObject {
-    fn drop(&mut self) {
-        // SAFETY: `previous` came from SelectObject on this same live memory DC.
-        unsafe {
-            SelectObject(self.dc, self.previous);
-        }
-    }
-}
 
 pub(super) fn capture_display_image(
     display: DisplayInfo,
@@ -393,68 +289,11 @@ fn capture_geometry(width: u32, height: u32) -> Result<(i32, i32, usize), Platfo
     Ok((signed_width, signed_height, byte_count))
 }
 
-/// Reads a bitmap that is not selected into any DC as top-down 32-bit BGRA into `buffer`.
-fn read_bitmap_bgra(
-    memory_dc: &MemoryDc,
-    bitmap: &Bitmap,
-    width: i32,
-    height: i32,
-    buffer: &mut [u8],
-) -> Result<(), PlatformError> {
-    let mut bitmap_info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).map_err(|_| {
-                PlatformError::OperationFailed {
-                    operation: "GetDIBits".to_owned(),
-                    reason: "BITMAPINFOHEADER size exceeds the Win32 field width".to_owned(),
-                }
-            })?,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    debug_assert_eq!(
-        buffer.len(),
-        usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4
-    );
-    // SAFETY: `buffer` has exactly the size of the requested 32-bit image (checked by
-    // `capture_geometry` for the callers), BITMAPINFO is initialized for that layout, the bitmap
-    // is not selected into a DC, and all GDI handles remain live through the call.
-    let copied_lines = unsafe {
-        GetDIBits(
-            memory_dc.0,
-            bitmap.0,
-            0,
-            u32::try_from(height).unwrap_or(0),
-            Some(buffer.as_mut_ptr().cast::<c_void>()),
-            &raw mut bitmap_info,
-            DIB_RGB_COLORS,
-        )
-    };
-    if copied_lines == height {
-        Ok(())
-    } else {
-        Err(PlatformError::OperationFailed {
-            operation: "GetDIBits".to_owned(),
-            reason: format!("copied {copied_lines} of {height} scan lines"),
-        })
-    }
-}
-
-/// Reads one screen rectangle repeatedly. The device contexts, the bitmap and the pixel buffer
-/// are created once, so each further read is one `BitBlt` and one `GetDIBits` with no allocation.
+/// Reads one screen rectangle repeatedly. Everything is created once, so each further read copies
+/// the screen into the same buffer with no allocation.
 struct FrameGrabber {
-    screen_dc: ScreenDc,
-    memory_dc: MemoryDc,
-    bitmap: Bitmap,
+    screen: ScreenCopy,
     bounds: DisplayBounds,
-    width: i32,
-    height: i32,
     /// The latest read: top-down BGRA, the byte after each pixel's red byte unspecified.
     buffer: Vec<u8>,
 }
@@ -462,49 +301,19 @@ struct FrameGrabber {
 impl FrameGrabber {
     fn new(bounds: DisplayBounds) -> Result<Self, PlatformError> {
         let (width, height, byte_count) = capture_geometry(bounds.width, bounds.height)?;
-        let screen_dc = ScreenDc::acquire()?;
-        let memory_dc = MemoryDc::create(screen_dc.0)?;
-        let bitmap = Bitmap::create(screen_dc.0, width, height)?;
         Ok(Self {
-            screen_dc,
-            memory_dc,
-            bitmap,
+            screen: ScreenCopy::new(width, height).map_err(call_error)?,
             bounds,
-            width,
-            height,
             buffer: vec![0_u8; byte_count],
         })
     }
 
     /// Replaces `self.buffer` with the rectangle's current pixels.
     fn grab(&mut self) -> Result<(), PlatformError> {
-        {
-            // GetDIBits needs the bitmap unselected, so it is selected only around the copy.
-            let _selection = SelectedObject::select(self.memory_dc.0, self.bitmap.0.into())?;
-            // SAFETY: Both DCs and the selected bitmap are live, coordinates and dimensions were
-            // validated when the grabber was created, and BitBlt retains no Rust references.
-            unsafe {
-                BitBlt(
-                    self.memory_dc.0,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                    Some(self.screen_dc.0),
-                    self.bounds.left,
-                    self.bounds.top,
-                    SRCCOPY | CAPTUREBLT,
-                )
-            }
-            .map_err(|error| win32_error("BitBlt", &error))?;
-        }
-        read_bitmap_bgra(
-            &self.memory_dc,
-            &self.bitmap,
-            self.width,
-            self.height,
-            &mut self.buffer,
-        )
+        self.screen
+            .copy_screen(self.bounds.left, self.bounds.top)
+            .and_then(|()| self.screen.read_bgra(&mut self.buffer))
+            .map_err(call_error)
     }
 }
 
@@ -527,10 +336,6 @@ fn capture_rgba(bounds: DisplayBounds) -> Result<Vec<u8>, PlatformError> {
 /// How a window screenshot was produced; reported to clients as `capture_method`.
 const CAPTURE_METHOD_PRINT_WINDOW: &str = "windows_print_window";
 const CAPTURE_METHOD_SCREEN: &str = "windows_gdi";
-
-/// `PW_RENDERFULLCONTENT`: ask the window (and DWM) to render all of its content, including
-/// layered and hardware-accelerated child content, even when it is covered by other windows.
-const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
 /// Copies the part of a window-sized BGRA frame that starts at (`left`, `top`) and is
 /// `width` x `height` as opaque RGBA. `None` if that part is not inside the frame.
@@ -576,28 +381,19 @@ fn is_blank_frame(rgba: &[u8]) -> bool {
 /// RGBA. `None` when the window cannot render itself, returns nothing, or its pixels do not line
 /// up with `visible`; the caller then copies the screen instead.
 fn print_window_rgba(hwnd: HWND, visible: DisplayBounds) -> Option<Vec<u8>> {
-    let mut rect = RECT::default();
-    // SAFETY: rect is writable for the synchronous call, which retains no references.
-    unsafe { GetWindowRect(hwnd, &raw mut rect) }.ok()?;
+    let rect = window::rect(hwnd).ok()?;
     let full_width = u32::try_from(rect.right.checked_sub(rect.left)?).ok()?;
     let full_height = u32::try_from(rect.bottom.checked_sub(rect.top)?).ok()?;
     if full_width == 0 || full_height == 0 {
         return None;
     }
     let (width, height, byte_count) = capture_geometry(full_width, full_height).ok()?;
-    let screen_dc = ScreenDc::acquire().ok()?;
-    let memory_dc = MemoryDc::create(screen_dc.0).ok()?;
-    let bitmap = Bitmap::create(screen_dc.0, width, height).ok()?;
-    {
-        let _selection = SelectedObject::select(memory_dc.0, bitmap.0.into()).ok()?;
-        // SAFETY: hwnd is a window handle checked by the caller, the memory DC has the bitmap
-        // selected, and PrintWindow retains no references after returning.
-        if !unsafe { PrintWindow(hwnd, memory_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
-            return None;
-        }
+    let mut picture = ScreenCopy::new(width, height).ok()?;
+    if !picture.print_window(hwnd).ok()? {
+        return None;
     }
     let mut frame = vec![0_u8; byte_count];
-    read_bitmap_bgra(&memory_dc, &bitmap, width, height, &mut frame).ok()?;
+    picture.read_bgra(&mut frame).ok()?;
     let rgba = crop_bgra_to_rgba(
         &frame,
         full_width,
@@ -749,8 +545,7 @@ fn print_window_bounded(hwnd: HWND, visible: DisplayBounds) -> Option<Vec<u8>> {
 
 /// `print_window_rgba` for a window that is not flagged as hung, waiting at most `deadline`.
 fn print_window_within(hwnd: HWND, visible: DisplayBounds, deadline: Duration) -> Option<Vec<u8>> {
-    // SAFETY: IsHungAppWindow only reads the window's responsiveness state for a handle value.
-    if deadline.is_zero() || unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+    if deadline.is_zero() || window::is_hung(hwnd) {
         return None;
     }
     // A raw handle value crosses the thread boundary; the worker re-validates it through the

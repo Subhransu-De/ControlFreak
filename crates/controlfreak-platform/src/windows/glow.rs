@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-
 //! The native helper that draws the control line: one pen line around every display while a client
 //! owns the desktop, and the marks around what the agent touches. The server process writes the
 //! words in the middle of its top side; both take their geometry and colour from
@@ -8,6 +6,7 @@
 use std::{
     io::{self, BufRead, BufWriter, Write},
     sync::{
+        OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -15,38 +14,32 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::win32::{
-    ComApartment, last_windows_error, set_per_monitor_dpi_awareness, windows_error,
+use super::win32::{set_per_monitor_dpi_awareness, windows_error};
+use controlfreak_win32::{
+    CallError,
+    com::{ComApartment, VirtualDesktops},
+    gdi::Surface,
+    input::pointer,
+    messages,
+    own_window::{OwnWindow, Procedure, WindowClass, WindowSpec},
+    window,
 };
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM},
-        System::{
-            Com::{CLSCTX_ALL, CoCreateInstance},
-            LibraryLoader::GetModuleHandleW,
-            Threading::GetCurrentThreadId,
-        },
-        UI::{
-            Shell::{IVirtualDesktopManager, VirtualDesktopManager},
-            WindowsAndMessaging::{
-                CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                DispatchMessageW, GetCursorPos, GetForegroundWindow, HTTRANSPARENT, HWND_TOPMOST,
-                MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-                PeekMessageW, PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
-                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
-                SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP,
-                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE,
-                WM_SYSCOLORCHANGE, WM_THEMECHANGED, WNDCLASSW, WS_DISABLED, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-            },
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        UI::WindowsAndMessaging::{
+            HTTRANSPARENT, MA_NOACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+            WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WS_DISABLED,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP,
         },
     },
-    core::{GUID, w},
+    core::GUID,
 };
 
 use super::indicator::{
-    DibSurface, FADE_IN, FADE_IN_FROM, Monitor, Palette, PenTone, TopologyGap, animations_enabled,
-    pen_inks, read_monitors, session_style, text_scale, usable_monitors, words_gap,
+    FADE_IN, FADE_IN_FROM, Monitor, Palette, PenTone, TopologyGap, animations_enabled, pen_inks,
+    read_monitors, session_style, text_scale, usable_monitors, words_gap,
 };
 use super::mark::Mark;
 use super::pen::{
@@ -115,17 +108,14 @@ impl HelperConfig {
 
 pub(crate) fn run(config: HelperConfig) -> io::Result<()> {
     ensure_dpi_awareness()?;
-    let _com =
+    let com =
         ComApartment::single_threaded().map_err(|error| windows_error("CoInitializeEx", &error))?;
-    register_window_class()?;
-    // SAFETY: COM is initialized on this thread and the class/interface IDs are Windows-provided.
-    let manager: IVirtualDesktopManager =
-        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }
-            .map_err(|error| windows_error("CoCreateInstance(VirtualDesktopManager)", &error))?;
-    let mut renderer = Renderer::new(manager)?;
+    window_class()?;
+    let desktops = VirtualDesktops::new(&com)
+        .map_err(|error| windows_error("CoCreateInstance(VirtualDesktopManager)", &error))?;
+    let mut renderer = Renderer::new(desktops)?;
     let (sender, receiver) = mpsc::channel();
-    // SAFETY: Takes no arguments and returns this thread's ID.
-    spawn_command_reader(sender, unsafe { GetCurrentThreadId() })?;
+    spawn_command_reader(sender, messages::this_thread())?;
     let stdout = io::stdout();
     let mut output = BufWriter::new(stdout.lock());
     write_state(&mut output, config.generation, 0, "HIDDEN")?;
@@ -134,7 +124,7 @@ pub(crate) fn run(config: HelperConfig) -> io::Result<()> {
     let mut next_frame = Instant::now();
     let mut next_topology = Instant::now() + HIDDEN_TOPOLOGY_INTERVAL;
     loop {
-        if !pump_messages() {
+        if !messages::answer_waiting() {
             return Ok(());
         }
 
@@ -215,24 +205,15 @@ const fn topology_interval(visible: bool) -> Duration {
 /// `MWMO_INPUTAVAILABLE` also returns for messages an earlier peek saw but left in the queue.
 fn wait_for_events(timeout: Duration) -> io::Result<()> {
     let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-    // SAFETY: No handles are passed; the call only waits on this thread's message queue.
-    let result = unsafe {
-        MsgWaitForMultipleObjectsEx(None, milliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-    };
-    if result == WAIT_FAILED {
-        return Err(last_windows_error("MsgWaitForMultipleObjectsEx"));
-    }
-    Ok(())
+    messages::wait(milliseconds)
+        .map(drop)
+        .map_err(|error| windows_error("MsgWaitForMultipleObjectsEx", &error))
 }
 
 /// Reads commands on their own thread and wakes the UI thread, which sleeps in its message
 /// queue, after each one.
 fn spawn_command_reader(sender: mpsc::Sender<InputEvent>, ui_thread: u32) -> io::Result<()> {
-    let wake = move || {
-        // SAFETY: Posts a value-only message to a thread ID; if that thread has exited the call
-        // only fails, and the helper is already shutting down.
-        let _ = unsafe { PostThreadMessageW(ui_thread, WM_APP, WPARAM(0), LPARAM(0)) };
-    };
+    let wake = move || messages::wake(ui_thread);
     thread::Builder::new()
         .name("controlfreak-native-glow-input".to_owned())
         .spawn(move || {
@@ -408,7 +389,7 @@ fn handle_command(
     generation: u64,
     output: &mut impl Write,
     visual: &mut VisualState,
-    renderer: &mut Renderer,
+    renderer: &mut Renderer<'_>,
 ) -> io::Result<bool> {
     match command {
         ProtocolCommand::Level { sequence, level } => {
@@ -718,8 +699,8 @@ struct Stage {
     risen: f32,
 }
 
-struct Renderer {
-    manager: IVirtualDesktopManager,
+struct Renderer<'com> {
+    desktops: VirtualDesktops<'com>,
     desktop_id: Option<GUID>,
     monitors: Vec<Monitor>,
     borders: Vec<Border>,
@@ -735,10 +716,10 @@ struct Renderer {
     tone: Tone,
 }
 
-impl Renderer {
-    fn new(manager: IVirtualDesktopManager) -> io::Result<Self> {
+impl<'com> Renderer<'com> {
+    fn new(desktops: VirtualDesktops<'com>) -> io::Result<Self> {
         let mut renderer = Self {
-            manager,
+            desktops,
             desktop_id: None,
             monitors: Vec::new(),
             borders: Vec::new(),
@@ -806,26 +787,21 @@ impl Renderer {
     /// between the two calls; none of that may end the helper, which would cancel the agent's
     /// input. The line then stays where it is, as the session tab does.
     fn follow_foreground_desktop(&mut self) {
-        // SAFETY: This has no pointer parameters and returns a Windows-owned handle or null.
-        let foreground = unsafe { GetForegroundWindow() };
+        let foreground = window::foreground();
         let found = if foreground.is_invalid() {
             None
         } else {
-            // SAFETY: The COM manager is initialized and `foreground` is a Windows-owned HWND; a
-            // window that closed in between only makes the call fail.
-            usable_desktop(unsafe { self.manager.GetWindowDesktopId(foreground) })
+            usable_desktop(self.desktops.desktop_of(foreground))
         };
         let DesktopFollow::Move(desktop_id) = desktop_follow(self.desktop_id, found) else {
             return;
         };
         let mut moved = true;
         for window in self.windows() {
-            // SAFETY: Both the COM interface and helper-owned HWND are live for this call.
-            moved &= unsafe {
-                self.manager
-                    .MoveWindowToDesktop(window.hwnd, &raw const desktop_id)
-            }
-            .is_ok();
+            moved &= self
+                .desktops
+                .move_window(window.window.handle(), &desktop_id)
+                .is_ok();
             // A line that cannot be repositioned is retried with the next poll.
             let _ = window.position(self.visible);
         }
@@ -925,9 +901,7 @@ fn opacity_byte(opacity: f64) -> u8 {
 
 /// The pointer in signed virtual-desktop pixels, or `None` while another desktop has it.
 fn cursor() -> Option<(f32, f32)> {
-    let mut point = POINT::default();
-    // SAFETY: `point` is a writable local for this synchronous call.
-    unsafe { GetCursorPos(&raw mut point) }.ok()?;
+    let point = pointer().ok()?;
     Some((pixels(point.x), pixels(point.y)))
 }
 
@@ -1266,7 +1240,7 @@ impl Strip {
             canvas.stroke(stroke, s);
         }
         let surface = &mut self.window.surface;
-        let stride = surface.width;
+        let stride = surface.width();
         let (x, y) = (size(0, dirty.0), size(0, dirty.1));
         let pixels = surface.pixels();
         for row in 0..rows {
@@ -1487,8 +1461,8 @@ impl ShownMark {
                 self.windows.push(InkWindow::create(area)?);
             }
             let window = &mut self.windows[index];
-            let stride = window.surface.width;
-            let mut canvas = Canvas::new(area.left, area.top, stride, window.surface.height);
+            let stride = window.surface.width();
+            let mut canvas = Canvas::new(area.left, area.top, stride, window.surface.height());
             for stroke in &strokes {
                 canvas.stroke(stroke, self.s);
             }
@@ -1604,52 +1578,38 @@ struct Area {
 
 /// A click-through, capture-excluded layered window that only shows ink.
 struct InkWindow {
-    hwnd: HWND,
+    window: OwnWindow,
     area: Area,
-    surface: DibSurface,
+    surface: Surface,
     visible: bool,
 }
 
 impl InkWindow {
     fn create(area: Area) -> io::Result<Self> {
-        let surface = DibSurface::create(area.width, area.height)?;
-        // SAFETY: A null module name requests the current process module without borrowed pointers.
-        let module = unsafe { GetModuleHandleW(None) }
-            .map_err(|error| windows_error("GetModuleHandleW", &error))?;
-        // SAFETY: The registered class, module, coordinates, and constant strings remain valid;
-        // Windows owns the returned HWND until this helper destroys it.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_LAYERED
+        let surface = Surface::new(area.width, area.height)?;
+        let window = OwnWindow::new(
+            window_class()?,
+            &WindowSpec {
+                title: "ControlFreak Desktop Glow",
+                // WindowFromPoint deliberately skips disabled windows. Keeping the purely visual
+                // overlay disabled ensures point-integrity checks resolve the application beneath
+                // it instead of this same-integrity helper process.
+                style: WS_POPUP | WS_DISABLED,
+                extended: WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
                     | WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE
                     | WS_EX_TOPMOST,
-                w!("ControlFreakNativeGlowWindow"),
-                w!("ControlFreak Desktop Glow"),
-                // WindowFromPoint deliberately skips disabled windows. Keeping the purely visual
-                // overlay disabled ensures point-integrity checks resolve the application beneath
-                // it instead of this same-integrity helper process.
-                WS_POPUP | WS_DISABLED,
-                area.left,
-                area.top,
-                area.width,
-                area.height,
-                None,
-                None,
-                Some(HINSTANCE(module.0)),
-                None,
-            )
-        }
-        .map_err(|error| windows_error("CreateWindowExW", &error))?;
-        // SAFETY: The helper owns `hwnd`; capture affinity stores no Rust pointers.
-        if let Err(error) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
-            // SAFETY: Window creation succeeded and ownership has not escaped this function.
-            let _ = unsafe { DestroyWindow(hwnd) };
-            return Err(windows_error("SetWindowDisplayAffinity", &error));
-        }
+                left: area.left,
+                top: area.top,
+                width: area.width,
+                height: area.height,
+                ..Default::default()
+            },
+        )?;
+        window.hide_from_capture()?;
         let window = Self {
-            hwnd,
+            window,
             area,
             surface,
             visible: false,
@@ -1661,64 +1621,42 @@ impl InkWindow {
     /// Gives the window another place. A new size starts with an empty picture.
     fn resize(&mut self, area: Area) -> io::Result<()> {
         if (area.width, area.height) != (self.area.width, self.area.height) {
-            self.surface = DibSurface::create(area.width, area.height)?;
+            self.surface = Surface::new(area.width, area.height)?;
         }
         self.area = area;
         Ok(())
     }
 
     fn position(&self, show: bool) -> io::Result<()> {
-        let flags = if show {
-            SWP_NOACTIVATE | SWP_SHOWWINDOW
-        } else {
-            SWP_NOACTIVATE
-        };
-        // SAFETY: This helper owns `hwnd`; all dimensions are validated monitor bounds.
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                self.area.left,
-                self.area.top,
-                self.area.width,
-                self.area.height,
-                flags,
-            )
-        }
-        .map_err(|error| windows_error("SetWindowPos", &error))
+        let Area {
+            left,
+            top,
+            width,
+            height,
+        } = self.area;
+        window::place(self.window.handle(), (left, top, width, height), show)
+            .map_err(|error| windows_error("SetWindowPos", &error))
     }
 
     fn show(&mut self, visible: bool) -> io::Result<()> {
         self.visible = visible;
         if visible {
             self.position(true)?;
-            // SAFETY: The helper owns this HWND and requests a non-activating visibility change.
-            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         } else {
-            // SAFETY: The helper owns this HWND and hiding it retains no Rust references.
-            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            window::hide(self.window.handle());
         }
         Ok(())
     }
 
     /// Shows the picture at `alpha`; `dirty` names the only part that changed.
     fn present(&self, alpha: u8, dirty: Option<RECT>) -> io::Result<()> {
-        self.surface.present_part(
-            self.hwnd,
-            POINT {
-                x: self.area.left,
-                y: self.area.top,
-            },
-            alpha,
-            dirty,
-        )
-    }
-}
-
-impl Drop for InkWindow {
-    fn drop(&mut self) {
-        // SAFETY: `hwnd` is owned by this value and is destroyed exactly once during Drop.
-        let _ = unsafe { DestroyWindow(self.hwnd) };
+        let origin = POINT {
+            x: self.area.left,
+            y: self.area.top,
+        };
+        Ok(self
+            .surface
+            .present(self.window.handle(), origin, alpha, dirty)?)
     }
 }
 
@@ -1730,59 +1668,32 @@ fn ensure_dpi_awareness() -> io::Result<()> {
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
-fn register_window_class() -> io::Result<()> {
-    // SAFETY: A null module name requests the current process module without borrowed pointers.
-    let module = unsafe { GetModuleHandleW(None) }
-        .map_err(|error| windows_error("GetModuleHandleW", &error))?;
-    let class = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(window_proc),
-        hInstance: HINSTANCE(module.0),
-        lpszClassName: w!("ControlFreakNativeGlowWindow"),
-        ..Default::default()
-    };
-    // SAFETY: `class` is fully initialized and Windows copies its registration data synchronously.
-    if unsafe { RegisterClassW(&raw const class) } == 0 {
-        return Err(last_windows_error("RegisterClassW"));
-    }
-    Ok(())
-}
+/// What the helper's windows do with messages: nothing takes the pointer or the focus.
+struct InkMessages;
 
-unsafe extern "system" fn window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_NCHITTEST => LRESULT(isize::try_from(HTTRANSPARENT).unwrap_or(-1)),
-        WM_MOUSEACTIVATE => LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or(3)),
-        // Displays, DPI and colours are re-read at once instead of at the next safety poll.
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE
-        | WM_THEMECHANGED => {
-            TOPOLOGY_DIRTY.store(true, Ordering::Release);
-            // SAFETY: Windows supplied all callback arguments and owns the referenced HWND.
-            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+impl Procedure for InkMessages {
+    fn answer(_: HWND, message: u32, _: WPARAM, _: LPARAM) -> Option<LRESULT> {
+        match message {
+            WM_NCHITTEST => Some(LRESULT(isize::try_from(HTTRANSPARENT).unwrap_or(-1))),
+            WM_MOUSEACTIVATE => Some(LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or(3))),
+            // Displays, DPI and colours are re-read at once instead of at the next safety poll.
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE
+            | WM_THEMECHANGED => {
+                TOPOLOGY_DIRTY.store(true, Ordering::Release);
+                None
+            }
+            _ => None,
         }
-        // SAFETY: Windows supplied all callback arguments and owns the referenced HWND.
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
-fn pump_messages() -> bool {
-    let mut message = MSG::default();
-    // SAFETY: `message` is writable for the synchronous dequeue operation on this UI thread.
-    while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-        if message.message == 0x0012 {
-            return false;
-        }
-        // SAFETY: `message` was initialized by PeekMessageW and is dispatched on its owning thread.
-        unsafe {
-            let _ = TranslateMessage(&raw const message);
-            DispatchMessageW(&raw const message);
-        }
-    }
-    true
+/// The class of the helper's windows, registered at the first use and kept.
+fn window_class() -> io::Result<&'static WindowClass<InkMessages>> {
+    static CLASS: OnceLock<Result<WindowClass<InkMessages>, CallError>> = OnceLock::new();
+    CLASS
+        .get_or_init(|| WindowClass::register("ControlFreakNativeGlowWindow"))
+        .as_ref()
+        .map_err(|error| error.clone().into())
 }
 
 #[cfg(test)]
@@ -1792,7 +1703,6 @@ mod tests {
     };
     use super::super::pen::INK_BLUE;
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WindowFromPoint};
     use windows::core::Error as WindowsError;
 
     #[test]
@@ -1848,12 +1758,6 @@ mod tests {
         halo_alpha: 204,
     };
 
-    /// Registers the helper's window class once; a process can hold it only once.
-    fn window_class() {
-        static CLASS: std::sync::Once = std::sync::Once::new();
-        CLASS.call_once(|| register_window_class().unwrap());
-    }
-
     #[test]
     fn strips_cover_the_edges_without_overlapping_at_every_size() {
         for (width, height, dpi) in [
@@ -1898,7 +1802,6 @@ mod tests {
     #[test]
     fn a_frame_that_only_moves_the_loops_matches_a_full_repaint() {
         ensure_dpi_awareness().unwrap();
-        window_class();
         let monitor = Monitor::synthetic(1400, 900, 96);
         let picture = |x: f32, y: f32| Picture {
             inks: INKS,
@@ -1945,7 +1848,6 @@ mod tests {
     #[test]
     fn the_first_frame_of_a_session_is_already_visible_on_every_display_shape() {
         ensure_dpi_awareness().unwrap();
-        window_class();
         for (width, height, dpi) in [(1920, 1032, 96), (1080, 1872, 144), (560, 320, 96)] {
             let mut border = Border::create(Monitor::synthetic(width, height, dpi)).unwrap();
             let picture = Picture {
@@ -2042,7 +1944,6 @@ mod tests {
     #[test]
     fn a_loop_leaves_with_the_pointer_when_it_goes_to_another_display() {
         ensure_dpi_awareness().unwrap();
-        window_class();
         let mut border = Border::create(Monitor::synthetic(1400, 900, 96)).unwrap();
         let start = Instant::now();
         let mut follower = Follower::new(start);
@@ -2135,7 +2036,6 @@ mod tests {
     #[test]
     fn a_finished_mark_is_drawn_once_and_then_only_faded() {
         ensure_dpi_awareness().unwrap();
-        window_class();
         let start = Instant::now();
         let after = |millis| start + Duration::from_millis(millis);
         let monitors = [Monitor::synthetic(1920, 1032, 96)];
@@ -2263,7 +2163,6 @@ mod tests {
     #[test]
     fn point_targeting_and_capture_skip_the_line_and_the_marks() {
         ensure_dpi_awareness().unwrap();
-        window_class();
         let monitor = enumerate_monitors().unwrap().remove(0);
         let mut border = Border::create(monitor).unwrap();
         border
@@ -2301,15 +2200,10 @@ mod tests {
                     x: left + point.0,
                     y: top + point.1,
                 };
-                // SAFETY: `point` is a value inside the visible window and the returned HWND is
-                // only compared.
-                assert_ne!(unsafe { WindowFromPoint(point) }, window.hwnd);
+                assert_ne!(window::at_point(point), Some(window.window.handle()));
             }
-            let mut affinity = 0_u32;
-            // SAFETY: `affinity` is writable for the synchronous call and the window is live.
-            unsafe { GetWindowDisplayAffinity(window.hwnd, &raw mut affinity) }.unwrap();
-            assert_eq!(
-                affinity, WDA_EXCLUDEFROMCAPTURE.0,
+            assert!(
+                controlfreak_win32::testing::is_hidden_from_capture(window.window.handle()),
                 "screenshots never show it"
             );
             window.show(false).unwrap();
@@ -2401,7 +2295,6 @@ mod tests {
         let folder = std::path::PathBuf::from(folder);
         std::fs::create_dir_all(&folder).unwrap();
         ensure_dpi_awareness().unwrap();
-        window_class();
         let painter = Painter::new().unwrap();
         painter.set_doing(Doing::Clicking);
         let scenes = [
@@ -2443,8 +2336,8 @@ mod tests {
                     255,
                 )
                 .unwrap();
-            let mut lay = |surface: &mut DibSurface, left: i32, top: i32| {
-                let stride = surface.width;
+            let mut lay = |surface: &mut Surface, left: i32, top: i32| {
+                let stride = surface.width();
                 for (row, line) in surface.pixels().chunks_exact(stride).enumerate() {
                     for (x, pixel) in line.iter().enumerate() {
                         let x = usize::try_from(left).unwrap() + x;
@@ -2568,22 +2461,19 @@ mod tests {
 
     #[test]
     fn the_helper_wait_returns_for_a_posted_command_wake_up() {
-        let mut message = MSG::default();
-        // SAFETY: `message` is writable and this test thread owns its queue.
-        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {}
+        messages::answer_waiting();
         let started = Instant::now();
         wait_for_events(Duration::from_millis(40)).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(30), "times out");
-        // SAFETY: Posting a plain-value message to this thread's own queue.
-        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0)) }.unwrap();
+        messages::wake(messages::this_thread());
         let started = Instant::now();
         wait_for_events(Duration::from_secs(5)).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "woken, not polled"
         );
-        // SAFETY: Remove the test message so the queue is left empty.
-        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {}
+        // Remove the test message so the queue is left empty.
+        messages::answer_waiting();
     }
 
     #[test]

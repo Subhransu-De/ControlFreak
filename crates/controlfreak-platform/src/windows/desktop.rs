@@ -1,178 +1,92 @@
-#![allow(unsafe_code)]
-
 use super::win32::{DpiAwarenessError, set_per_monitor_dpi_awareness, visit_monitors};
 use super::{
-    AssertUnwindSafe, BOOL, CLSCTX_ALL, CoCreateInstance, DWMWA_CLOAKED,
-    DWMWA_EXTENDED_FRAME_BOUNDS, DisplayBounds, DisplayInfo, DwmGetWindowAttribute, EnumWindows,
-    GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMonitorInfoW,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HMONITOR, HWND, IVirtualDesktopManager, IsIconic, IsWindow,
-    IsWindowVisible, LPARAM, MAX_WAIT_MS, MAX_WINDOW_TITLE_UTF16_UNITS, MAX_WINDOWS,
-    MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MONITORINFOF_PRIMARY, MonitorFromWindow, OnceLock,
-    POINT, PlatformError, RECT, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
-    VirtualDesktopManager, WS_EX_TOOLWINDOW, WaitForWindowRequest, WindowBounds, WindowInfo,
-    c_void, catch_unwind, last_win32_error, size_of, win32_error,
+    AssertUnwindSafe, DisplayBounds, DisplayInfo, HMONITOR, HWND, MAX_WAIT_MS,
+    MAX_WINDOW_TITLE_UTF16_UNITS, MAX_WINDOWS, MONITORINFOF_PRIMARY, OnceLock, POINT,
+    PlatformError, RECT, WS_EX_TOOLWINDOW, WaitForWindowRequest, WindowBounds, WindowInfo,
+    catch_unwind, last_win32_error, win32_error,
 };
 use controlfreak_core::{
     DpiAwareness, DpiAwarenessStatus, FailureCause, ForegroundWindow, UnlistedWindow,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, WS_POPUP};
+use controlfreak_win32::{
+    com::{ComApartment, VirtualDesktops, keep_multithreaded_apartment},
+    input::pointer,
+    monitor, window,
+};
+use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
 
 pub(super) fn foreground_window_handle() -> HWND {
-    // SAFETY: GetForegroundWindow has no pointer parameters and returns either a valid handle or
-    // a null handle owned by Windows.
-    unsafe { GetForegroundWindow() }
-}
-
-pub(super) fn window_desktop_id(
-    manager: &IVirtualDesktopManager,
-    hwnd: HWND,
-) -> windows::core::Result<windows::core::GUID> {
-    // SAFETY: `manager` is an initialized COM interface and `hwnd` comes from the current Windows
-    // enumeration. The windows crate owns the out-parameter handling.
-    unsafe { manager.GetWindowDesktopId(hwnd) }
-}
-
-pub(super) fn window_on_current_desktop(
-    manager: &IVirtualDesktopManager,
-    hwnd: HWND,
-) -> windows::core::Result<bool> {
-    // SAFETY: `manager` is an initialized COM interface and `hwnd` is a borrowed window handle.
-    // The windows crate owns the result storage.
-    unsafe { manager.IsWindowOnCurrentVirtualDesktop(hwnd) }.map(BOOL::as_bool)
-}
-
-pub(super) fn window_is_on_current_desktop(manager: &IVirtualDesktopManager, hwnd: HWND) -> bool {
-    // SAFETY: `manager` is an initialized COM interface and `hwnd` comes from the current Windows
-    // enumeration. The windows crate owns the result storage.
-    unsafe { manager.IsWindowOnCurrentVirtualDesktop(hwnd) }.is_ok_and(BOOL::as_bool)
+    window::foreground()
 }
 
 pub(super) fn restore_window(hwnd: HWND) -> bool {
-    // SAFETY: `hwnd` was validated by `find_window`; this asynchronous call does not borrow data.
-    unsafe { ShowWindowAsync(hwnd, SW_RESTORE) }.as_bool()
+    window::restore(hwnd)
 }
 
 pub(super) fn activate_window(hwnd: HWND) -> bool {
-    // SAFETY: `hwnd` was validated by `find_window` and remains owned by Windows.
-    unsafe { SetForegroundWindow(hwnd) }.as_bool()
+    window::activate(hwnd)
 }
 
 /// The process that owns `hwnd`, or `None` when the handle no longer names a window.
 pub(super) fn window_process_id(hwnd: HWND) -> Option<u32> {
-    let mut process_id = 0_u32;
-    // SAFETY: `process_id` is a valid writable u32 for this synchronous call. A stale handle is
-    // reported by a zero thread and process ID, not by undefined behavior.
-    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process_id)) };
-    (thread != 0 && process_id != 0).then_some(process_id)
+    let (thread, process) = window::thread_and_process(hwnd);
+    (thread != 0 && process != 0).then_some(process)
 }
 
 pub(super) fn current_cursor_position() -> Result<POINT, PlatformError> {
-    let mut point = POINT::default();
-    // SAFETY: `point` is a valid writable POINT for the duration of the synchronous call.
-    unsafe { GetCursorPos(&raw mut point) }.map_err(|error| win32_error("GetCursorPos", &error))?;
-    Ok(point)
+    pointer().map_err(|error| win32_error("GetCursorPos", &error))
 }
-
-pub(super) use super::win32::ComApartment;
 
 /// Joins the multithreaded apartment for Win32 calls that need COM.
 pub(super) fn initialize_com() -> Result<ComApartment, PlatformError> {
     ComApartment::multithreaded().map_err(|error| win32_error("CoInitializeEx", &error))
 }
 
-pub(super) fn virtual_desktop_manager() -> Result<IVirtualDesktopManager, PlatformError> {
-    // SAFETY: COM is initialized by the caller and both class/interface identifiers are provided by
-    // the windows crate for IVirtualDesktopManager.
-    unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }
-        .map_err(|error| win32_error("CoCreateInstance(VirtualDesktopManager)", &error))
+fn manager_error(error: &windows::core::Error) -> PlatformError {
+    win32_error("CoCreateInstance(VirtualDesktopManager)", error)
 }
 
-/// A virtual-desktop manager proxy created in the process multithreaded apartment.
-struct SharedVirtualDesktopManager(IVirtualDesktopManager);
-
-// SAFETY: The proxy is created on an MTA thread and is only used by callers that have joined the
-// MTA (checked through `ComApartment::is_multithreaded`). COM permits any MTA thread to call an
-// MTA proxy without marshaling, and the windows crate reference-counts it with atomic AddRef.
-unsafe impl Send for SharedVirtualDesktopManager {}
-// SAFETY: See `Send`; the shared slot only hands out AddRef'd clones under its mutex.
-unsafe impl Sync for SharedVirtualDesktopManager {}
-
-static SHARED_VIRTUAL_DESKTOP_MANAGER: std::sync::Mutex<Option<SharedVirtualDesktopManager>> =
-    std::sync::Mutex::new(None);
-
-/// Keeps the process MTA alive between worker threads, so the shared proxy and its connection to
-/// the shell are not torn down whenever a short-lived worker thread uninitializes COM.
-fn keep_multithreaded_apartment() -> Result<(), PlatformError> {
-    static USAGE: OnceLock<Result<(), String>> = OnceLock::new();
-    USAGE
-        .get_or_init(|| {
-            // SAFETY: The call has no inputs. The returned cookie is intentionally never passed to
-            // CoDecrementMTAUsage, so MTA support stays active for the life of the process.
-            unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() }
-                .map(|_cookie| ())
-                .map_err(|error| error.to_string())
-        })
-        .clone()
-        .map_err(|reason| PlatformError::OperationFailed {
-            operation: "CoIncrementMTAUsage".to_owned(),
-            reason,
-        })
-}
-
-fn shared_virtual_desktop_manager(fresh: bool) -> Result<IVirtualDesktopManager, PlatformError> {
-    let mut slot = SHARED_VIRTUAL_DESKTOP_MANAGER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if fresh {
-        *slot = None;
-    }
-    if let Some(shared) = slot.as_ref() {
-        return Ok(shared.0.clone());
-    }
-    let manager = virtual_desktop_manager()?;
-    *slot = Some(SharedVirtualDesktopManager(manager.clone()));
-    Ok(manager)
+pub(super) fn virtual_desktops(
+    apartment: &ComApartment,
+) -> Result<VirtualDesktops<'_>, PlatformError> {
+    VirtualDesktops::new(apartment).map_err(|error| manager_error(&error))
 }
 
 /// Runs a virtual-desktop query through a process-wide manager. Creating a manager is a
 /// cross-process activation in the shell that costs milliseconds, and target checks need several
 /// per action. A failed query is retried once with a new manager, for example after the shell
 /// restarts. The outer error reports COM setup failure; the inner result is the query's own.
-pub(super) fn with_virtual_desktop_manager<T>(
-    query: impl Fn(&IVirtualDesktopManager) -> windows::core::Result<T>,
+pub(super) fn with_virtual_desktops<T>(
+    query: impl Fn(&VirtualDesktops<'_>) -> windows::core::Result<T>,
 ) -> Result<windows::core::Result<T>, PlatformError> {
     let apartment = initialize_com()?;
-    if !apartment.is_multithreaded() {
-        // A host-initialized single-threaded apartment cannot call an MTA proxy directly.
-        return Ok(query(&virtual_desktop_manager()?));
-    }
-    keep_multithreaded_apartment()?;
-    let manager = shared_virtual_desktop_manager(false)?;
-    match query(&manager) {
+    keep_multithreaded_apartment().map_err(|error| win32_error("CoIncrementMTAUsage", &error))?;
+    let shared =
+        |fresh| VirtualDesktops::shared(&apartment, fresh).map_err(|error| manager_error(&error));
+    match query(&shared(false)?) {
         Ok(value) => Ok(Ok(value)),
-        Err(_) => Ok(query(&shared_virtual_desktop_manager(true)?)),
+        Err(_) => Ok(query(&shared(true)?)),
     }
 }
 
-pub(super) fn current_virtual_desktop_id(manager: &IVirtualDesktopManager) -> Option<String> {
-    foreground_desktop(manager).map(|desktop_id| format!("{desktop_id:?}"))
+pub(super) fn current_virtual_desktop_id(desktops: &VirtualDesktops<'_>) -> Option<String> {
+    foreground_desktop(desktops).map(|desktop_id| format!("{desktop_id:?}"))
 }
 
 /// The foreground window's desktop as the shell reports it, including the all-zero ID.
-pub(super) fn foreground_desktop(manager: &IVirtualDesktopManager) -> Option<windows::core::GUID> {
-    window_desktop(manager, foreground_window_handle())
+pub(super) fn foreground_desktop(desktops: &VirtualDesktops<'_>) -> Option<windows::core::GUID> {
+    window_desktop(desktops, window::foreground())
 }
 
 /// `hwnd`'s desktop as the shell reports it, including the all-zero ID; `None` for no window.
 pub(super) fn window_desktop(
-    manager: &IVirtualDesktopManager,
+    desktops: &VirtualDesktops<'_>,
     hwnd: HWND,
 ) -> Option<windows::core::GUID> {
     if hwnd.is_invalid() {
         return None;
     }
-    window_desktop_id(manager, hwnd).ok()
+    desktops.desktop_of(hwnd).ok()
 }
 
 /// Whether `window`, in front before a switch, is still on its desktop `before` and that desktop
@@ -180,14 +94,16 @@ pub(super) fn window_desktop(
 /// so it still answers after a switch to an empty desktop, where the shell's desktop window is in
 /// front and names no desktop. A window that closed, moved or shows on every desktop gives `false`.
 pub(super) fn start_desktop_left(
-    manager: &IVirtualDesktopManager,
+    desktops: &VirtualDesktops<'_>,
     window: HWND,
     before: Option<windows::core::GUID>,
 ) -> bool {
     before.is_some_and(|before| {
         before != windows::core::GUID::zeroed()
-            && window_desktop(manager, window) == Some(before)
-            && window_on_current_desktop(manager, window).is_ok_and(|on_current| !on_current)
+            && window_desktop(desktops, window) == Some(before)
+            && desktops
+                .is_on_current(window)
+                .is_ok_and(|on_current| !on_current)
     })
 }
 
@@ -259,18 +175,7 @@ pub(super) fn dpi_awareness_status() -> DpiAwarenessStatus {
 }
 
 fn monitor_info(monitor: HMONITOR) -> Result<DisplayInfo, PlatformError> {
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize =
-        u32::try_from(size_of::<MONITORINFOEXW>()).map_err(|_| PlatformError::OperationFailed {
-            operation: "GetMonitorInfoW".to_owned(),
-            reason: "MONITORINFOEXW size exceeds the Win32 field width".to_owned(),
-        })?;
-
-    // SAFETY: `info.monitorInfo.cbSize` is initialized and the writable structure outlives the call.
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info.monitorInfo) }.as_bool() {
-        return Err(last_win32_error("GetMonitorInfoW"));
-    }
-
+    let info = monitor::info(monitor).map_err(|error| win32_error("GetMonitorInfoW", &error))?;
     let rect = info.monitorInfo.rcMonitor;
     let width = rect
         .right
@@ -356,13 +261,8 @@ pub(super) fn window_display_id(hwnd: HWND) -> Option<String> {
     if hwnd.is_invalid() {
         return None;
     }
-    // SAFETY: MonitorFromWindow only reads the borrowed handle; for a handle that no longer
-    // names a window it returns a null monitor, which is checked before use.
-    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if monitor.is_invalid() {
-        return None;
-    }
-    monitor_info(monitor).ok().map(|display| display.id)
+    let display = monitor_info(monitor::nearest(hwnd)?).ok()?;
+    Some(display.id)
 }
 
 pub(super) fn find_display_at_point(point: POINT) -> Option<DisplayInfo> {
@@ -393,40 +293,24 @@ struct WindowEnumeration {
 }
 
 impl WindowEnumeration {
-    fn accept(&mut self, hwnd: HWND, outcome: Result<WindowInfo, PlatformError>) -> BOOL {
+    fn accept(&mut self, hwnd: HWND, outcome: Result<WindowInfo, PlatformError>) -> bool {
         match outcome {
             Ok(window) => {
                 if self.candidates.len() < MAX_WINDOW_CANDIDATES {
                     self.candidates.push(WindowCandidate { hwnd, window });
-                    BOOL(1)
+                    true
                 } else {
                     self.truncated = true;
-                    BOOL(0)
+                    false
                 }
             }
             Err(error @ PlatformError::Unavailable { .. }) => {
                 self.error = Some(error);
-                BOOL(0)
+                false
             }
             // Windows can disappear or become inaccessible during enumeration.
-            Err(_) => BOOL(1),
+            Err(_) => true,
         }
-    }
-}
-
-unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: `data` was created from the unique mutable `WindowEnumeration` reference passed to
-    // synchronous EnumWindows and remains valid for the complete callback invocation.
-    let enumeration = unsafe { &mut *(data.0 as *mut WindowEnumeration) };
-    let outcome = catch_unwind(AssertUnwindSafe(|| describe_window(hwnd)));
-    if let Ok(result) = outcome {
-        enumeration.accept(hwnd, result)
-    } else {
-        enumeration.error = Some(PlatformError::OperationFailed {
-            operation: "EnumWindows".into(),
-            reason: "window callback panicked".into(),
-        });
-        BOOL(0)
     }
 }
 
@@ -435,14 +319,17 @@ pub(super) fn enumerate_window_candidates() -> Result<(Vec<WindowCandidate>, boo
     let _timer = controlfreak_core::timing::start("enumerate_windows");
     super::target::ensure_available()?;
     let mut enumeration = WindowEnumeration::default();
-    // SAFETY: The LPARAM points to `enumeration`, which remains uniquely borrowed for this
-    // synchronous enumeration. The callback catches panics before returning across the FFI edge.
-    let result = unsafe {
-        EnumWindows(
-            Some(window_callback),
-            LPARAM((&raw mut enumeration).cast::<c_void>() as isize),
-        )
-    };
+    let result = window::enumerate(|hwnd| {
+        if let Ok(outcome) = catch_unwind(AssertUnwindSafe(|| describe_window(hwnd))) {
+            enumeration.accept(hwnd, outcome)
+        } else {
+            enumeration.error = Some(PlatformError::OperationFailed {
+                operation: "EnumWindows".into(),
+                reason: "window callback panicked".into(),
+            });
+            false
+        }
+    });
     if let Some(error) = enumeration.error {
         return Err(error);
     }
@@ -531,14 +418,12 @@ pub(super) fn describe_foreground(
     if let Ok(window) = window_info(hwnd) {
         return Some(ForegroundWindow::Listed(window));
     }
-    let mut process_id = 0_u32;
-    // SAFETY: `process_id` is a valid writable u32; a stale handle makes the call return 0.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process_id)) };
+    let (_, process_id) = window::thread_and_process(hwnd);
     if process_id == 0 {
         return None;
     }
     Some(ForegroundWindow::Unlisted(UnlistedWindow {
-        class_name: window_class_name(hwnd).unwrap_or_default(),
+        class_name: window::class_name(hwnd).unwrap_or_default(),
         process_id,
         same_process_as_target: target_process.map(|target| target == process_id),
     }))
@@ -548,7 +433,7 @@ pub(super) fn describe_foreground(
 fn describe_window(hwnd: HWND) -> Result<WindowInfo, PlatformError> {
     ensure_window_target(hwnd)?;
     let title = window_title(hwnd)?;
-    let class_name = window_class_name(hwnd)?;
+    let class_name = window::class_name(hwnd).unwrap_or_default();
     let rect = visible_window_bounds(hwnd)?;
     let width = rect
         .right
@@ -563,15 +448,9 @@ fn describe_window(hwnd: HWND) -> Result<WindowInfo, PlatformError> {
         .filter(|value| *value > 0)
         .ok_or_else(|| window_not_available("window has invalid bounds"))?;
 
-    // SAFETY: `hwnd` was validated as a visible Windows-owned handle above.
-    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if monitor.is_invalid() {
-        return Err(last_win32_error("MonitorFromWindow"));
-    }
+    let monitor = monitor::nearest(hwnd).ok_or_else(|| last_win32_error("MonitorFromWindow"))?;
     let display_id = monitor_info(monitor)?.id;
-    let mut process_id = 0_u32;
-    // SAFETY: `process_id` is a valid writable u32 and `hwnd` remains Windows-owned.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process_id)) };
+    let (_, process_id) = window::thread_and_process(hwnd);
     if process_id == 0 {
         return Err(window_not_available("window process ID is unavailable"));
     }
@@ -589,41 +468,24 @@ fn describe_window(hwnd: HWND) -> Result<WindowInfo, PlatformError> {
         },
         display_id,
         is_foreground: foreground_window_handle() == hwnd,
-        // SAFETY: `hwnd` was validated as a visible Windows-owned handle above.
-        is_minimized: unsafe { IsIconic(hwnd) }.as_bool(),
+        is_minimized: window::is_minimized(hwnd),
         owner: None,
     })
 }
 
 fn ensure_window_target(hwnd: HWND) -> Result<(), PlatformError> {
-    // SAFETY: This predicate only inspects the opaque Windows-owned handle and retains no pointers.
-    let is_window = unsafe { IsWindow(Some(hwnd)) }.as_bool();
-    // SAFETY: This predicate only inspects the opaque Windows-owned handle and retains no pointers.
-    let is_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-    if hwnd.is_invalid() || !is_window || !is_visible {
+    if !window::exists(hwnd) || !window::is_visible(hwnd) {
         return Err(window_not_available(
             "window is not a visible top-level target",
         ));
     }
-    let mut cloaked = 0_u32;
-    // SAFETY: `cloaked` is a correctly sized writable u32 and remains alive for the call.
-    let cloaked_result = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast::<c_void>(),
-            u32::try_from(size_of::<u32>()).unwrap_or(4),
-        )
-    };
-    if cloaked_result.is_ok() && cloaked != 0 {
+    if window::is_cloaked(hwnd) {
         return Err(window_not_available(
             "window is cloaked by the desktop compositor",
         ));
     }
-    // SAFETY: `hwnd` was validated above and GWL_EXSTYLE requests a pointer-sized integer value.
-    let extended_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let tool_window_mask = isize::try_from(WS_EX_TOOLWINDOW.0).unwrap_or(isize::MAX);
-    let is_tool_window = extended_style & tool_window_mask != 0;
+    let is_tool_window = window::extended_style(hwnd) & tool_window_mask != 0;
     // Owned windows are eligible: the dialogs of an application are owned by its main window, and
     // an agent must be able to find, capture and focus them. Tool windows (tooltips, palettes,
     // taskbar-hidden helpers) are not. `describe_window` still requires a title, which rules out
@@ -638,66 +500,23 @@ fn ensure_window_target(hwnd: HWND) -> Result<(), PlatformError> {
 /// `None` for an unowned window, and when the owner cannot be given a reference (it is gone or
 /// is not a window the server can verify), so a listed dialog never fails because of its owner.
 fn owner_reference(hwnd: HWND) -> Option<String> {
-    // SAFETY: GetWindow only reads a borrowed handle; GW_OWNER returns another opaque handle.
-    let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.ok()?;
-    if owner.is_invalid() {
-        return None;
-    }
+    let owner = window::owner(hwnd).ok()??;
     super::target::issue(owner).ok()
 }
 
 fn window_title(hwnd: HWND) -> Result<String, PlatformError> {
-    // SAFETY: `hwnd` was validated by `ensure_window_target`; the call has no output pointer.
-    let title_length = unsafe { GetWindowTextLengthW(hwnd) };
-    if title_length <= 0 {
+    let length = window::title_length(hwnd);
+    if length == 0 {
         return Err(window_not_available("window has no title"));
     }
-    let buffer_length = usize::try_from(title_length)
-        .ok()
-        .map(|length| length.min(MAX_WINDOW_TITLE_UTF16_UNITS))
-        .and_then(|length| length.checked_add(1))
-        .ok_or_else(|| window_not_available("window title length is invalid"))?;
-    let mut title_buffer = vec![0_u16; buffer_length];
-    // SAFETY: The buffer is writable, includes space for the terminator, and outlives the call.
-    let copied = unsafe { GetWindowTextW(hwnd, &mut title_buffer) };
-    if copied <= 0 {
-        return Err(window_not_available("window title became unavailable"));
-    }
-    let copied = usize::try_from(copied)
-        .map_err(|_| window_not_available("window title length is invalid"))?;
-    Ok(String::from_utf16_lossy(&title_buffer[..copied]))
-}
-
-fn window_class_name(hwnd: HWND) -> Result<String, PlatformError> {
-    let mut class_buffer = vec![0_u16; 256];
-    // SAFETY: The buffer is writable and outlives this synchronous call for a validated handle.
-    let class_length = unsafe { GetClassNameW(hwnd, &mut class_buffer) };
-    if class_length > 0 {
-        let class_length = usize::try_from(class_length)
-            .map_err(|_| window_not_available("window class length is invalid"))?;
-        Ok(String::from_utf16_lossy(&class_buffer[..class_length]))
-    } else {
-        Ok(String::new())
-    }
+    window::title(hwnd, length.min(MAX_WINDOW_TITLE_UTF16_UNITS))
+        .ok_or_else(|| window_not_available("window title became unavailable"))
 }
 
 fn visible_window_bounds(hwnd: HWND) -> Result<RECT, PlatformError> {
-    let mut rect = RECT::default();
-    // SAFETY: `rect` is a correctly sized writable RECT and remains alive for the call.
-    let frame_result = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut rect).cast::<c_void>(),
-            u32::try_from(size_of::<RECT>()).unwrap_or(16),
-        )
-    };
-    if frame_result.is_err() {
-        // SAFETY: `rect` is a valid writable RECT and `hwnd` was validated by the caller.
-        unsafe { GetWindowRect(hwnd, &raw mut rect) }
-            .map_err(|error| win32_error("GetWindowRect", &error))?;
-    }
-    Ok(rect)
+    window::frame_rect(hwnd)
+        .or_else(|_| window::rect(hwnd))
+        .map_err(|error| win32_error("GetWindowRect", &error))
 }
 
 pub(super) fn find_window(window_id: &str) -> Result<WindowInfo, PlatformError> {
@@ -786,26 +605,13 @@ fn is_popup_kind(traits: &PopupTraits<'_>) -> bool {
         || (!traits.titled && traits.popup_style && traits.owned_by_target)
 }
 
-unsafe extern "system" fn collect_window_handle(hwnd: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: `data` was created from the unique mutable `Vec<HWND>` reference passed to
-    // synchronous EnumWindows and remains valid for the complete callback invocation.
-    let handles = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
-    handles.push(hwnd);
-    BOOL::from(handles.len() < MAX_WINDOW_CANDIDATES)
-}
-
 /// Whether `owner` is in `hwnd`'s owner chain.
 fn owned_by(hwnd: HWND, owner: HWND) -> bool {
     let mut current = hwnd;
     for _ in 0..MAX_OWNER_DEPTH {
-        // SAFETY: GetWindow only reads a borrowed handle; GW_OWNER returns another opaque handle.
-        match unsafe { GetWindow(current, GW_OWNER) } {
-            Ok(next) if !next.is_invalid() => {
-                if next == owner {
-                    return true;
-                }
-                current = next;
-            }
+        match window::owner(current) {
+            Ok(Some(next)) if next == owner => return true,
+            Ok(Some(next)) => current = next,
             _ => return false,
         }
     }
@@ -814,21 +620,7 @@ fn owned_by(hwnd: HWND, owner: HWND) -> bool {
 
 /// Visible and not cloaked by the compositor, such as a window on another virtual desktop.
 fn is_shown(hwnd: HWND) -> bool {
-    // SAFETY: This predicate only inspects the opaque Windows-owned handle and retains no pointers.
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return false;
-    }
-    let mut cloaked = 0_u32;
-    // SAFETY: `cloaked` is a correctly sized writable u32 and remains alive for the call.
-    let cloaked_result = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast::<c_void>(),
-            u32::try_from(size_of::<u32>()).unwrap_or(4),
-        )
-    };
-    !(cloaked_result.is_ok() && cloaked != 0)
+    window::is_visible(hwnd) && !window::is_cloaked(hwnd)
 }
 
 /// Describes `hwnd` as a popup of `target` (reference `target_id`), or `None` if it is not one.
@@ -843,12 +635,9 @@ fn describe_popup(
     if hwnd == target || window_process_id(hwnd) != Some(target_process) || !is_shown(hwnd) {
         return None;
     }
-    let class_name = window_class_name(hwnd).ok()?;
-    // SAFETY: `hwnd` came from the current enumeration; the call has no output pointer.
-    let titled = unsafe { GetWindowTextLengthW(hwnd) } > 0;
-    // SAFETY: `hwnd` came from the current enumeration and GWL_STYLE requests an integer value.
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-    let popup_style = style & isize::try_from(WS_POPUP.0).unwrap_or(isize::MAX) != 0;
+    let class_name = window::class_name(hwnd).unwrap_or_default();
+    let titled = window::title_length(hwnd) > 0;
+    let popup_style = window::style(hwnd) & isize::try_from(WS_POPUP.0).unwrap_or(isize::MAX) != 0;
     let traits = PopupTraits {
         class: &class_name,
         titled,
@@ -887,14 +676,10 @@ pub(super) fn window_popups(
     let target_process = window_process_id(target)
         .ok_or_else(|| window_not_available("window process ID is unavailable"))?;
     let mut handles = Vec::new();
-    // SAFETY: The LPARAM points to `handles`, which remains uniquely borrowed for this
-    // synchronous enumeration. The callback only pushes handle values into it.
-    let result = unsafe {
-        EnumWindows(
-            Some(collect_window_handle),
-            LPARAM((&raw mut handles).cast::<c_void>() as isize),
-        )
-    };
+    let result = window::enumerate(|hwnd| {
+        handles.push(hwnd);
+        handles.len() < MAX_WINDOW_CANDIDATES
+    });
     // EnumWindows reports failure when the callback stops early at the candidate cap.
     if handles.len() < MAX_WINDOW_CANDIDATES {
         result.map_err(|error| win32_error("EnumWindows", &error))?;
@@ -1051,7 +836,7 @@ mod enumeration_tests {
 
     #[test]
     fn only_popups_above_the_window_are_taken_bottom_first_and_bounded() {
-        let handle = |value: usize| HWND(value as *mut c_void);
+        let handle = |value: usize| HWND(value as *mut std::ffi::c_void);
         // z-order from the top: two popups, a plain window, the target, then a popup below it.
         let handles = [1, 2, 3, 10, 4].map(handle).to_vec();
         let popups = popups_above(handles, handle(10), |hwnd| {
@@ -1075,32 +860,20 @@ mod enumeration_tests {
     #[test]
     fn shared_reference_failures_abort_instead_of_reporting_an_empty_desktop() {
         let mut enumeration = WindowEnumeration::default();
-        assert!(
-            enumeration
-                .accept(
-                    HWND::default(),
-                    Err(window_not_available("window disappeared"))
-                )
-                .as_bool()
-        );
+        assert!(enumeration.accept(
+            HWND::default(),
+            Err(window_not_available("window disappeared"))
+        ));
         assert!(enumeration.error.is_none());
-        assert!(
-            enumeration
-                .accept(
-                    HWND::default(),
-                    Err(super::super::target::invalid("process exited"))
-                )
-                .as_bool()
-        );
+        assert!(enumeration.accept(
+            HWND::default(),
+            Err(super::super::target::invalid("process exited"))
+        ));
         assert!(enumeration.error.is_none());
         let failure = PlatformError::Unavailable {
             reason: "target reference initialization failed".into(),
         };
-        assert!(
-            !enumeration
-                .accept(HWND::default(), Err(failure.clone()))
-                .as_bool()
-        );
+        assert!(!enumeration.accept(HWND::default(), Err(failure.clone())));
         assert_eq!(enumeration.error, Some(failure));
     }
 
@@ -1124,14 +897,10 @@ mod enumeration_tests {
         };
         let mut enumeration = WindowEnumeration::default();
         for _ in 0..MAX_WINDOW_CANDIDATES {
-            assert!(
-                enumeration
-                    .accept(HWND::default(), Ok(window.clone()))
-                    .as_bool()
-            );
+            assert!(enumeration.accept(HWND::default(), Ok(window.clone())));
         }
         assert!(!enumeration.truncated);
-        assert!(!enumeration.accept(HWND::default(), Ok(window)).as_bool());
+        assert!(!enumeration.accept(HWND::default(), Ok(window)));
         assert!(enumeration.truncated);
         assert_eq!(enumeration.candidates.len(), MAX_WINDOW_CANDIDATES);
     }

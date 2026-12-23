@@ -2,64 +2,22 @@
 //! and the words the server writes on it. Both processes take geometry and colour from this module
 //! and [`super::pen`], so the piece of line painted by one meets the line painted by the other.
 
-#![allow(unsafe_code)]
-
 use std::{
-    cell::{Cell, RefCell},
-    ffi::c_void,
+    cell::Cell,
     io,
-    mem::size_of,
-    ptr::NonNull,
     time::{Duration, Instant},
 };
 
 use super::pen::{self, Canvas, Dab, Inks, LineStyle, Sheet};
 use super::win32::{visit_monitors, windows_error};
-use windows::{
-    Foundation::Numerics::Vector2,
-    Win32::{
-        Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, POINT, RECT, SIZE},
-        Graphics::{
-            Direct2D::{
-                Common::{
-                    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
-                },
-                D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE,
-                D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory,
-                ID2D1PathGeometry, ID2D1SolidColorBrush,
-            },
-            DirectWrite::{
-                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
-                DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-                DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
-                IDWriteTextLayout,
-            },
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            Gdi::{
-                AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-                COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-                CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-                GetMonitorInfoW, GetSysColor, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
-                SelectObject,
-            },
-        },
-        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
-        UI::{
-            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            WindowsAndMessaging::{
-                SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, ULW_ALPHA,
-                UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
-            },
-        },
-    },
-    core::{BOOL, Error as WindowsError, IUnknown, Interface, w},
+use controlfreak_win32::{
+    CallError,
+    drawing::{Drawing, Easel, Text, Typesetter},
+    gdi::Surface,
+    monitor, settings,
+};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, HMONITOR,
 };
 
 /// Rounds a DIP length to whole physical pixels, never below one pixel.
@@ -196,21 +154,11 @@ pub(crate) fn usable_monitors(mut monitors: Vec<Monitor>) -> Result<Vec<Monitor>
 }
 
 fn monitor_info(monitor: HMONITOR) -> io::Result<Monitor> {
-    let mut info = MONITORINFO {
-        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
-        ..Default::default()
-    };
-    // SAFETY: `info` is correctly sized writable storage and `monitor` came from enumeration.
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
-        return Err(windows_error(
-            "GetMonitorInfoW",
-            &WindowsError::from_thread(),
-        ));
-    }
-    let (mut dpi_x, mut dpi_y) = (96_u32, 96_u32);
-    // SAFETY: Both outputs are writable locals that outlive this synchronous call. A failure keeps
-    // the 96 DPI default, which changes only the indicator's size, never its position.
-    let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) };
+    let info = monitor::info(monitor)
+        .map_err(|error| windows_error("GetMonitorInfoW", &error))?
+        .monitorInfo;
+    // Without an answer it is 96, which changes only the indicator's size, never its position.
+    let dpi = monitor::dpi(monitor).unwrap_or(96);
     // The taskbar's strip belongs to the taskbar. A work area Windows cannot name leaves the whole
     // display, which is still the right place.
     let work = info.rcWork;
@@ -224,7 +172,7 @@ fn monitor_info(monitor: HMONITOR) -> io::Result<Monitor> {
         top: area.top,
         right: area.right,
         bottom: area.bottom,
-        dpi: dpi_x.max(96),
+        dpi: dpi.max(96),
     })
 }
 
@@ -236,18 +184,8 @@ fn monitor_info(monitor: HMONITOR) -> io::Result<Monitor> {
 pub(crate) struct Rgb(pub(crate) u8, pub(crate) u8, pub(crate) u8);
 
 impl Rgb {
-    fn from_colorref(color: COLORREF) -> Self {
-        let [red, green, blue, _] = color.0.to_le_bytes();
-        Self(red, green, blue)
-    }
-
-    fn d2d(self) -> D2D1_COLOR_F {
-        D2D1_COLOR_F {
-            r: f32::from(self.0) / 255.0,
-            g: f32::from(self.1) / 255.0,
-            b: f32::from(self.2) / 255.0,
-            a: 1.0,
-        }
+    const fn parts(self) -> [u8; 3] {
+        [self.0, self.1, self.2]
     }
 }
 
@@ -293,12 +231,12 @@ impl Palette {
 
     /// The palette for the current Windows contrast setting.
     pub(crate) fn system() -> Self {
-        if !high_contrast_enabled() {
+        if !settings::high_contrast() {
             return Self::STANDARD;
         }
         let color = |index| {
-            // SAFETY: GetSysColor takes a constant index and returns a value; no pointers.
-            Rgb::from_colorref(COLORREF(unsafe { GetSysColor(index) }))
+            let [red, green, blue] = settings::color(index);
+            Rgb(red, green, blue)
         };
         Self::high_contrast(
             color(COLOR_WINDOW),
@@ -351,63 +289,19 @@ fn word_color(tone: PenTone, palette: &Palette) -> Rgb {
     }
 }
 
-fn high_contrast_enabled() -> bool {
-    let mut contrast = HIGHCONTRASTW {
-        cbSize: u32::try_from(size_of::<HIGHCONTRASTW>()).unwrap_or(0),
-        ..Default::default()
-    };
-    // SAFETY: For SPI_GETHIGHCONTRAST, pvParam is a writable HIGHCONTRASTW whose cbSize matches
-    // uiParam; it outlives this synchronous call and is not retained.
-    let result = unsafe {
-        SystemParametersInfoW(
-            SPI_GETHIGHCONTRAST,
-            contrast.cbSize,
-            Some((&raw mut contrast).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    result.is_ok() && contrast.dwFlags.contains(HCF_HIGHCONTRASTON)
-}
-
 /// Reads the per-user "Show animations in Windows" setting. Keeps the animated default if the
 /// query fails, so an unreadable setting never changes the indicator unexpectedly.
 pub(crate) fn animations_enabled() -> bool {
-    let mut enabled = BOOL(1);
-    // SAFETY: For SPI_GETCLIENTAREAANIMATION, pvParam must point to a writable BOOL that outlives
-    // this synchronous call; `enabled` is such a local and is not retained.
-    let result = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&raw mut enabled).cast::<c_void>()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    result.is_err() || enabled.as_bool()
+    settings::animations().unwrap_or(true)
 }
 
 /// The Windows "Text size" accessibility setting, 1.0 to 2.25. It enlarges the words, not the
 /// line.
 pub(crate) fn text_scale() -> f32 {
-    let mut value = 100_u32;
-    let mut size = u32::try_from(size_of::<u32>()).unwrap_or(4);
-    // SAFETY: The key, value name and type filter are constants; `value` and `size` are writable
-    // locals sized for a REG_DWORD and outlive this synchronous call.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Accessibility"),
-            w!("TextScaleFactor"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut value).cast()),
-            Some(&raw mut size),
-        )
-    };
-    if status.is_err() {
-        return 1.0;
-    }
-    f32::from(u16::try_from(value.clamp(100, 225)).unwrap_or(100)) / 100.0
+    let percent = settings::user_number("Software\\Microsoft\\Accessibility", "TextScaleFactor")
+        .unwrap_or(100)
+        .clamp(100, 225);
+    f32::from(u16::try_from(percent).unwrap_or(100)) / 100.0
 }
 
 /// How a control looks: at rest, under the pointer, and while pressed.
@@ -872,173 +766,6 @@ pub(crate) const fn session_style(admin: bool, palette: &Palette) -> LineStyle {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Layered-window surface
-// ---------------------------------------------------------------------------------------------
-
-/// A premultiplied BGRA DIB selected into a memory DC, presented with `UpdateLayeredWindow`.
-pub(crate) struct DibSurface {
-    dc: HDC,
-    bitmap: HBITMAP,
-    previous: HGDIOBJ,
-    bits: NonNull<u32>,
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-}
-
-impl DibSurface {
-    pub(crate) fn create(width: i32, height: i32) -> io::Result<Self> {
-        if width <= 0 || height <= 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "indicator surface dimensions must be positive",
-            ));
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(u32::MAX),
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut raw_bits = std::ptr::null_mut::<c_void>();
-        // SAFETY: `info` and the writable pixel-pointer output remain valid for this synchronous
-        // call. The returned bitmap and its storage are owned by this surface.
-        let bitmap = unsafe {
-            CreateDIBSection(
-                None,
-                &raw const info,
-                DIB_RGB_COLORS,
-                &raw mut raw_bits,
-                None,
-                0,
-            )
-        }
-        .map_err(|error| windows_error("CreateDIBSection", &error))?;
-        let bits = NonNull::new(raw_bits.cast::<u32>()).ok_or_else(|| {
-            // SAFETY: CreateDIBSection returned this owned bitmap, but no pixel storage, so it has
-            // not been selected and can be released immediately.
-            let _ = unsafe { DeleteObject(bitmap.into()) };
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "CreateDIBSection returned no pixel storage",
-            )
-        })?;
-        // SAFETY: A null compatible DC creates a process-owned memory DC.
-        let dc = unsafe { CreateCompatibleDC(None) };
-        if dc.is_invalid() {
-            // SAFETY: `bitmap` is owned here and was never selected into a DC.
-            let _ = unsafe { DeleteObject(bitmap.into()) };
-            return Err(windows_error(
-                "CreateCompatibleDC",
-                &WindowsError::from_thread(),
-            ));
-        }
-        // SAFETY: Both the memory DC and compatible bitmap are live and owned here.
-        let previous = unsafe { SelectObject(dc, bitmap.into()) };
-        if previous.is_invalid() {
-            // SAFETY: Selection failed, so both independently owned GDI resources can be deleted.
-            unsafe {
-                let _ = DeleteDC(dc);
-                let _ = DeleteObject(bitmap.into());
-            }
-            return Err(windows_error("SelectObject", &WindowsError::from_thread()));
-        }
-        Ok(Self {
-            dc,
-            bitmap,
-            previous,
-            bits,
-            width: usize::try_from(width).unwrap_or(0),
-            height: usize::try_from(height).unwrap_or(0),
-        })
-    }
-
-    pub(crate) fn pixels(&mut self) -> &mut [u32] {
-        let len = self.width.saturating_mul(self.height);
-        // SAFETY: CreateDIBSection allocated exactly width*height 32-bit pixels. The mutable borrow
-        // of the surface guarantees exclusive access for the returned slice lifetime.
-        unsafe { std::slice::from_raw_parts_mut(self.bits.as_ptr(), len) }
-    }
-
-    /// Presents the surface at `origin`, with `alpha` applied to the whole window for fades.
-    pub(crate) fn present(&self, hwnd: HWND, origin: POINT, alpha: u8) -> io::Result<()> {
-        self.present_part(hwnd, origin, alpha, None)
-    }
-
-    /// Presents the surface, of which only `dirty` changed since the last time.
-    pub(crate) fn present_part(
-        &self,
-        hwnd: HWND,
-        origin: POINT,
-        alpha: u8,
-        dirty: Option<RECT>,
-    ) -> io::Result<()> {
-        let size = SIZE {
-            cx: i32::try_from(self.width).unwrap_or(i32::MAX),
-            cy: i32::try_from(self.height).unwrap_or(i32::MAX),
-        };
-        let source = POINT::default();
-        let blend = BLENDFUNCTION {
-            BlendOp: u8::try_from(AC_SRC_OVER).unwrap_or(0),
-            BlendFlags: 0,
-            SourceConstantAlpha: alpha,
-            AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
-        };
-        let update = UPDATELAYEREDWINDOWINFO {
-            cbSize: u32::try_from(size_of::<UPDATELAYEREDWINDOWINFO>()).unwrap_or(0),
-            pptDst: &raw const origin,
-            psize: &raw const size,
-            hdcSrc: self.dc,
-            pptSrc: &raw const source,
-            pblend: &raw const blend,
-            dwFlags: ULW_ALPHA,
-            prcDirty: dirty.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-            ..Default::default()
-        };
-        // SAFETY: The caller owns `hwnd`; this surface owns the memory DC and selected DIB, and all
-        // parameter structures are locals. The synchronous call retains none of their pointers.
-        unsafe { UpdateLayeredWindowIndirect(hwnd, &raw const update) }
-            .ok()
-            .map_err(|error| windows_error("UpdateLayeredWindowIndirect", &error))
-    }
-
-    /// Straight-alpha RGBA rows, for synthetic renders saved as PNG.
-    #[cfg(test)]
-    fn rgba_rows(&mut self) -> Vec<u8> {
-        let mut rgba = Vec::with_capacity(self.width * self.height * 4);
-        for pixel in self.pixels().iter().copied() {
-            let [blue, green, red, alpha] = pixel.to_le_bytes();
-            let straight = |channel: u8| {
-                if alpha == 0 {
-                    0
-                } else {
-                    u8::try_from(u32::from(channel) * 255 / u32::from(alpha)).unwrap_or(255)
-                }
-            };
-            rgba.extend_from_slice(&[straight(red), straight(green), straight(blue), alpha]);
-        }
-        rgba
-    }
-}
-
-impl Drop for DibSurface {
-    fn drop(&mut self) {
-        // SAFETY: These resources are owned by this surface. Restoring the previous selection
-        // makes the bitmap deletable before the memory DC is released, each exactly once.
-        unsafe {
-            SelectObject(self.dc, self.previous);
-            let _ = DeleteObject(self.bitmap.into());
-            let _ = DeleteDC(self.dc);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // Painter
 // ---------------------------------------------------------------------------------------------
 
@@ -1078,13 +805,9 @@ enum Face {
 
 /// Draws tabs with Direct2D and DirectWrite on the thread that created it.
 pub(crate) struct Painter {
-    d2d: ID2D1Factory,
-    dwrite: IDWriteFactory,
-    fonts: IDWriteFontCollection,
-    /// Whether the bundled fonts loaded; otherwise Segoe UI stands in for both.
-    bundled: bool,
-    /// Replaced when Direct2D loses it, as after a display driver reset (see `Painter::draw`).
-    target: RefCell<ID2D1DCRenderTarget>,
+    /// Sets the bundled fonts, or Segoe UI when they do not load.
+    typesetter: Typesetter,
+    easel: Easel,
     /// Whether tabs may say "esc to stop". Cleared while no keyboard hook is confirmed
     /// installed, so the tab never promises a stop key nothing is listening for.
     esc_hint: Cell<bool>,
@@ -1095,7 +818,7 @@ pub(crate) struct Painter {
 /// A painted tab: the words on the line, the line beside them, and a card with instructions when
 /// the message has any. In physical pixels.
 pub(crate) struct PaintedTab {
-    pub(crate) surface: DibSurface,
+    pub(crate) surface: Surface,
     pub(crate) width: i32,
     /// The place kept free for the control that goes with the message, and how it looks.
     pub(crate) control: Option<Control>,
@@ -1136,29 +859,6 @@ pub(crate) fn words_gap(width: i32, dpi: u32, text_scale: f32) -> (i32, i32) {
     (left, left + gap)
 }
 
-struct Text {
-    layout: IDWriteTextLayout,
-    width: f32,
-    natural_line: f32,
-    baseline: f32,
-    lines: u32,
-}
-
-impl Text {
-    /// Gives every line exactly `line` pixels with the baseline placed the way the design's line
-    /// boxes centre text, and returns the baseline offset from the top of the first line.
-    fn set_line(&self, line: f32) -> io::Result<f32> {
-        let baseline = self.baseline + (line - self.natural_line) / 2.0;
-        // SAFETY: The layout is live and owned by this value.
-        unsafe {
-            self.layout
-                .SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, baseline)
-        }
-        .map_err(|error| windows_error("SetLineSpacing", &error))?;
-        Ok(baseline)
-    }
-}
-
 /// A rectangle in physical pixels: left, top, right, bottom.
 type Rect = (f32, f32, f32, f32);
 
@@ -1194,28 +894,9 @@ struct Layout {
 
 impl Painter {
     pub(crate) fn new() -> io::Result<Self> {
-        // SAFETY: Creates a factory owned by the returned interface; no borrowed pointers.
-        let d2d: ID2D1Factory =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-                .map_err(|error| windows_error("D2D1CreateFactory", &error))?;
-        // SAFETY: Creates a shared DirectWrite factory owned by the returned interface.
-        let dwrite5: IDWriteFactory5 =
-            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-                .map_err(|error| windows_error("DWriteCreateFactory", &error))?;
-        let dwrite: IDWriteFactory = dwrite5
-            .cast()
-            .map_err(|error| windows_error("IDWriteFactory", &error))?;
-        let (fonts, bundled) = match load_fonts(&dwrite5) {
-            Ok(fonts) => (fonts, true),
-            Err(_) => (system_fonts(&dwrite)?, false),
-        };
-        let target = RefCell::new(create_target(&d2d)?);
         Ok(Self {
-            d2d,
-            dwrite,
-            fonts,
-            bundled,
-            target,
+            typesetter: Typesetter::new(&[INTER_REGULAR, INTER_MEDIUM, SHANTELL_BOLD])?,
+            easel: Easel::new(SOFTWARE_DRAWING)?,
             esc_hint: Cell::new(true),
             doing: Cell::new(Doing::Working),
         })
@@ -1245,8 +926,9 @@ impl Painter {
         text_scale: f32,
     ) -> io::Result<PaintedTab> {
         let layout = self.layout(view, palette, monitor, text_scale)?;
-        let mut surface = DibSurface::create(layout.width, layout.height)?;
-        self.draw(&mut surface, &|| self.draw_tab(&layout))?;
+        let mut surface = Surface::new(layout.width, layout.height)?;
+        self.easel
+            .draw(&mut surface, &|drawing| draw_tab(drawing, &layout))?;
         Self::draw_pen(&mut surface, &layout, monitor, text_scale);
         Ok(PaintedTab {
             surface,
@@ -1262,7 +944,7 @@ impl Painter {
         look: ControlLook,
         state: ButtonState,
         palette: &Palette,
-    ) -> io::Result<DibSurface> {
+    ) -> io::Result<Surface> {
         let s = scale(look.dpi);
         let tone = PenTone::Session { admin: look.admin };
         let size = HAND_SIZE * s * look.text_scale;
@@ -1273,14 +955,14 @@ impl Painter {
         let outline = pen::box_outline((inset, inset, width - inset, height - inset), s);
         let x = ((width - text.width) / 2.0).round();
         let y = hand_baseline(height / 2.0, size) - text.baseline;
-        let mut surface = DibSurface::create(look.width, look.height)?;
-        self.draw(&mut surface, &|| {
-            self.fill_outline(&outline, fill, palette)?;
-            self.draw_at(&text, x, y, ink)
+        let mut surface = Surface::new(look.width, look.height)?;
+        self.easel.draw(&mut surface, &|drawing| {
+            fill_outline(drawing, &outline, fill, palette)?;
+            drawing.write(&text, x, y, ink.parts())
         })?;
-        let mut canvas = Canvas::new(0, 0, surface.width, surface.height);
+        let mut canvas = Canvas::new(0, 0, surface.width(), surface.height());
         canvas.stroke(&box_edge(&outline, s), s);
-        let stride = surface.width;
+        let stride = surface.width();
         canvas.blend(pen_inks(tone, palette), surface.pixels(), stride, (0, 0));
         Ok(surface)
     }
@@ -1306,66 +988,19 @@ impl Painter {
     }
 
     fn text(&self, text: &str, face: Face, size: f32, wrap_width: Option<f32>) -> io::Result<Text> {
-        let family = match (self.bundled, face) {
-            (false, _) => w!("Segoe UI"),
-            (true, Face::Hand) => w!("Shantell Sans"),
-            (true, Face::Regular | Face::Medium) => w!("Inter"),
+        let family = match face {
+            _ if !self.typesetter.has_bundled_fonts() => "Segoe UI",
+            Face::Hand => "Shantell Sans",
+            Face::Regular | Face::Medium => "Inter",
         };
-        let weight = DWRITE_FONT_WEIGHT(match face {
+        let weight = match face {
             Face::Hand => 700,
             Face::Regular => 400,
             Face::Medium => 500,
-        });
-        // SAFETY: The family name and locale are static NUL-terminated strings and the font
-        // collection is a live COM object; DirectWrite copies what it keeps.
-        let format = unsafe {
-            self.dwrite.CreateTextFormat(
-                family,
-                &self.fonts,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("en-us"),
-            )
-        }
-        .map_err(|error| windows_error("CreateTextFormat", &error))?;
-        let wrapping = if wrap_width.is_some() {
-            DWRITE_WORD_WRAPPING_WRAP
-        } else {
-            DWRITE_WORD_WRAPPING_NO_WRAP
         };
-        // SAFETY: `format` is live and owned here.
-        unsafe { format.SetWordWrapping(wrapping) }
-            .map_err(|error| windows_error("SetWordWrapping", &error))?;
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        // A pixel of slack keeps a line that exactly fits its measured width from wrapping.
-        let max_width = wrap_width.map_or(100_000.0, |width| width + 1.0);
-        // SAFETY: `wide` and `format` outlive this synchronous call; DirectWrite copies the text.
-        let layout = unsafe {
-            self.dwrite
-                .CreateTextLayout(&wide, &format, max_width, 100_000.0)
-        }
-        .map_err(|error| windows_error("CreateTextLayout", &error))?;
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        // SAFETY: `metrics` is a writable local for this synchronous call.
-        unsafe { layout.GetMetrics(&raw mut metrics) }
-            .map_err(|error| windows_error("GetMetrics", &error))?;
-        let mut lines = vec![
-            DWRITE_LINE_METRICS::default();
-            usize::try_from(metrics.lineCount.max(1)).unwrap_or(1)
-        ];
-        let mut count = 0_u32;
-        // SAFETY: `lines` has room for every line the metrics reported, and `count` is writable.
-        unsafe { layout.GetLineMetrics(Some(&mut lines), &raw mut count) }
-            .map_err(|error| windows_error("GetLineMetrics", &error))?;
-        Ok(Text {
-            layout,
-            width: metrics.width,
-            natural_line: lines[0].height,
-            baseline: lines[0].baseline,
-            lines: count.max(1),
-        })
+        Ok(self
+            .typesetter
+            .text(text, family, weight, size, wrap_width)?)
     }
 
     /// Lays out `view`, making it smaller only as far as the display needs. The input-held warning
@@ -1688,177 +1323,89 @@ fn box_edge(outline: &[(f32, f32)], s: f32) -> Vec<Dab> {
         .collect()
 }
 
-fn load_fonts(factory: &IDWriteFactory5) -> io::Result<IDWriteFontCollection> {
-    // SAFETY: Each call takes live COM objects created here. The in-memory loader copies the font
-    // bytes because no owner object is supplied, so nothing borrows the statics afterwards.
-    unsafe {
-        let loader = factory
-            .CreateInMemoryFontFileLoader()
-            .map_err(|error| windows_error("CreateInMemoryFontFileLoader", &error))?;
-        factory
-            .RegisterFontFileLoader(&loader)
-            .map_err(|error| windows_error("RegisterFontFileLoader", &error))?;
-        let builder = factory
-            .CreateFontSetBuilder()
-            .map_err(|error| windows_error("CreateFontSetBuilder", &error))?;
-        for data in [INTER_REGULAR, INTER_MEDIUM, SHANTELL_BOLD] {
-            let file = loader
-                .CreateInMemoryFontFileReference(
-                    factory,
-                    data.as_ptr().cast(),
-                    u32::try_from(data.len()).unwrap_or(0),
-                    None::<&IUnknown>,
-                )
-                .map_err(|error| windows_error("CreateInMemoryFontFileReference", &error))?;
-            builder
-                .AddFontFile(&file)
-                .map_err(|error| windows_error("AddFontFile", &error))?;
-        }
-        let set = builder
-            .CreateFontSet()
-            .map_err(|error| windows_error("CreateFontSet", &error))?;
-        factory
-            .CreateFontCollectionFromFontSet(&set)
-            .and_then(|collection| collection.cast())
-            .map_err(|error| windows_error("CreateFontCollectionFromFontSet", &error))
+/// Unit tests draw on the processor. Many painters are created and dropped on parallel test threads,
+/// and some graphics drivers crash when their devices are torn down concurrently. The tests compare
+/// text and geometry, which this does not change.
+const SOFTWARE_DRAWING: bool = cfg!(test);
+
+/// The parts Direct2D draws: the paper of the card, and every word.
+fn draw_tab(drawing: &Drawing<'_>, layout: &Layout) -> Result<(), CallError> {
+    let palette = &layout.palette;
+    if let Some(card) = layout.card {
+        fill_outline(
+            drawing,
+            &pen::box_outline(card, layout.s),
+            palette.paper,
+            palette,
+        )?;
     }
+    if palette.high_contrast {
+        // The theme's own window colour under the words, instead of a pale edge around them.
+        let (left, right) = layout.row;
+        let plate = (
+            (left - 6.0 * layout.s).round(),
+            0.0,
+            (right + 6.0 * layout.s).round(),
+            layout.row_bottom,
+        );
+        drawing.fill_rect(plate, palette.paper.parts())?;
+    }
+    for word in &layout.words {
+        if !palette.high_contrast {
+            draw_halo(drawing, word, layout.s)?;
+        }
+        draw_text(drawing, word)?;
+    }
+    for text in &layout.texts {
+        draw_text(drawing, text)?;
+    }
+    Ok(())
 }
 
-fn system_fonts(factory: &IDWriteFactory) -> io::Result<IDWriteFontCollection> {
-    let mut collection = None;
-    // SAFETY: `collection` is a writable local that receives an owned COM reference.
-    unsafe { factory.GetSystemFontCollection(&raw mut collection, false) }
-        .map_err(|error| windows_error("GetSystemFontCollection", &error))?;
-    collection.ok_or_else(|| io::Error::other("Windows returned no system font collection"))
-}
-
-/// Unit tests draw on the CPU. Many painters are created and dropped on parallel test threads,
-/// and some GPU user-mode drivers crash when their devices are torn down concurrently. The tests
-/// compare text and geometry, which the rasterizer does not change; the server uses the default.
-const RENDER_TARGET_TYPE: D2D1_RENDER_TARGET_TYPE = if cfg!(test) {
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE
-} else {
-    D2D1_RENDER_TARGET_TYPE_DEFAULT
-};
-
-fn create_target(d2d: &ID2D1Factory) -> io::Result<ID2D1DCRenderTarget> {
-    let properties = D2D1_RENDER_TARGET_PROPERTIES {
-        r#type: RENDER_TARGET_TYPE,
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        // One drawing unit is one physical pixel; the painter scales every DIP itself so
-        // straight edges land on whole pixels.
-        dpiX: 96.0,
-        dpiY: 96.0,
-        usage: D2D1_RENDER_TARGET_USAGE_NONE,
-        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+/// Fills the inside of a box drawn by hand.
+fn fill_outline(
+    drawing: &Drawing<'_>,
+    outline: &[(f32, f32)],
+    fill: Rgb,
+    palette: &Palette,
+) -> Result<(), CallError> {
+    let opacity = if palette.high_contrast {
+        1.0
+    } else {
+        PAPER_ALPHA
     };
-    // SAFETY: `properties` is a fully initialized local that outlives this synchronous call.
-    unsafe { d2d.CreateDCRenderTarget(&raw const properties) }
-        .map_err(|error| windows_error("CreateDCRenderTarget", &error))
+    drawing.fill_shape(outline, fill.parts(), opacity)
 }
 
-/// Whether Direct2D has lost the drawing target, as after a display driver reset, so it must be
-/// rebuilt before the next draw.
-fn target_lost(ended: &windows::core::Result<()>) -> bool {
-    ended
-        .as_ref()
-        .is_err_and(|error| error.code() == D2DERR_RECREATE_TARGET)
+/// The pale edge around words that stand on the desktop itself: the words in the paper colour, set
+/// around where the ink goes.
+fn draw_halo(drawing: &Drawing<'_>, word: &Placed, s: f32) -> Result<(), CallError> {
+    for (radius, steps) in [(2.3_f32, 14_u8), (1.2, 8)] {
+        for step in 0..steps {
+            let angle = f32::from(step) / f32::from(steps) * std::f32::consts::TAU;
+            let (dx, dy) = (angle.cos() * radius * s, angle.sin() * radius * s);
+            drawing.write(
+                &word.text,
+                word.x + dx,
+                word.y + dy,
+                Palette::STANDARD.paper.parts(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn draw_text(drawing: &Drawing<'_>, placed: &Placed) -> Result<(), CallError> {
+    drawing.write(&placed.text, placed.x, placed.y, placed.color.parts())
 }
 
 impl Painter {
-    /// Draws into `surface` with `paint`. A lost target is rebuilt and the picture drawn again
-    /// once, so a graphics reset does not take the tab, and with it desktop work, down; any other
-    /// failure, or losing the new target too, is returned.
-    fn draw(&self, surface: &mut DibSurface, paint: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-        if self.draw_once(surface, paint)? {
-            return Ok(());
-        }
-        self.target.replace(create_target(&self.d2d)?);
-        if self.draw_once(surface, paint)? {
-            Ok(())
-        } else {
-            Err(io::Error::other(
-                "Direct2D lost the tab's drawing target twice in a row",
-            ))
-        }
-    }
-
-    /// Draws once; `Ok(false)` means Direct2D lost the target and nothing usable was drawn.
-    fn draw_once(
-        &self,
-        surface: &mut DibSurface,
-        paint: &dyn Fn() -> io::Result<()>,
-    ) -> io::Result<bool> {
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: i32::try_from(surface.width).unwrap_or(i32::MAX),
-            bottom: i32::try_from(surface.height).unwrap_or(i32::MAX),
-        };
-        let target = self.target.borrow();
-        let clear = D2D1_COLOR_F::default();
-        // SAFETY: The surface's memory DC and DIB are live for the whole draw, `rect` matches the
-        // DIB, and every Direct2D object `paint` uses is created from this factory and target.
-        unsafe {
-            target
-                .BindDC(surface.dc, &raw const rect)
-                .map_err(|error| windows_error("BindDC", &error))?;
-            target.BeginDraw();
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            target.Clear(Some(&raw const clear));
-        }
-        let drawn = paint();
-        // SAFETY: Ends the draw begun above on the same target, even if a step failed.
-        let ended = unsafe { target.EndDraw(None, None) };
-        if target_lost(&ended) {
-            return Ok(false);
-        }
-        drawn?;
-        ended
-            .map(|()| true)
-            .map_err(|error| windows_error("EndDraw", &error))
-    }
-
-    /// The parts Direct2D draws: the paper of the card, and every word.
-    fn draw_tab(&self, layout: &Layout) -> io::Result<()> {
-        let palette = &layout.palette;
-        if let Some(card) = layout.card {
-            self.fill_outline(&pen::box_outline(card, layout.s), palette.paper, palette)?;
-        }
-        if palette.high_contrast {
-            // The theme's own window colour under the words, instead of a pale edge around them.
-            let (left, right) = layout.row;
-            let plate = D2D_RECT_F {
-                left: (left - 6.0 * layout.s).round(),
-                top: 0.0,
-                right: (right + 6.0 * layout.s).round(),
-                bottom: layout.row_bottom,
-            };
-            let brush = self.brush(palette.paper)?;
-            // SAFETY: The rectangle is a local and the brush is live.
-            unsafe { self.target.borrow().FillRectangle(&raw const plate, &brush) };
-        }
-        for word in &layout.words {
-            if !palette.high_contrast {
-                self.draw_halo(word, layout.s)?;
-            }
-            self.draw_text(word)?;
-        }
-        for text in &layout.texts {
-            self.draw_text(text)?;
-        }
-        Ok(())
-    }
-
     /// The parts the pen draws, over what Direct2D drew: the line beside the words, the line under
     /// "administrator" and the edge of the card.
-    fn draw_pen(surface: &mut DibSurface, layout: &Layout, monitor: Monitor, text_scale: f32) {
+    fn draw_pen(surface: &mut Surface, layout: &Layout, monitor: Monitor, text_scale: f32) {
         let s = layout.s;
         let inks = pen_inks(layout.pen, &layout.palette);
-        let stride = surface.width;
+        let stride = surface.width();
         let (left, right) = words_gap(monitor.width(), monitor.dpi, text_scale);
         // Words that take the whole top side have no line beside them.
         if let Some(style) = layout.line.filter(|_| left > 0) {
@@ -1877,7 +1424,7 @@ impl Painter {
             if let (Ok(width), Ok(x)) = (usize::try_from(to - from), usize::try_from(from - offset))
             {
                 let height = surface
-                    .height
+                    .height()
                     .min(usize::try_from(to_px(pen::REACH * s)).unwrap_or(1));
                 let mut canvas = Canvas::new(from, 0, width, height);
                 for stroke in &strokes {
@@ -1886,7 +1433,7 @@ impl Painter {
                 canvas.blend(inks, surface.pixels(), stride, (x, 0));
             }
         }
-        let mut canvas = Canvas::new(0, 0, surface.width, surface.height);
+        let mut canvas = Canvas::new(0, 0, surface.width(), surface.height());
         if let Some((left, right, y)) = layout.underline {
             let dab = |x: f32, y: f32| Dab { x, y, half: s };
             canvas.stroke(
@@ -1902,92 +1449,6 @@ impl Painter {
             canvas.stroke(&box_edge(&pen::box_outline(card, s), s), s);
         }
         canvas.blend(inks, surface.pixels(), stride, (0, 0));
-    }
-
-    /// Fills the inside of a box drawn by hand.
-    fn fill_outline(&self, outline: &[(f32, f32)], fill: Rgb, palette: &Palette) -> io::Result<()> {
-        let path = self.polygon(outline)?;
-        let brush = self.brush(fill)?;
-        // SAFETY: The geometry and the brush are live objects of this factory and target.
-        unsafe {
-            if !palette.high_contrast {
-                brush.SetOpacity(PAPER_ALPHA);
-            }
-            self.target
-                .borrow()
-                .FillGeometry(&path, &brush, None::<&ID2D1Brush>);
-        }
-        Ok(())
-    }
-
-    /// The pale edge around words that stand on the desktop itself: the words in the paper
-    /// colour, set around where the ink goes.
-    fn draw_halo(&self, word: &Placed, s: f32) -> io::Result<()> {
-        for (radius, steps) in [(2.3_f32, 14_u8), (1.2, 8)] {
-            for step in 0..steps {
-                let angle = f32::from(step) / f32::from(steps) * std::f32::consts::TAU;
-                let (dx, dy) = (angle.cos() * radius * s, angle.sin() * radius * s);
-                self.draw_at(
-                    &word.text,
-                    word.x + dx,
-                    word.y + dy,
-                    Palette::STANDARD.paper,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    fn draw_text(&self, placed: &Placed) -> io::Result<()> {
-        self.draw_at(&placed.text, placed.x, placed.y, placed.color)
-    }
-
-    fn draw_at(&self, text: &Text, x: f32, y: f32, color: Rgb) -> io::Result<()> {
-        let brush = self.brush(color)?;
-        // SAFETY: The layout and brush are live objects; the origin is a value.
-        unsafe {
-            self.target.borrow().DrawTextLayout(
-                Vector2::new(x, y),
-                &text.layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
-        Ok(())
-    }
-
-    fn brush(&self, color: Rgb) -> io::Result<ID2D1SolidColorBrush> {
-        let color = color.d2d();
-        // SAFETY: `color` is a local that outlives this synchronous call.
-        unsafe {
-            self.target
-                .borrow()
-                .CreateSolidColorBrush(&raw const color, None)
-        }
-        .map_err(|error| windows_error("CreateSolidColorBrush", &error))
-    }
-
-    /// A closed, filled path through `points`.
-    fn polygon(&self, points: &[(f32, f32)]) -> io::Result<ID2D1PathGeometry> {
-        let point = |&(x, y): &(f32, f32)| Vector2::new(x, y);
-        // SAFETY: The geometry and sink are created and closed here from value arguments.
-        unsafe {
-            let path = self
-                .d2d
-                .CreatePathGeometry()
-                .map_err(|error| windows_error("CreatePathGeometry", &error))?;
-            let sink = path
-                .Open()
-                .map_err(|error| windows_error("ID2D1PathGeometry::Open", &error))?;
-            sink.BeginFigure(point(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
-            for next in &points[1..] {
-                sink.AddLine(point(next));
-            }
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close()
-                .map_err(|error| windows_error("ID2D1GeometrySink::Close", &error))?;
-            Ok(path)
-        }
     }
 }
 
@@ -2007,6 +1468,28 @@ impl Monitor {
 
 #[cfg(test)]
 mod tests {
+    /// Straight-alpha RGBA rows, for synthetic renders saved as PNG.
+    fn rgba_rows(surface: &mut Surface) -> Vec<u8> {
+        let straight = |channel: u8, alpha: u8| {
+            if alpha == 0 {
+                0
+            } else {
+                u8::try_from(u32::from(channel) * 255 / u32::from(alpha)).unwrap_or(255)
+            }
+        };
+        surface
+            .pixels()
+            .iter()
+            .flat_map(|pixel| {
+                let [blue, green, red, alpha] = pixel.to_le_bytes();
+                [red, green, blue]
+                    .map(|channel| straight(channel, alpha))
+                    .into_iter()
+                    .chain([alpha])
+            })
+            .collect()
+    }
+
     use super::*;
 
     fn at(start: Instant, millis: u64) -> Instant {
@@ -2074,10 +1557,6 @@ mod tests {
         assert_eq!(style(TabKind::Working, false), Some(LineStyle::Plain));
         assert_eq!(style(TabKind::Working, true), Some(LineStyle::Bold));
         assert_eq!(style(TabKind::InputHeld, false), Some(LineStyle::Double));
-        assert_eq!(
-            Rgb::from_colorref(COLORREF(0x0012_3456)),
-            Rgb(0x56, 0x34, 0x12)
-        );
     }
 
     #[test]
@@ -2875,11 +2354,11 @@ mod tests {
                 let mut face = painter
                     .paint_button(look, state, &Palette::STANDARD)
                     .unwrap();
-                let width = face.width;
+                let width = face.width();
                 let (fill, _) =
                     button_tones(state, PenTone::Session { admin: false }, &Palette::STANDARD);
                 let inside = usize::try_from(scale_px(8.0, dpi)).unwrap();
-                let middle = face.height / 2 * width + inside;
+                let middle = face.height() / 2 * width + inside;
                 let pixels = face.pixels();
                 assert_eq!(pixels[0], 0, "{dpi} DPI: nothing outside the box");
                 // Layered windows let clicks through wherever nothing is painted, so the box has
@@ -2909,38 +2388,12 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_drawing_target_is_rebuilt_instead_of_failing_the_tab() {
-        assert!(target_lost(&Err(D2DERR_RECREATE_TARGET.into())));
-        assert!(
-            !target_lost(&Err(windows::Win32::Foundation::E_FAIL.into())),
-            "other drawing failures still fail closed"
-        );
-        assert!(!target_lost(&Ok(())));
-
-        let painter = Painter::new().unwrap();
-        let paint = || {
-            painter
-                .paint(
-                    view(TabKind::Working, false, true),
-                    &Palette::STANDARD,
-                    display(96),
-                    1.0,
-                )
-                .unwrap()
-        };
-        let mut before = paint();
-        painter.target.replace(create_target(&painter.d2d).unwrap());
-        let mut after = paint();
-        assert!(
-            before.surface.rgba_rows() == after.surface.rgba_rows(),
-            "a rebuilt target draws the same tab"
-        );
-    }
-
-    #[test]
     fn painter_draws_every_state_with_the_bundled_fonts() {
         let painter = Painter::new().unwrap();
-        assert!(painter.bundled, "the bundled fonts load");
+        assert!(
+            painter.typesetter.has_bundled_fonts(),
+            "the bundled fonts load"
+        );
         for dpi in [96, 144] {
             for kind in ALL_KINDS {
                 for admin in [false, true] {
@@ -2949,7 +2402,7 @@ mod tests {
                     let mut tab = painter
                         .paint(view, &Palette::STANDARD, monitor, 1.0)
                         .unwrap();
-                    let width = tab.surface.width;
+                    let width = tab.surface.width();
                     let pixels = tab.surface.pixels();
                     let ink = pixels.iter().filter(|pixel| *pixel >> 24 == 255).count();
                     assert!(ink > 200, "{view:?} at {dpi} DPI painted {ink} pixels");
@@ -2993,7 +2446,7 @@ mod tests {
             ("stopped", TabKind::Stopped),
             ("reading", TabKind::Reading),
         ];
-        let mut surfaces: Vec<(String, DibSurface)> = Vec::new();
+        let mut surfaces: Vec<(String, Surface)> = Vec::new();
         painter.set_doing(Doing::Typing);
         for (palette_name, palette) in [("", Palette::STANDARD), ("hc-", night)] {
             for (name, kind) in names {
@@ -3012,7 +2465,7 @@ mod tests {
                         let mut face = painter
                             .paint_button(control.look, ButtonState::Rest, &palette)
                             .unwrap();
-                        let (stride, from) = (tab.surface.width, face.width);
+                        let (stride, from) = (tab.surface.width(), face.width());
                         let left = usize::try_from(control.left).unwrap();
                         let top = usize::try_from(control.top).unwrap();
                         let pixels = tab.surface.pixels();
@@ -3032,12 +2485,12 @@ mod tests {
             }
         }
         for (name, mut surface) in surfaces {
-            let rgba = surface.rgba_rows();
+            let rgba = rgba_rows(&mut surface);
             let file = std::fs::File::create(folder.join(format!("{name}.png"))).unwrap();
             let mut encoder = png::Encoder::new(
                 std::io::BufWriter::new(file),
-                u32::try_from(surface.width).unwrap(),
-                u32::try_from(surface.height).unwrap(),
+                u32::try_from(surface.width()).unwrap(),
+                u32::try_from(surface.height()).unwrap(),
             );
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
