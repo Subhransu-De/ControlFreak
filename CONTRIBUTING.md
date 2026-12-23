@@ -36,7 +36,7 @@ The live end-to-end suites drive the real server against disposable fixture wind
 - `xtask` is developer-only Rust automation for packaging and release verification. It is never
   installed with ControlFreak or called by the application.
 
-Keep Windows API calls inside the platform crate. New unsafe operations belong in the smallest practical module, require a nearby `SAFETY` explanation, and must pass the Hawk and Clippy checks.
+Keep Windows API calls inside the platform crate. New unsafe operations belong in `src/windows/sys`, behind functions that are safe to call with any argument. They require a nearby `SAFETY` explanation and must pass the Hawk and Clippy checks. Modules marked `#![forbid(unsafe_code)]` stay that way.
 
 For a new tool, keep its domain request, result, and validation in `controlfreak-core`.
 In `controlfreak-mcp`, `requests.rs` decodes arguments, `schema.rs` owns the published contract,

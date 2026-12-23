@@ -3,8 +3,8 @@
 //! The UI Automation client behind `uia::Tree`. It lives on the helper's walker thread, which
 //! joined the multithreaded apartment, and is never shared with another thread.
 
-use super::desktop::{ComApartment, initialize_com};
 use super::uia::{ActError, NodeFacts, Tree, TreeError};
+use super::{desktop::initialize_com, sys::com::ComApartment};
 use controlfreak_core::ElementAction;
 use windows::Win32::{
     Foundation::{HWND, RECT},

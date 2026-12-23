@@ -36,16 +36,14 @@ use windows::{
                     TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
                 },
             },
-            Shell::{
-                DefSubclassProc, IVirtualDesktopManager, RemoveWindowSubclass, SetWindowSubclass,
-            },
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 BM_CLICK, BS_OWNERDRAW, CHILDID_SELF, CallNextHookEx, CreateWindowExW,
                 DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_NAMECHANGE,
-                EVENT_SYSTEM_ALERT, GetClientRect, GetForegroundWindow, HHOOK, HTTRANSPARENT,
-                HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LoadCursorW,
-                MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW,
-                PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
+                EVENT_SYSTEM_ALERT, GetClientRect, HHOOK, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+                KBDLLHOOKSTRUCT, LLKHF_INJECTED, LoadCursorW, MA_NOACTIVATE, MSG,
+                MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW, PM_REMOVE,
+                PeekMessageW, PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
                 SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
                 UnregisterClassW, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WINDOW_STYLE, WM_APP,
@@ -61,14 +59,16 @@ use windows::{
     core::{GUID, PCWSTR, w},
 };
 
-use super::desktop::virtual_desktop_manager;
+use super::desktop::virtual_desktops;
 use super::indicator::{
     Activity, ButtonState, ControlLook, DibSurface, Doing, FADE_IN, FADE_IN_FROM, Monitor,
     PaintedTab, Painter, Palette, READING, StopStatus, TabInputs, TabKind, TabModel, TabView,
     animations_enabled, enumerate_monitors, read_monitors, spoken, text_scale, usable_monitors,
 };
 use super::mark::Mark;
-use super::win32::{ComApartment, windows_error};
+use super::sys::com::{ComApartment, VirtualDesktops};
+use super::sys::window;
+use super::win32::windows_error;
 
 const CLASS_NAME: windows::core::PCWSTR = w!("ControlFreakUserStop");
 /// Longest the UI thread blocks while a tab is shown or about to change. Window messages, hook
@@ -1779,18 +1779,15 @@ fn announces(previous: Option<TabView>, next: TabView) -> bool {
 /// Moves the tab windows to the virtual desktop of the foreground window, as the glow helper does
 /// for the line, so a desktop switch never leaves the line without its stop instruction.
 fn follow_foreground_desktop(
-    manager: &IVirtualDesktopManager,
+    desktops: &VirtualDesktops<'_>,
     current: &mut Option<GUID>,
     tabs: &[TabWindow],
 ) {
-    // SAFETY: Takes no pointers and returns a Windows-owned handle or null.
-    let foreground = unsafe { GetForegroundWindow() };
+    let foreground = window::foreground();
     if foreground.is_invalid() {
         return;
     }
-    // SAFETY: COM is initialized on this thread and `foreground` is a Windows-owned handle; a
-    // window that closed in between only makes the call fail.
-    let Ok(desktop) = (unsafe { manager.GetWindowDesktopId(foreground) }) else {
+    let Ok(desktop) = desktops.desktop_of(foreground) else {
         return;
     };
     if *current == Some(desktop) || desktop == GUID::zeroed() {
@@ -1798,8 +1795,7 @@ fn follow_foreground_desktop(
     }
     let mut moved = true;
     for tab in tabs {
-        // SAFETY: The manager is live and `tab.hwnd` is owned by this thread and process.
-        moved &= unsafe { manager.MoveWindowToDesktop(tab.hwnd, &raw const desktop) }.is_ok();
+        moved &= desktops.move_window(tab.hwnd, &desktop).is_ok();
     }
     // Remember the desktop only once every tab is on it, so a failed move is retried.
     if moved {
@@ -1814,10 +1810,10 @@ fn run(
     ready: &mpsc::SyncSender<Result<(), String>>,
     started: &Cell<bool>,
 ) -> io::Result<()> {
-    let _com =
+    let com =
         ComApartment::multithreaded().map_err(|error| windows_error("CoInitializeEx", &error))?;
     // Without the shell's manager the tab still works; it just cannot follow desktop switches.
-    let desktops = virtual_desktop_manager().ok();
+    let desktops = virtual_desktops(&com).ok();
     let presenter = Presenter::new(Painter::new()?);
     let mut native = NativeStop::create()?;
     native.sync_monitors(&enumerate_monitors()?)?;
@@ -1846,7 +1842,7 @@ fn tab_loop(
     exiting: &AtomicBool,
     mut native: NativeStop,
     mut presenter: Presenter,
-    desktops: Option<&IVirtualDesktopManager>,
+    desktops: Option<&VirtualDesktops<'_>>,
 ) -> io::Result<()> {
     let mut desktop = None;
     let mut model = TabModel::default();

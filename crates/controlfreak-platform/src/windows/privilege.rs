@@ -1,22 +1,11 @@
-#![allow(unsafe_code)]
-
-use std::{
-    ffi::c_void,
-    mem::{MaybeUninit, size_of},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-};
+#![forbid(unsafe_code)]
 
 use controlfreak_core::{IntegrityLevel, PlatformError, SecurityContext};
-use windows::Win32::{
-    Foundation::{HANDLE, HWND, POINT},
-    Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
-        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
-    },
-    System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    },
-    UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint},
+use windows::Win32::Foundation::{HWND, POINT};
+
+use super::sys::{
+    process::{Process, Token},
+    window,
 };
 
 const UNTRUSTED_RID: u32 = 0x0000;
@@ -34,17 +23,17 @@ struct TokenIntegrity {
 }
 
 pub(super) fn current_security_context() -> Result<SecurityContext, PlatformError> {
-    // SAFETY: GetCurrentProcess returns a process pseudo-handle valid in this process.
-    let process = unsafe { GetCurrentProcess() };
-    let token = open_process_token(process).map_err(|reason| PlatformError::Unavailable {
+    let token = Token::current().map_err(|reason| PlatformError::Unavailable {
         reason: format!("could not inspect the ControlFreak process token: {reason}"),
     })?;
     let integrity = token_integrity(&token).map_err(|reason| PlatformError::Unavailable {
         reason: format!("could not determine the ControlFreak integrity level: {reason}"),
     })?;
-    let elevated = token_is_elevated(&token).map_err(|reason| PlatformError::Unavailable {
-        reason: format!("could not determine whether ControlFreak is elevated: {reason}"),
-    })?;
+    let elevated = token
+        .is_elevated()
+        .map_err(|reason| PlatformError::Unavailable {
+            reason: format!("could not determine whether ControlFreak is elevated: {reason}"),
+        })?;
     Ok(SecurityContext {
         elevated,
         windows_integrity_level: integrity.level,
@@ -58,9 +47,7 @@ pub(super) fn ensure_window_integrity(operation: &str, hwnd: HWND) -> Result<(),
             reason: "Windows reported no target window".to_owned(),
         });
     }
-    let mut process_id = 0_u32;
-    // SAFETY: The function only reads the owning process ID for the supplied window handle.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process_id)) };
+    let (_, process_id) = window::thread_and_process(hwnd);
     if process_id == 0 {
         return Err(PlatformError::TargetIntegrityUnavailable {
             operation: operation.to_owned(),
@@ -83,9 +70,7 @@ pub(super) fn ensure_window_integrity(operation: &str, hwnd: HWND) -> Result<(),
 }
 
 pub(super) fn ensure_point_integrity(operation: &str, point: POINT) -> Result<(), PlatformError> {
-    // SAFETY: WindowFromPoint only reads the supplied value and returns a borrowed window handle.
-    let target = unsafe { WindowFromPoint(point) };
-    if target.is_invalid() {
+    let Some(target) = window::at_point(point) else {
         return Err(PlatformError::TargetIntegrityUnavailable {
             operation: operation.to_owned(),
             reason: format!(
@@ -93,122 +78,30 @@ pub(super) fn ensure_point_integrity(operation: &str, point: POINT) -> Result<()
                 point.x, point.y
             ),
         });
-    }
+    };
     ensure_window_integrity(operation, target)?;
-    // SAFETY: GetAncestor reads window ownership metadata and returns a borrowed handle.
-    let root = unsafe { GetAncestor(target, GA_ROOT) };
-    if root.is_invalid() || root == target {
-        Ok(())
-    } else {
-        ensure_window_integrity(operation, root)
+    match window::root(target) {
+        Some(root) if root != target => ensure_window_integrity(operation, root),
+        _ => Ok(()),
     }
 }
 
 fn current_process_integrity() -> Result<TokenIntegrity, String> {
-    // SAFETY: GetCurrentProcess returns a process pseudo-handle valid in this process.
-    let process = unsafe { GetCurrentProcess() };
-    let token = open_process_token(process)?;
-    token_integrity(&token)
+    token_integrity(&Token::current()?)
 }
 
 fn process_integrity(process_id: u32) -> Result<TokenIntegrity, String> {
-    // SAFETY: The requested handle has query-only rights and is wrapped in OwnedHandle immediately.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }
+    let process = Process::open(process_id)
         .map_err(|error| format!("could not open the process for an integrity query: {error}"))?;
-    // SAFETY: OpenProcess returned an owned, closeable process handle.
-    let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
-    let token = open_process_token(raw_handle(&process))?;
-    token_integrity(&token)
+    token_integrity(&process.token()?)
 }
 
-fn open_process_token(process: HANDLE) -> Result<OwnedHandle, String> {
-    let mut token = HANDLE::default();
-    // SAFETY: `process` is live and `token` points to writable storage for the returned handle.
-    unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }
-        .map_err(|error| format!("OpenProcessToken failed: {error}"))?;
-    // SAFETY: OpenProcessToken returned an owned, closeable token handle.
-    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
-}
-
-fn token_is_elevated(token: &OwnedHandle) -> Result<bool, String> {
-    let mut elevation = MaybeUninit::<TOKEN_ELEVATION>::zeroed();
-    let mut returned = 0_u32;
-    // SAFETY: The output buffer is correctly sized and valid for the synchronous query.
-    unsafe {
-        GetTokenInformation(
-            raw_handle(token),
-            TokenElevation,
-            Some(elevation.as_mut_ptr().cast::<c_void>()),
-            u32::try_from(size_of::<TOKEN_ELEVATION>()).map_err(|error| error.to_string())?,
-            &raw mut returned,
-        )
-    }
-    .map_err(|error| format!("TokenElevation query failed: {error}"))?;
-    if usize::try_from(returned).unwrap_or_default() < size_of::<TOKEN_ELEVATION>() {
-        return Err("TokenElevation returned a truncated record".to_owned());
-    }
-    // SAFETY: GetTokenInformation initialized the complete record, as checked above.
-    Ok(unsafe { elevation.assume_init() }.TokenIsElevated != 0)
-}
-
-fn token_integrity(token: &OwnedHandle) -> Result<TokenIntegrity, String> {
-    let mut required = 0_u32;
-    // SAFETY: A zero-length first query is the documented way to obtain the required size.
-    let first = unsafe {
-        GetTokenInformation(
-            raw_handle(token),
-            TokenIntegrityLevel,
-            None,
-            0,
-            &raw mut required,
-        )
-    };
-    if required == 0 {
-        return Err(format!(
-            "TokenIntegrityLevel size query failed without a required size: {:?}",
-            first.err()
-        ));
-    }
-    let required = usize::try_from(required).map_err(|error| error.to_string())?;
-    let words = required.div_ceil(size_of::<usize>());
-    let mut buffer = vec![0_usize; words];
-    let mut returned = 0_u32;
-    // SAFETY: The aligned buffer is at least `required` bytes and remains live for the query.
-    unsafe {
-        GetTokenInformation(
-            raw_handle(token),
-            TokenIntegrityLevel,
-            Some(buffer.as_mut_ptr().cast::<c_void>()),
-            u32::try_from(required).map_err(|error| error.to_string())?,
-            &raw mut returned,
-        )
-    }
-    .map_err(|error| format!("TokenIntegrityLevel query failed: {error}"))?;
-    if usize::try_from(returned).unwrap_or_default() < size_of::<TOKEN_MANDATORY_LABEL>() {
-        return Err("TokenIntegrityLevel returned a truncated record".to_owned());
-    }
-    // SAFETY: The query returned a complete TOKEN_MANDATORY_LABEL into aligned storage.
-    let label = unsafe { &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
-    let sid = label.Label.Sid;
-    // SAFETY: The SID belongs to the live query buffer and is valid for these synchronous reads.
-    let count = unsafe { GetSidSubAuthorityCount(sid).as_ref() }
-        .copied()
-        .ok_or_else(|| "integrity SID has no sub-authority count".to_owned())?;
-    if count == 0 {
-        return Err("integrity SID has no sub-authorities".to_owned());
-    }
-    // SAFETY: `count - 1` is an in-range sub-authority index for this SID.
-    let rid = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)).as_ref() }
-        .copied()
-        .ok_or_else(|| "integrity SID has no terminal RID".to_owned())?;
+fn token_integrity(token: &Token) -> Result<TokenIntegrity, String> {
+    let rid = token.integrity_rid()?;
     Ok(TokenIntegrity {
         level: integrity_level(rid),
         rid,
     })
-}
-
-fn raw_handle(handle: &OwnedHandle) -> HANDLE {
-    HANDLE(handle.as_raw_handle())
 }
 
 const fn integrity_level(rid: u32) -> IntegrityLevel {

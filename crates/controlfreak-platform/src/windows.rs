@@ -32,33 +32,22 @@ use controlfreak_core::{
     WindowScreenshot, WindowWaitResult,
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT},
-    Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
-        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
-        GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
-        MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC,
+        HGDIOBJ, HMONITOR, ReleaseDC, SRCCOPY, SelectObject,
     },
-    System::Com::{CLSCTX_ALL, CoCreateInstance},
     UI::{
         Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
-            MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-            MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-            MOUSEINPUT, SendInput, VIRTUAL_KEY,
+            KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
         },
-        Shell::{IVirtualDesktopManager, VirtualDesktopManager},
-        WindowsAndMessaging::{
-            EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
-            GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
-            SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindowAsync, WS_EX_TOOLWINDOW,
-        },
+        WindowsAndMessaging::{MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW},
     },
 };
-use windows::core::BOOL;
 mod actions;
 mod activation;
 mod activation_helper;
@@ -86,6 +75,7 @@ mod process;
 mod settle;
 mod shell;
 mod stop;
+mod sys;
 mod win32;
 pub use mark::Mark;
 pub use stop::{SessionSignals, UserStop};
@@ -153,8 +143,7 @@ use desktop::{
     ensure_dpi_awareness, enumerate_displays, enumerate_window_candidates, enumerate_windows,
     find_display, find_display_at_point, find_window, foreground_window_handle, initialize_com,
     issue_candidate, resolve_window_reference, restore_window, validate_window_wait,
-    virtual_desktop_manager, window_desktop_id, window_info, window_is_on_current_desktop,
-    window_matches,
+    virtual_desktops, window_info, window_matches,
 };
 use environment::ensure_interactive_input_desktop;
 use input::{
@@ -1173,19 +1162,19 @@ impl WindowBackend for Backend {
 
     fn list_virtual_desktops(&self) -> Result<VirtualDesktopList, PlatformError> {
         ensure_dpi_awareness()?;
-        let _apartment = initialize_com()?;
-        let manager = virtual_desktop_manager()?;
-        let current_id = current_virtual_desktop_id(&manager);
+        let apartment = initialize_com()?;
+        let desktops = virtual_desktops(&apartment)?;
+        let current_id = current_virtual_desktop_id(&desktops);
         let (windows, truncated) = enumerate_windows()?;
         Ok(VirtualDesktopList::from_windows(
             WindowList { windows, truncated },
             current_id.as_deref(),
             |window| {
                 let (hwnd, _) = resolve_window_reference(&window.id).ok()?;
-                let desktop_id = window_desktop_id(&manager, hwnd).ok()?;
+                let desktop_id = desktops.desktop_of(hwnd).ok()?;
                 Some((
                     format!("{desktop_id:?}"),
-                    window_is_on_current_desktop(&manager, hwnd),
+                    desktops.is_on_current(hwnd).unwrap_or(false),
                 ))
             },
         ))
@@ -1204,15 +1193,15 @@ impl WindowBackend for Backend {
                 reason: format!("must be between 1 and {MAX_DESKTOP_SWITCH_STEPS}"),
             });
         }
-        let _apartment = initialize_com()?;
-        let manager = virtual_desktop_manager()?;
+        let apartment = initialize_com()?;
+        let desktops = virtual_desktops(&apartment)?;
         let _guard = self.lock_input(control)?;
         self.begin(indicator::Doing::Working);
         ensure_interactive_input_desktop("switch_virtual_desktop")?;
         // Read under the input lock, so another of this server's actions cannot move the
         // foreground between this reading and the first shortcut.
         let before_window = desktop::foreground_window_handle();
-        let before = desktop::window_desktop(&manager, before_window);
+        let before = desktop::window_desktop(&desktops, before_window);
         input::send_desktop_switch_hops(
             request.direction,
             request.steps,
@@ -1232,10 +1221,10 @@ impl WindowBackend for Backend {
         )?;
         control.input_complete();
         target::evidence(control);
-        let after = desktop::foreground_desktop(&manager);
+        let after = desktop::foreground_desktop(&desktops);
         // After a switch to an empty desktop the foreground names no desktop, so whether the
         // starting desktop is still current is read through the window that was in front on it.
-        let before_left = desktop::start_desktop_left(&manager, before_window, before);
+        let before_left = desktop::start_desktop_left(&desktops, before_window, before);
         let observation = observe_foreground(&request.observation, control)
             .map_err(|error| error.after_input("switch_virtual_desktop"))?;
         // A missing reading the check above cannot settle leaves the transition unknown; the
@@ -1580,8 +1569,6 @@ impl controlfreak_core::AccessibilityBackend for Backend {
 
 #[cfg(test)]
 mod tests {
-    #![allow(unsafe_code)]
-
     use controlfreak_core::{
         BaselineFailure, CaptureDisplayRequest, CaptureRegionRequest, CaptureWindowRequest,
         DisplayBackend, DisplayBounds, DisplayInfo, Key, MouseButton, MouseMoveRequest,
@@ -1589,9 +1576,9 @@ mod tests {
         PointerBackend, TextMatch, WaitForWindowRequest, WindowBackend, WindowBounds, WindowInfo,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL,
+        KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     };
 
     use super::{
@@ -1599,6 +1586,7 @@ mod tests {
         capture::{encode_png, image_difference, scaled_dimensions, word_union},
         display_region_bounds, frame_fingerprint,
         input::{click_inputs, interpolate, key_chord_inputs, scroll_inputs},
+        sys::input::Input,
         window_matches,
     };
 
@@ -1779,24 +1767,34 @@ mod tests {
         worker.join().unwrap();
     }
 
-    fn mouse_flags(input: &INPUT) -> MOUSE_EVENT_FLAGS {
-        // SAFETY: Callers pass INPUT values built by this module with INPUT_MOUSE as their type.
-        unsafe { input.Anonymous.mi.dwFlags }
+    fn mouse(input: &Input) -> MOUSEINPUT {
+        match input {
+            Input::Mouse(mouse) => *mouse,
+            Input::Key(key) => panic!("a mouse event, not {key:?}"),
+        }
     }
 
-    fn mouse_data(input: &INPUT) -> u32 {
-        // SAFETY: Callers pass INPUT values built by this module with INPUT_MOUSE as their type.
-        unsafe { input.Anonymous.mi.mouseData }
+    fn key(input: &Input) -> KEYBDINPUT {
+        match input {
+            Input::Key(key) => *key,
+            Input::Mouse(mouse) => panic!("a key event, not {mouse:?}"),
+        }
     }
 
-    fn key_code(input: &INPUT) -> u16 {
-        // SAFETY: Callers pass INPUT values built by this module with INPUT_KEYBOARD as their type.
-        unsafe { input.Anonymous.ki.wVk.0 }
+    fn mouse_flags(input: &Input) -> MOUSE_EVENT_FLAGS {
+        mouse(input).dwFlags
     }
 
-    fn key_flags(input: &INPUT) -> KEYBD_EVENT_FLAGS {
-        // SAFETY: Callers pass INPUT values built by this module with INPUT_KEYBOARD as their type.
-        unsafe { input.Anonymous.ki.dwFlags }
+    fn mouse_data(input: &Input) -> u32 {
+        mouse(input).mouseData
+    }
+
+    fn key_code(input: &Input) -> u16 {
+        key(input).wVk.0
+    }
+
+    fn key_flags(input: &Input) -> KEYBD_EVENT_FLAGS {
+        key(input).dwFlags
     }
 
     #[test]
@@ -1829,8 +1827,11 @@ mod tests {
     fn modified_double_click_is_one_balanced_sequence() {
         let inputs = click_inputs(MouseButton::Left, 2, &[Key::Ctrl, Key::Shift]);
         assert_eq!(inputs.len(), 8);
-        let types: Vec<u32> = inputs.iter().map(|input| input.r#type.0).collect();
-        assert_eq!(types, [1, 1, 0, 0, 0, 0, 1, 1]);
+        let keys: Vec<bool> = inputs
+            .iter()
+            .map(|input| matches!(input, Input::Key(_)))
+            .collect();
+        assert_eq!(keys, [true, true, false, false, false, false, true, true]);
         assert_eq!(key_code(&inputs[0]), 0x11);
         assert_eq!(key_code(&inputs[1]), 0x10);
         assert_eq!(key_code(&inputs[6]), 0x10);

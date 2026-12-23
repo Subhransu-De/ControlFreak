@@ -1,52 +1,40 @@
-#![allow(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use controlfreak_core::VirtualDesktopDirection;
 
+use super::sys::{
+    self,
+    input::{Input, is_down as key_is_down},
+    monitor, window,
+};
 use super::{
-    Duration, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, Instant, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, Key, KeyChordRequest,
-    MAX_CHORD_KEYS, MAX_CLICK_COUNT, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOVE_FRAME_MS, MouseButton,
-    MouseClickRequest, MutationControl, POINT, PlatformError, SendInput, SetCursorPos, VIRTUAL_KEY,
-    current_cursor_position, size_of, thread, win32_error,
+    Duration, Instant, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, Key, KeyChordRequest, MAX_CHORD_KEYS, MAX_CLICK_COUNT, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, MOVE_FRAME_MS, MouseButton, MouseClickRequest, MutationControl, POINT,
+    PlatformError, VIRTUAL_KEY, current_cursor_position, thread, win32_error,
 };
 
 /// The foot of the text caret in the foreground window, in signed virtual-desktop pixels. `None`
 /// when the application draws its own caret and reports none, or when Windows scales the window, so
 /// its caret coordinates are not physical pixels. Reads places only, never text.
 pub(super) fn caret() -> Option<POINT> {
-    use windows::Win32::{
-        Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
-        UI::{
-            HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
-            WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo},
-        },
-    };
-    let mut gui = GUITHREADINFO {
-        cbSize: u32::try_from(size_of::<GUITHREADINFO>()).ok()?,
-        ..Default::default()
-    };
-    // SAFETY: `gui` is correctly sized writable storage; thread 0 asks for the foreground thread.
-    unsafe { GetGUIThreadInfo(0, &raw mut gui) }.ok()?;
-    let window = gui.hwndCaret;
-    if window.is_invalid() || gui.rcCaret.bottom <= gui.rcCaret.top {
+    let gui = window::foreground_gui().ok()?;
+    let owner = gui.hwndCaret;
+    if owner.is_invalid() || gui.rcCaret.bottom <= gui.rcCaret.top {
         return None;
     }
-    let (mut across, mut down) = (0_u32, 0_u32);
-    // SAFETY: `window` is only looked up, and both outputs are writable locals. A window that
-    // closed in between makes the calls fail or return zero.
-    let scaled = unsafe {
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut across, &raw mut down).is_err()
-            || GetDpiForWindow(window) != across
-    };
-    let mut foot = POINT {
-        x: gui.rcCaret.left,
-        y: gui.rcCaret.bottom,
-    };
-    // SAFETY: `foot` is a writable local for this synchronous call.
-    (!scaled && unsafe { ClientToScreen(window, &raw mut foot) }.as_bool()).then_some(foot)
+    if monitor::dpi(monitor::nearest(owner)?).ok()? != window::dpi(owner) {
+        return None;
+    }
+    window::client_to_screen(
+        owner,
+        POINT {
+            x: gui.rcCaret.left,
+            y: gui.rcCaret.bottom,
+        },
+    )
 }
 
 /// Whether `move_cursor` checks that Windows put the pointer where it was sent.
@@ -86,9 +74,7 @@ where
                 point,
                 placement,
                 |point| {
-                    // SAFETY: SetCursorPos takes signed screen coordinates and retains no
-                    // references.
-                    unsafe { SetCursorPos(point.x, point.y) }
+                    sys::input::set_pointer(point)
                         .map_err(|error| win32_error("SetCursorPos", &error))
                 },
                 current_cursor_position,
@@ -196,17 +182,12 @@ fn ensure_pointer_placed(
     ))
 }
 
-fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
-    INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                mouseData: u32::from_ne_bytes(data.to_ne_bytes()),
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    }
+fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: i32) -> Input {
+    Input::Mouse(MOUSEINPUT {
+        mouseData: u32::from_ne_bytes(data.to_ne_bytes()),
+        dwFlags: flags,
+        ..Default::default()
+    })
 }
 
 pub(super) fn validate_key_chord(request: &KeyChordRequest) -> Result<(), PlatformError> {
@@ -257,7 +238,7 @@ pub(super) fn validate_click_request(request: &MouseClickRequest) -> Result<(), 
     validate_modifiers(&request.modifiers)
 }
 
-fn keyboard_input(key: Key, key_up: bool) -> INPUT {
+fn keyboard_input(key: Key, key_up: bool) -> Input {
     let (virtual_key, extended) = virtual_key(key);
     let mut flags = if key_up {
         KEYEVENTF_KEYUP
@@ -267,35 +248,25 @@ fn keyboard_input(key: Key, key_up: bool) -> INPUT {
     if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: virtual_key,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    }
+    Input::Key(KEYBDINPUT {
+        wVk: virtual_key,
+        dwFlags: flags,
+        ..Default::default()
+    })
 }
 
-fn unicode_input(unit: u16, key_up: bool) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
-                wScan: unit,
-                dwFlags: KEYEVENTF_UNICODE
-                    | if key_up {
-                        KEYEVENTF_KEYUP
-                    } else {
-                        KEYBD_EVENT_FLAGS::default()
-                    },
-                ..Default::default()
+fn unicode_input(unit: u16, key_up: bool) -> Input {
+    Input::Key(KEYBDINPUT {
+        wVk: VIRTUAL_KEY(0),
+        wScan: unit,
+        dwFlags: KEYEVENTF_UNICODE
+            | if key_up {
+                KEYEVENTF_KEYUP
+            } else {
+                KEYBD_EVENT_FLAGS::default()
             },
-        },
-    }
+        ..Default::default()
+    })
 }
 
 pub(super) fn send_key_chord<F>(
@@ -348,12 +319,12 @@ pub(super) fn send_desktop_switch_hops(
 #[allow(clippy::too_many_arguments)]
 fn send_desktop_switch_hops_with(
     operation: &str,
-    inputs: &[INPUT],
+    inputs: &[Input],
     steps: u8,
     control: &MutationControl,
     mut validate: impl FnMut(u8) -> Result<(), PlatformError>,
     mut is_down: impl FnMut(i32) -> bool,
-    mut send: impl FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    mut send: impl FnMut(&[Input]) -> Result<usize, PlatformError>,
     mut settle: impl FnMut(),
 ) -> Result<(), PlatformError> {
     for hop in 0..steps {
@@ -365,7 +336,7 @@ fn send_desktop_switch_hops_with(
     Ok(())
 }
 
-pub(super) fn key_chord_inputs(keys: &[Key]) -> Vec<INPUT> {
+pub(super) fn key_chord_inputs(keys: &[Key]) -> Vec<Input> {
     let mut inputs = Vec::with_capacity(keys.len() * 2);
     inputs.extend(keys.iter().copied().map(|key| keyboard_input(key, false)));
     inputs.extend(
@@ -443,7 +414,7 @@ fn send_unicode_text_with<F, S, P>(
 ) -> Result<(), PlatformError>
 where
     F: FnMut() -> Result<(), PlatformError>,
-    S: FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    S: FnMut(&[Input]) -> Result<usize, PlatformError>,
     P: FnMut(&MutationControl) -> Result<(), PlatformError>,
 {
     send_text_checking_held_keys(
@@ -503,56 +474,21 @@ fn wait_for_previous_keystroke(
 /// The window keystrokes go to: the keyboard focus of the foreground thread, which can belong
 /// to another thread or process than the foreground frame, or the foreground window itself.
 fn keystroke_recipient() -> windows::Win32::Foundation::HWND {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
-    };
-    let mut gui = GUITHREADINFO {
-        cbSize: u32::try_from(size_of::<GUITHREADINFO>()).unwrap_or(0),
-        ..Default::default()
-    };
-    // SAFETY: `gui` is a correctly sized writable record for the synchronous call; zero queries
-    // the foreground thread.
-    if unsafe { GetGUIThreadInfo(0, &raw mut gui) }.is_ok() && !gui.hwndFocus.is_invalid() {
-        return gui.hwndFocus;
-    }
-    // SAFETY: GetForegroundWindow takes no arguments and returns a handle value only.
-    unsafe { GetForegroundWindow() }
+    window::foreground_gui()
+        .ok()
+        .map(|gui| gui.hwndFocus)
+        .filter(|focus| !focus.is_invalid())
+        .unwrap_or_else(window::foreground)
 }
 
-fn ask_window(window: windows::Win32::Foundation::HWND) -> Answer {
-    use windows::Win32::{
-        Foundation::{ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, LPARAM, SetLastError, WPARAM},
-        UI::WindowsAndMessaging::{SMTO_NORMAL, SendMessageTimeoutW, WM_NULL},
-    };
-    if window.is_invalid() {
+fn ask_window(recipient: windows::Win32::Foundation::HWND) -> Answer {
+    if recipient.is_invalid() {
         return Answer::Unavailable;
     }
-    let mut result = 0_usize;
-    // SAFETY: SetLastError writes only this thread's last-error value. SendMessageTimeoutW does
-    // not set it on every failure, so it is cleared first to tell a timeout from other failures.
-    unsafe { SetLastError(ERROR_SUCCESS) };
-    // SAFETY: WM_NULL carries no pointers and the receiver ignores it. `result` is writable for
-    // the synchronous call. A window that is destroyed meanwhile fails the call instead.
-    let answered = unsafe {
-        SendMessageTimeoutW(
-            window,
-            WM_NULL,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_NORMAL,
-            KEYSTROKE_ANSWER_SLICE_MS,
-            Some(&raw mut result),
-        )
-    };
-    if answered.0 != 0 {
-        return Answer::Answered;
-    }
-    // SAFETY: GetLastError reads only this thread's last-error value, cleared before the call.
-    let error = unsafe { GetLastError() };
-    if error == ERROR_TIMEOUT {
-        Answer::Busy
-    } else {
-        Answer::Unavailable
+    match window::ask(recipient, KEYSTROKE_ANSWER_SLICE_MS) {
+        Ok(()) => Answer::Answered,
+        Err(windows::Win32::Foundation::ERROR_TIMEOUT) => Answer::Busy,
+        Err(_) => Answer::Unavailable,
     }
 }
 
@@ -635,7 +571,7 @@ fn ensure_no_other_modifier_held(
 /// would change. Nothing is sent when it refuses.
 fn ensure_input_idle(
     operation: &str,
-    inputs: &[INPUT],
+    inputs: &[Input],
     mut is_down: impl FnMut(i32) -> bool,
 ) -> Result<(), PlatformError> {
     if any_requested_input_held(inputs, &mut is_down) {
@@ -688,7 +624,7 @@ fn send_text_checking_held_keys<F, S, P>(
 ) -> Result<(), PlatformError>
 where
     F: FnMut() -> Result<(), PlatformError>,
-    S: FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    S: FnMut(&[Input]) -> Result<usize, PlatformError>,
     P: FnMut(&MutationControl) -> Result<(), PlatformError>,
 {
     for segment in text_segments(utf16) {
@@ -733,7 +669,7 @@ fn type_unit(
     control: &MutationControl,
     deadline: &TypingDeadline<impl Fn() -> Instant>,
     validate_target: &mut impl FnMut() -> Result<(), PlatformError>,
-    send: &mut impl FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    send: &mut impl FnMut(&[Input]) -> Result<usize, PlatformError>,
     is_down: &mut impl FnMut(i32) -> bool,
     pace: &mut impl FnMut(&MutationControl) -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
@@ -1046,20 +982,11 @@ fn virtual_key_with(key: Key, layout: impl FnOnce(char) -> LayoutAnswer) -> (VIR
 
 /// How the foreground thread's layout types `character`.
 fn native_layout_answer(character: char) -> LayoutAnswer {
-    use windows::Win32::UI::{
-        Input::KeyboardAndMouse::{GetKeyboardLayout, VkKeyScanExW},
-        WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
-    };
     let Ok(unit) = u16::try_from(u32::from(character)) else {
         return LayoutAnswer::Unavailable;
     };
-    // SAFETY: These queries take a borrowed window handle and a value, and retain nothing. A null
-    // foreground handle or a zero thread selects the calling thread's layout.
-    let scan = unsafe {
-        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
-        VkKeyScanExW(unit, GetKeyboardLayout(thread))
-    };
-    layout_answer(scan)
+    let (thread, _) = window::thread_and_process(window::foreground());
+    layout_answer(sys::input::key_for(unit, thread))
 }
 
 /// Decodes a `VkKeyScan` result: -1 means no key; the high byte holds the Shift, Ctrl and Alt
@@ -1083,7 +1010,7 @@ fn mouse_button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FL
     }
 }
 
-pub(super) fn click_inputs(button: MouseButton, click_count: u8, modifiers: &[Key]) -> Vec<INPUT> {
+pub(super) fn click_inputs(button: MouseButton, click_count: u8, modifiers: &[Key]) -> Vec<Input> {
     let (down, up) = mouse_button_flags(button);
     let mut inputs = Vec::with_capacity(modifiers.len() * 2 + usize::from(click_count) * 2);
     inputs.extend(
@@ -1106,7 +1033,7 @@ pub(super) fn click_inputs(button: MouseButton, click_count: u8, modifiers: &[Ke
     inputs
 }
 
-fn pointer_release_inputs(button: MouseButton, modifiers: &[Key]) -> Vec<INPUT> {
+fn pointer_release_inputs(button: MouseButton, modifiers: &[Key]) -> Vec<Input> {
     let (_, up) = mouse_button_flags(button);
     let mut inputs = Vec::with_capacity(modifiers.len() + 1);
     inputs.push(mouse_input(up, 0));
@@ -1120,7 +1047,7 @@ fn pointer_release_inputs(button: MouseButton, modifiers: &[Key]) -> Vec<INPUT> 
     inputs
 }
 
-pub(super) fn scroll_inputs(delta_x: i32, delta_y: i32) -> Vec<INPUT> {
+pub(super) fn scroll_inputs(delta_x: i32, delta_y: i32) -> Vec<Input> {
     let mut inputs = Vec::with_capacity(2);
     if delta_y != 0 {
         inputs.push(mouse_input(MOUSEEVENTF_WHEEL, delta_y));
@@ -1151,20 +1078,24 @@ where
 /// can miss a button that is released in the same instant.
 pub(super) const BUTTON_DWELL: Duration = Duration::from_millis(20);
 
-/// Splits an input sequence after every mouse-button press, so the caller can pause with the
-/// button held. Sequences with no press come back whole.
-fn split_after_button_down(inputs: &[INPUT]) -> Vec<&[INPUT]> {
-    let is_button_down = |input: &INPUT| {
-        // SAFETY: INPUT values in these sequences are built locally with a matching union tag.
-        input.r#type == INPUT_MOUSE
-            && unsafe { input.Anonymous.mi.dwFlags }.0
+fn presses_button(input: &Input) -> bool {
+    match input {
+        Input::Key(_) => false,
+        Input::Mouse(mouse) => {
+            mouse.dwFlags.0
                 & (MOUSEEVENTF_LEFTDOWN.0 | MOUSEEVENTF_RIGHTDOWN.0 | MOUSEEVENTF_MIDDLEDOWN.0)
                 != 0
-    };
+        }
+    }
+}
+
+/// Splits an input sequence after every mouse-button press, so the caller can pause with the
+/// button held. Sequences with no press come back whole.
+fn split_after_button_down(inputs: &[Input]) -> Vec<&[Input]> {
     let mut steps = Vec::new();
     let mut start = 0;
     for (index, input) in inputs.iter().enumerate() {
-        if is_button_down(input) {
+        if presses_button(input) {
             steps.push(&inputs[start..=index]);
             start = index + 1;
         }
@@ -1176,26 +1107,16 @@ fn split_after_button_down(inputs: &[INPUT]) -> Vec<&[INPUT]> {
 }
 
 /// Whether a step holds new input (a button or key going down) rather than only releasing.
-fn step_presses_something(step: &[INPUT]) -> bool {
-    step.iter().any(|input| {
-        // SAFETY: INPUT values in these sequences are built locally with a matching union tag.
-        unsafe {
-            if input.r#type == INPUT_KEYBOARD {
-                !input.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP)
-            } else if input.r#type == INPUT_MOUSE {
-                input.Anonymous.mi.dwFlags.0
-                    & (MOUSEEVENTF_LEFTDOWN.0 | MOUSEEVENTF_RIGHTDOWN.0 | MOUSEEVENTF_MIDDLEDOWN.0)
-                    != 0
-            } else {
-                false
-            }
-        }
+fn step_presses_something(step: &[Input]) -> bool {
+    step.iter().any(|input| match input {
+        Input::Key(key) => !key.dwFlags.contains(KEYEVENTF_KEYUP),
+        Input::Mouse(_) => presses_button(input),
     })
 }
 
 fn send_with_button_dwell_native(
     operation: &str,
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
     validate: impl FnMut() -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
@@ -1212,11 +1133,11 @@ fn send_with_button_dwell_native(
 
 fn send_with_button_dwell_if_idle(
     operation: &str,
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
     mut is_down: impl FnMut(i32) -> bool,
     mut validate: impl FnMut() -> Result<(), PlatformError>,
-    send: impl FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    send: impl FnMut(&[Input]) -> Result<usize, PlatformError>,
     dwell: impl FnMut() -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
     control.check(operation)?;
@@ -1232,16 +1153,12 @@ fn send_with_button_dwell_if_idle(
 }
 
 /// Virtual keys that `inputs` press.
-fn pressed_virtual_keys(inputs: &[INPUT]) -> Vec<i32> {
+fn pressed_virtual_keys(inputs: &[Input]) -> Vec<i32> {
     inputs
         .iter()
-        .filter_map(|input| {
-            if input.r#type != INPUT_KEYBOARD {
-                return None;
-            }
-            // SAFETY: The tag says this locally built INPUT holds its keyboard member.
-            let key = unsafe { input.Anonymous.ki };
-            (!key.dwFlags.contains(KEYEVENTF_KEYUP)).then_some(i32::from(key.wVk.0))
+        .filter_map(|input| match input {
+            Input::Key(key) if !key.dwFlags.contains(KEYEVENTF_KEYUP) => Some(i32::from(key.wVk.0)),
+            _ => None,
         })
         .collect()
 }
@@ -1254,10 +1171,10 @@ fn pressed_virtual_keys(inputs: &[INPUT]) -> Vec<i32> {
 /// validation refuses or the pause is cancelled; that cleanup never contains a new press.
 fn send_with_button_dwell(
     operation: &str,
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
     mut validate: impl FnMut() -> Result<(), PlatformError>,
-    mut send: impl FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    mut send: impl FnMut(&[Input]) -> Result<usize, PlatformError>,
     mut dwell: impl FnMut() -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
     control.check(operation)?;
@@ -1300,9 +1217,9 @@ fn send_with_button_dwell(
 }
 
 fn release_sent(
-    acknowledged: &[INPUT],
+    acknowledged: &[Input],
     control: &MutationControl,
-    send: impl FnOnce(&[INPUT]) -> Result<usize, PlatformError>,
+    send: impl FnOnce(&[Input]) -> Result<usize, PlatformError>,
 ) {
     let owned = owned_releases(acknowledged);
     if owned.is_empty() {
@@ -1326,7 +1243,7 @@ where
     send_releasing_native("drag_mouse", &inputs, control)
 }
 
-fn drag_press_inputs(button: MouseButton, modifiers: &[Key]) -> Vec<INPUT> {
+fn drag_press_inputs(button: MouseButton, modifiers: &[Key]) -> Vec<Input> {
     let (down, _) = mouse_button_flags(button);
     let mut inputs = Vec::with_capacity(modifiers.len() + 1);
     inputs.extend(
@@ -1381,11 +1298,11 @@ where
 }
 
 fn send_scroll_with(
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
     mut validate_target: impl FnMut() -> Result<(), PlatformError>,
     is_down: impl FnMut(i32) -> bool,
-    send: impl FnOnce(&[INPUT]) -> Result<usize, PlatformError>,
+    send: impl FnOnce(&[Input]) -> Result<usize, PlatformError>,
 ) -> Result<(), PlatformError> {
     validate_target()?;
     control.check("scroll_mouse")?;
@@ -1403,40 +1320,21 @@ fn send_scroll_with(
     }
 }
 
-fn any_requested_input_held(inputs: &[INPUT], mut is_down: impl FnMut(i32) -> bool) -> bool {
-    for input in inputs {
-        // SAFETY: Each INPUT is locally constructed with its matching union tag;
-        // The query receives a virtual-key code and no native references.
-        let held = unsafe {
-            if input.r#type == INPUT_KEYBOARD {
-                let key = input.Anonymous.ki;
-                !key.dwFlags.contains(KEYEVENTF_KEYUP)
-                    && key.wVk.0 != 0
-                    && is_down(i32::from(key.wVk.0))
-            } else if input.r#type == INPUT_MOUSE {
-                let flags = input.Anonymous.mi.dwFlags;
-                [
-                    (MOUSEEVENTF_LEFTDOWN, 1),
-                    (MOUSEEVENTF_RIGHTDOWN, 2),
-                    (MOUSEEVENTF_MIDDLEDOWN, 4),
-                ]
-                .into_iter()
-                .any(|(down, key)| flags.contains(down) && is_down(key))
-            } else {
-                false
-            }
-        };
-        if held {
-            return true;
+fn any_requested_input_held(inputs: &[Input], mut is_down: impl FnMut(i32) -> bool) -> bool {
+    inputs.iter().any(|input| match input {
+        Input::Key(key) => {
+            !key.dwFlags.contains(KEYEVENTF_KEYUP)
+                && key.wVk.0 != 0
+                && is_down(i32::from(key.wVk.0))
         }
-    }
-    false
-}
-
-/// Whether a key or mouse button is down now, by virtual-key code.
-fn key_is_down(key: i32) -> bool {
-    // SAFETY: GetAsyncKeyState takes a virtual-key code and retains no references.
-    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0 }
+        Input::Mouse(mouse) => [
+            (MOUSEEVENTF_LEFTDOWN, 1),
+            (MOUSEEVENTF_RIGHTDOWN, 2),
+            (MOUSEEVENTF_MIDDLEDOWN, 4),
+        ]
+        .into_iter()
+        .any(|(down, key)| mouse.dwFlags.contains(down) && is_down(key)),
+    })
 }
 
 // Use only before ControlFreak presses a drag button. Recheck on every approach frame.
@@ -1460,7 +1358,7 @@ fn ensure_pointer_idle_with(
 
 fn send_releasing_native(
     operation: &str,
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
 ) -> Result<(), PlatformError> {
     send_releasing_if_idle(operation, inputs, control, key_is_down, native_send_inputs)
@@ -1468,36 +1366,27 @@ fn send_releasing_native(
 
 fn send_releasing_if_idle(
     operation: &str,
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
     is_down: impl FnMut(i32) -> bool,
-    send: impl FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    send: impl FnMut(&[Input]) -> Result<usize, PlatformError>,
 ) -> Result<(), PlatformError> {
     control.check(operation)?;
     ensure_input_idle(operation, inputs, is_down)?;
     send_releasing(operation, inputs, control, send)
 }
 
-fn native_send_inputs(inputs: &[INPUT]) -> Result<usize, PlatformError> {
+// The tests put a function that can fail in its place.
+#[allow(clippy::unnecessary_wraps)]
+fn native_send_inputs(inputs: &[Input]) -> Result<usize, PlatformError> {
     let _timer = controlfreak_core::timing::start("send_input");
-    let input_size =
-        i32::try_from(size_of::<INPUT>()).map_err(|_| PlatformError::OperationFailed {
-            operation: "SendInput".to_owned(),
-            reason: "INPUT size exceeds the Win32 parameter width".to_owned(),
-        })?;
-    // SAFETY: `inputs` is a valid contiguous INPUT slice for the duration of the synchronous call,
-    // and `input_size` is the checked platform size of INPUT.
-    let inserted = unsafe { SendInput(inputs, input_size) };
-    usize::try_from(inserted).map_err(|_| PlatformError::OperationFailed {
-        operation: "SendInput".to_owned(),
-        reason: "Windows returned an invalid inserted-input count".to_owned(),
-    })
+    Ok(sys::input::send(inputs))
 }
 
 fn dispatch_inputs(
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
-    send: impl FnOnce(&[INPUT]) -> Result<usize, PlatformError>,
+    send: impl FnOnce(&[Input]) -> Result<usize, PlatformError>,
 ) -> Result<usize, PlatformError> {
     let previous = control.dispatch_started();
     let inserted = send(inputs)?;
@@ -1511,9 +1400,9 @@ fn dispatch_inputs(
 
 fn send_releasing(
     operation: &str,
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
-    mut send: impl FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    mut send: impl FnMut(&[Input]) -> Result<usize, PlatformError>,
 ) -> Result<(), PlatformError> {
     control.check(operation)?;
     // If dispatch unwinds, release state is unknown until cleanup has acknowledged it.
@@ -1539,31 +1428,29 @@ fn send_releasing(
 
 // Derive compensating releases only from acknowledged downs without matching ups.
 // This is also the cleanup hook for a future managed hold.
-fn owned_releases(inputs: &[INPUT]) -> Vec<INPUT> {
-    let mut held: Vec<((u32, u16, u16), INPUT)> = Vec::new();
+fn owned_releases(inputs: &[Input]) -> Vec<Input> {
+    let mut held: Vec<((u32, u16, u16), Input)> = Vec::new();
     for input in inputs {
-        // SAFETY: INPUT is constructed locally and the union member is selected by r#type.
-        let event = unsafe {
-            if input.r#type == INPUT_KEYBOARD {
-                let key = input.Anonymous.ki;
-                let identity = (0, key.wVk.0, key.wScan);
-                let mut release = *input;
-                release.Anonymous.ki.dwFlags |= KEYEVENTF_KEYUP;
-                Some((identity, !key.dwFlags.contains(KEYEVENTF_KEYUP), release))
-            } else if input.r#type == INPUT_MOUSE {
-                let flags = input.Anonymous.mi.dwFlags;
+        let event = match *input {
+            Input::Key(key) => {
+                let release = KEYBDINPUT {
+                    dwFlags: key.dwFlags | KEYEVENTF_KEYUP,
+                    ..key
+                };
+                Some((
+                    (0, key.wVk.0, key.wScan),
+                    !key.dwFlags.contains(KEYEVENTF_KEYUP),
+                    Input::Key(release),
+                ))
+            }
+            Input::Mouse(MOUSEINPUT { dwFlags: flags, .. }) => {
                 [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
                     .into_iter()
                     .find_map(|button| {
                         let (down, up) = mouse_button_flags(button);
-                        if flags.contains(down) || flags.contains(up) {
-                            Some(((down.0, 0, 0), flags.contains(down), mouse_input(up, 0)))
-                        } else {
-                            None
-                        }
+                        (flags.contains(down) || flags.contains(up))
+                            .then(|| ((down.0, 0, 0), flags.contains(down), mouse_input(up, 0)))
                     })
-            } else {
-                None
             }
         };
         if let Some((identity, down, release)) = event {
@@ -1580,9 +1467,9 @@ fn owned_releases(inputs: &[INPUT]) -> Vec<INPUT> {
 }
 
 fn release_inputs(
-    releases: &[INPUT],
+    releases: &[Input],
     control: &MutationControl,
-    mut send: impl FnMut(&[INPUT]) -> Result<usize, PlatformError>,
+    mut send: impl FnMut(&[Input]) -> Result<usize, PlatformError>,
 ) -> Result<(), PlatformError> {
     let inserted = match dispatch_inputs(releases, control, &mut send) {
         Ok(inserted) => inserted,
@@ -1610,9 +1497,9 @@ fn release_inputs(
 }
 
 fn send_cleanup(
-    inputs: &[INPUT],
+    inputs: &[Input],
     control: &MutationControl,
-    send: impl FnOnce(&[INPUT]) -> Result<usize, PlatformError>,
+    send: impl FnOnce(&[Input]) -> Result<usize, PlatformError>,
 ) {
     use controlfreak_core::CleanupStatus;
     control.cleanup_status(CleanupStatus::Unknown);
@@ -2239,29 +2126,32 @@ mod progress_tests {
         assert!(ensure_no_modifier_held_with("click_mouse", |key| key == 1).is_ok());
     }
 
+    fn key(input: &Input) -> KEYBDINPUT {
+        match input {
+            Input::Key(key) => *key,
+            Input::Mouse(mouse) => panic!("a key event, not {mouse:?}"),
+        }
+    }
+
     /// Key and button state that follows the events a fake `send` accepted, as Windows' does.
     #[derive(Default)]
     struct FakeKeyState(std::cell::RefCell<Vec<i32>>);
 
     impl FakeKeyState {
-        fn accept(&self, inputs: &[INPUT]) -> usize {
+        fn accept(&self, inputs: &[Input]) -> usize {
             let mut held = self.0.borrow_mut();
             for input in inputs {
-                // SAFETY: the INPUT values under test are built locally with a matching union tag.
-                let event = unsafe {
-                    if input.r#type == INPUT_KEYBOARD {
-                        let key = input.Anonymous.ki;
+                let event = match input {
+                    Input::Key(key) => {
                         Some((i32::from(key.wVk.0), !key.dwFlags.contains(KEYEVENTF_KEYUP)))
-                    } else {
-                        let flags = input.Anonymous.mi.dwFlags;
-                        if flags.contains(MOUSEEVENTF_LEFTDOWN) {
-                            Some((1, true))
-                        } else if flags.contains(MOUSEEVENTF_LEFTUP) {
-                            Some((1, false))
-                        } else {
-                            None
-                        }
                     }
+                    Input::Mouse(mouse) if mouse.dwFlags.contains(MOUSEEVENTF_LEFTDOWN) => {
+                        Some((1, true))
+                    }
+                    Input::Mouse(mouse) if mouse.dwFlags.contains(MOUSEEVENTF_LEFTUP) => {
+                        Some((1, false))
+                    }
+                    Input::Mouse(_) => None,
                 };
                 match event {
                     Some((code, true)) => held.push(code),
@@ -2411,8 +2301,7 @@ mod progress_tests {
                 }
             },
             |inputs| {
-                // SAFETY: Every INPUT here was built by this module as a keyboard event.
-                sent.push(unsafe { inputs[0].Anonymous.ki.wScan });
+                sent.push(key(&inputs[0]).wScan);
                 Ok(inputs.len())
             },
             |_| Ok(()),
@@ -2484,8 +2373,7 @@ mod progress_tests {
             },
             |inputs| {
                 assert_eq!(inputs.len(), 2, "one keystroke per SendInput call");
-                // SAFETY: Every INPUT here was built by this module as a keyboard event.
-                let key = unsafe { inputs[0].Anonymous.ki };
+                let key = key(&inputs[0]);
                 let unit = if key.wVk.0 == 0 { key.wScan } else { key.wVk.0 };
                 steps.borrow_mut().push(Step::Send(unit));
                 Ok(inputs.len())
@@ -2637,8 +2525,7 @@ mod progress_tests {
             &control,
             || Ok(()),
             |inputs| {
-                // SAFETY: Every INPUT here was built by this module as a keyboard event.
-                sent.push(unsafe { inputs[0].Anonymous.ki.wScan });
+                sent.push(key(&inputs[0]).wScan);
                 Ok(inputs.len())
             },
             |control| {
@@ -2742,8 +2629,7 @@ mod progress_tests {
             &deadline,
             || Ok(()),
             |inputs| {
-                // SAFETY: Every INPUT here was built by this module as a keyboard event.
-                let key = unsafe { inputs[0].Anonymous.ki };
+                let key = key(&inputs[0]);
                 sent.push(if key.wVk.0 == 0 { key.wScan } else { key.wVk.0 });
                 Ok(inputs.len())
             },
@@ -2850,64 +2736,26 @@ mod progress_tests {
         .unwrap();
     }
 
-    /// A window handle carried to the test thread. Only its value is used there.
-    struct WindowValue(windows::Win32::Foundation::HWND);
-    // SAFETY: The handle is a plain value; the receiving thread only passes it to
-    // SendMessageTimeoutW, which accepts handles of windows owned by other threads.
-    unsafe impl Send for WindowValue {}
-
     #[test]
     fn asking_a_real_window_tells_answered_busy_and_gone_apart() {
+        use super::super::sys::testing::{HiddenWindow, answer_messages};
         use std::sync::mpsc;
-        use windows::{
-            Win32::{
-                Foundation::HWND,
-                UI::WindowsAndMessaging::{
-                    CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
-                    PeekMessageW, WINDOW_EX_STYLE, WINDOW_STYLE,
-                },
-            },
-            core::{PCWSTR, w},
-        };
+        use windows::Win32::Foundation::HWND;
         let (window_sender, window_receiver) = mpsc::channel();
         let (step_sender, step_receiver) = mpsc::channel::<()>();
         let owner = thread::spawn(move || {
-            // SAFETY: Creates a message-only window of the system STATIC class, owned by this
-            // thread; no pointers are retained.
-            let window = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("STATIC"),
-                    PCWSTR::null(),
-                    WINDOW_STYLE(0),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(HWND_MESSAGE),
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .expect("message-only window");
-            window_sender.send(WindowValue(window)).unwrap();
+            let window = HiddenWindow::message_only();
+            // Only the handle's number crosses to the other thread.
+            window_sender.send(window.0.0 as usize).unwrap();
             // Busy: retrieves no messages until the test moves on. A test that panicked drops
             // the sender, which ends both phases so the window is still destroyed.
             let _ = step_receiver.recv();
-            let mut message = MSG::default();
             while matches!(step_receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                // SAFETY: `message` is writable; this thread owns the window.
-                while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-                    // SAFETY: `message` was filled by PeekMessageW just above.
-                    unsafe { DispatchMessageW(&raw const message) };
-                }
+                answer_messages();
                 thread::sleep(Duration::from_millis(1));
             }
-            // SAFETY: The window is owned by this thread and destroyed once.
-            unsafe { DestroyWindow(window) }.expect("destroy the window");
         });
-        let window = window_receiver.recv().unwrap().0;
+        let window = HWND(window_receiver.recv().unwrap() as *mut std::ffi::c_void);
         assert_eq!(ask_window(window), Answer::Busy);
         step_sender.send(()).unwrap();
         // A loaded machine may start the pumping thread late, so allow up to 50 slices (5 s).
@@ -2958,12 +2806,12 @@ mod progress_tests {
     /// for; an application that answers without taking keyboard input is not covered.
     #[derive(Default)]
     struct DrainingApp {
-        queue: Vec<INPUT>,
+        queue: Vec<Input>,
         typed: Vec<u16>,
     }
 
     impl DrainingApp {
-        fn receive(&mut self, inputs: &[INPUT]) -> usize {
+        fn receive(&mut self, inputs: &[Input]) -> usize {
             self.queue.extend_from_slice(inputs);
             inputs.len()
         }
@@ -2972,8 +2820,7 @@ mod progress_tests {
             let mut last_packet = 0;
             let mut downs = Vec::new();
             for input in std::mem::take(&mut self.queue) {
-                // SAFETY: Every INPUT here was built by this module as a keyboard event.
-                let key = unsafe { input.Anonymous.ki };
+                let key = key(&input);
                 if key.dwFlags.contains(KEYEVENTF_UNICODE) {
                     last_packet = key.wScan;
                 }
@@ -3014,7 +2861,7 @@ mod progress_tests {
         // The same application given the whole text as one burst, as type_text used to send it,
         // reproduces what Notepad showed: every character becomes the last one.
         let mut burst = DrainingApp::default();
-        let inputs: Vec<INPUT> = utf16("world!")
+        let inputs: Vec<Input> = utf16("world!")
             .into_iter()
             .flat_map(|unit| [unicode_input(unit, false), unicode_input(unit, true)])
             .collect();
@@ -3123,8 +2970,7 @@ mod progress_tests {
                     inputs
                         .iter()
                         .map(|input| {
-                            // SAFETY: Every INPUT here was built by this module as a keyboard event.
-                            let key = unsafe { input.Anonymous.ki };
+                            let key = key(input);
                             (key.wVk.0, key.wScan, key.dwFlags.contains(KEYEVENTF_KEYUP))
                         })
                         .collect(),
@@ -3411,23 +3257,14 @@ mod progress_tests {
         }
     }
 
-    fn event_kinds(inputs: &[INPUT]) -> Vec<&'static str> {
+    fn event_kinds(inputs: &[Input]) -> Vec<&'static str> {
         inputs
             .iter()
-            .map(|input| {
-                if input.r#type == INPUT_MOUSE {
-                    // SAFETY: Every INPUT here was built by this module with a matching tag.
-                    let flags = unsafe { input.Anonymous.mi.dwFlags };
-                    if flags.contains(MOUSEEVENTF_LEFTDOWN) {
-                        "down"
-                    } else {
-                        "up"
-                    }
-                } else {
-                    // SAFETY: As above, for a keyboard event.
-                    let up = unsafe { input.Anonymous.ki.dwFlags }.contains(KEYEVENTF_KEYUP);
-                    if up { "key-up" } else { "key-down" }
-                }
+            .map(|input| match input {
+                Input::Mouse(mouse) if mouse.dwFlags.contains(MOUSEEVENTF_LEFTDOWN) => "down",
+                Input::Mouse(_) => "up",
+                Input::Key(key) if key.dwFlags.contains(KEYEVENTF_KEYUP) => "key-up",
+                Input::Key(_) => "key-down",
             })
             .collect()
     }

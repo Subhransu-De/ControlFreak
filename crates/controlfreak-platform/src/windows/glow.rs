@@ -15,30 +15,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::win32::{
-    ComApartment, last_windows_error, set_per_monitor_dpi_awareness, windows_error,
+use super::sys::{
+    com::{ComApartment, VirtualDesktops},
+    input::pointer,
+    window,
 };
+use super::win32::{last_windows_error, set_per_monitor_dpi_awareness, windows_error};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM},
-        System::{
-            Com::{CLSCTX_ALL, CoCreateInstance},
-            LibraryLoader::GetModuleHandleW,
-            Threading::GetCurrentThreadId,
-        },
-        UI::{
-            Shell::{IVirtualDesktopManager, VirtualDesktopManager},
-            WindowsAndMessaging::{
-                CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                DispatchMessageW, GetCursorPos, GetForegroundWindow, HTTRANSPARENT, HWND_TOPMOST,
-                MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-                PeekMessageW, PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
-                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
-                SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP,
-                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE,
-                WM_SYSCOLORCHANGE, WM_THEMECHANGED, WNDCLASSW, WS_DISABLED, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-            },
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        UI::WindowsAndMessaging::{
+            CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            DispatchMessageW, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
+            MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT,
+            RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
+            WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+            WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WNDCLASSW,
+            WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
     core::{GUID, w},
@@ -115,14 +111,12 @@ impl HelperConfig {
 
 pub(crate) fn run(config: HelperConfig) -> io::Result<()> {
     ensure_dpi_awareness()?;
-    let _com =
+    let com =
         ComApartment::single_threaded().map_err(|error| windows_error("CoInitializeEx", &error))?;
     register_window_class()?;
-    // SAFETY: COM is initialized on this thread and the class/interface IDs are Windows-provided.
-    let manager: IVirtualDesktopManager =
-        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }
-            .map_err(|error| windows_error("CoCreateInstance(VirtualDesktopManager)", &error))?;
-    let mut renderer = Renderer::new(manager)?;
+    let desktops = VirtualDesktops::new(&com)
+        .map_err(|error| windows_error("CoCreateInstance(VirtualDesktopManager)", &error))?;
+    let mut renderer = Renderer::new(desktops)?;
     let (sender, receiver) = mpsc::channel();
     // SAFETY: Takes no arguments and returns this thread's ID.
     spawn_command_reader(sender, unsafe { GetCurrentThreadId() })?;
@@ -408,7 +402,7 @@ fn handle_command(
     generation: u64,
     output: &mut impl Write,
     visual: &mut VisualState,
-    renderer: &mut Renderer,
+    renderer: &mut Renderer<'_>,
 ) -> io::Result<bool> {
     match command {
         ProtocolCommand::Level { sequence, level } => {
@@ -718,8 +712,8 @@ struct Stage {
     risen: f32,
 }
 
-struct Renderer {
-    manager: IVirtualDesktopManager,
+struct Renderer<'com> {
+    desktops: VirtualDesktops<'com>,
     desktop_id: Option<GUID>,
     monitors: Vec<Monitor>,
     borders: Vec<Border>,
@@ -735,10 +729,10 @@ struct Renderer {
     tone: Tone,
 }
 
-impl Renderer {
-    fn new(manager: IVirtualDesktopManager) -> io::Result<Self> {
+impl<'com> Renderer<'com> {
+    fn new(desktops: VirtualDesktops<'com>) -> io::Result<Self> {
         let mut renderer = Self {
-            manager,
+            desktops,
             desktop_id: None,
             monitors: Vec::new(),
             borders: Vec::new(),
@@ -806,26 +800,18 @@ impl Renderer {
     /// between the two calls; none of that may end the helper, which would cancel the agent's
     /// input. The line then stays where it is, as the session tab does.
     fn follow_foreground_desktop(&mut self) {
-        // SAFETY: This has no pointer parameters and returns a Windows-owned handle or null.
-        let foreground = unsafe { GetForegroundWindow() };
+        let foreground = window::foreground();
         let found = if foreground.is_invalid() {
             None
         } else {
-            // SAFETY: The COM manager is initialized and `foreground` is a Windows-owned HWND; a
-            // window that closed in between only makes the call fail.
-            usable_desktop(unsafe { self.manager.GetWindowDesktopId(foreground) })
+            usable_desktop(self.desktops.desktop_of(foreground))
         };
         let DesktopFollow::Move(desktop_id) = desktop_follow(self.desktop_id, found) else {
             return;
         };
         let mut moved = true;
         for window in self.windows() {
-            // SAFETY: Both the COM interface and helper-owned HWND are live for this call.
-            moved &= unsafe {
-                self.manager
-                    .MoveWindowToDesktop(window.hwnd, &raw const desktop_id)
-            }
-            .is_ok();
+            moved &= self.desktops.move_window(window.hwnd, &desktop_id).is_ok();
             // A line that cannot be repositioned is retried with the next poll.
             let _ = window.position(self.visible);
         }
@@ -925,9 +911,7 @@ fn opacity_byte(opacity: f64) -> u8 {
 
 /// The pointer in signed virtual-desktop pixels, or `None` while another desktop has it.
 fn cursor() -> Option<(f32, f32)> {
-    let mut point = POINT::default();
-    // SAFETY: `point` is a writable local for this synchronous call.
-    unsafe { GetCursorPos(&raw mut point) }.ok()?;
+    let point = pointer().ok()?;
     Some((pixels(point.x), pixels(point.y)))
 }
 

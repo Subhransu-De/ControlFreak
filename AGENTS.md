@@ -35,7 +35,7 @@ During MCP serving, reserve stdout for protocol traffic and send diagnostics to 
 
 ## Rust and native resources
 
-Keep Windows API calls in controlfreak-platform. Confine unsafe operations to the smallest practical scope with a nearby SAFETY explanation covering the actual preconditions and lifetime. Do not weaken lint or Hawk policy to conceal a problem.
+Keep Windows API calls in controlfreak-platform. Put new unsafe code in `src/windows/sys`, behind functions that are safe to call with any argument, in the smallest practical scope and with a nearby SAFETY explanation covering the actual preconditions and lifetime. Modules marked `#![forbid(unsafe_code)]` stay that way. Do not weaken lint or Hawk policy to conceal a problem.
 
 Prefer typed errors and existing validation over panics on external input. Keep native handles, helper processes, and operation leases owned through success, cancellation, and failure. Preserve the existing blocking-worker boundary for synchronous platform operations; do not block Tokio workers with Win32/OCR work.
 
