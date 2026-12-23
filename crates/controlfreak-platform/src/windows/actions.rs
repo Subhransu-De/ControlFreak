@@ -1,5 +1,7 @@
 use super::capture::SettleWatch;
+use super::indicator::Doing;
 use super::input::{BUTTON_DWELL, Placement};
+use super::mark::Mark;
 use super::settle::SettlePolicy;
 use super::{
     Backend, Duration, HWND, KeyChordRequest, KeyboardActionResult, KeyboardBackend,
@@ -41,7 +43,7 @@ impl PointerBackend for Backend {
         request: &MouseClickRequest,
         control: &MutationControl,
     ) -> Result<PointerActionResult, PlatformError> {
-        self.click_mouse_at_generation(request, control, None)
+        self.click_mouse_at_generation(request, control, None, (0, 0))
     }
 
     fn drag_mouse_controlled(
@@ -68,6 +70,7 @@ impl PointerBackend for Backend {
         };
         let end = POINT { x: end_x, y: end_y };
         let _guard = self.lock_input(control)?;
+        self.begin(Doing::Dragging);
         let foreground_before = foreground_window_handle();
         ensure_interactive_input_desktop("drag_mouse")?;
         control.check("drag_mouse")?;
@@ -117,6 +120,10 @@ impl PointerBackend for Backend {
         );
         movement?;
         release?;
+        self.mark(Mark::Drag {
+            from: (start.x, start.y),
+            to: (end.x, end.y),
+        });
         let settled = settle(
             "drag_mouse",
             watch,
@@ -173,6 +180,12 @@ impl PointerBackend for Backend {
                 send_scroll(request.delta_x, request.delta_y, control, || {
                     ensure_pointer_target(control, "scroll_mouse", target)
                 })?;
+                // Windows counts a wheel turned away from the user, which moves the view up, as
+                // positive.
+                self.mark(Mark::Scroll {
+                    at: (target.x, target.y),
+                    way: (request.delta_x.signum(), -request.delta_y.signum()),
+                });
                 settle(
                     "scroll_mouse",
                     watch,
@@ -196,10 +209,12 @@ impl KeyboardBackend for Backend {
         validate_observation(&request.observation)?;
         let _guard = self.lock_input(control)?;
         super::target::validate(control, "press_keys", None)?;
+        self.begin(Doing::Typing);
         let watch = settle_watch(control, &request.observation);
         send_key_chord("press_keys", &request.keys, control, || {
             super::target::validate(control, "press_keys", None)
         })?;
+        self.mark(Mark::Press);
         let settled = settle(
             "press_keys",
             watch,
@@ -241,11 +256,17 @@ impl KeyboardBackend for Backend {
 
         let _guard = self.lock_input(control)?;
         super::target::validate(control, "type_text", None)?;
+        self.begin(Doing::Typing);
+        let mut trail = TypingTrail::default();
         let watch = settle_watch(control, &request.observation);
         // The deadline starts here, after the input lock and the first target check, so it
         // bounds the typing itself; the settle wait and screenshot after it have their own limits.
         send_unicode_text(&utf16, timeout, control, || {
-            super::target::validate(control, "type_text", None)
+            super::target::validate(control, "type_text", None)?;
+            if let Some(mark) = trail.step(std::time::Instant::now(), super::input::caret) {
+                self.mark(mark);
+            }
+            Ok(())
         })?;
         let settled = settle(
             "type_text",
@@ -283,6 +304,8 @@ impl Backend {
         request: &MouseClickRequest,
         control: &MutationControl,
         input_generation: Option<u64>,
+        // Half the size of the text that was found and is clicked, for the mark around it.
+        half: (i32, i32),
     ) -> Result<PointerActionResult, PlatformError> {
         validate_click_request(request)?;
         self.perform_pointer_action(
@@ -306,13 +329,22 @@ impl Backend {
                     control,
                     || ensure_pointer_target(control, "click_mouse", target),
                 )?;
-                settle(
+                self.mark(Mark::Click {
+                    at: (target.x, target.y),
+                    half,
+                    presses: request.click_count.into(),
+                });
+                let settled = settle(
                     "click_mouse",
                     watch,
                     &request.observation,
                     POST_INPUT_SETTLE_MS,
                     control,
-                )
+                )?;
+                if settled.outcome == SettleOutcome::Unchanged {
+                    self.mark(Mark::Unchanged);
+                }
+                Ok(settled)
             }),
         )
     }
@@ -334,6 +366,7 @@ impl Backend {
         // Checked here so a refused action reads no settle baseline, and again by the action
         // itself right before the request goes to the helper.
         environment.validate(control)?;
+        self.begin(Doing::Working);
         let watch = settle_watch(control, &request.observation);
         super::uia::act_on_element(request, control, environment, &self.element_refs)?;
         let settled = settle(
@@ -348,6 +381,20 @@ impl Backend {
             .map_err(|error| error.after_input(OPERATION))?;
         observation.settle = Some(settled);
         Ok(ElementActionResult { observation })
+    }
+
+    /// Tells the session tab what the action that now runs does.
+    pub(super) fn begin(&self, doing: Doing) {
+        if let Some(signals) = &self.signals {
+            signals.begin(doing);
+        }
+    }
+
+    /// Has a mark drawn around what an action touched. It never waits and never fails.
+    fn mark(&self, mark: Mark) {
+        if let Some(signals) = &self.signals {
+            signals.mark(mark);
+        }
     }
 
     pub(super) fn lock_input(
@@ -407,6 +454,11 @@ impl Backend {
         )?;
         ensure_interactive_input_desktop(operation)?;
         control.check(operation)?;
+        self.begin(match operation {
+            "click_mouse" => Doing::Clicking,
+            "scroll_mouse" => Doing::Scrolling,
+            _ => Doing::Pointing,
+        });
         let foreground_before = foreground_window_handle();
 
         let start = current_cursor_position()?;
@@ -512,6 +564,52 @@ impl Backend {
         Ok(PointerActionResult {
             position,
             observation,
+        })
+    }
+}
+
+/// Follows the caret while text is typed, for the line drawn under it. It reads where the caret is
+/// a few times a second and keeps places only, never the text. Applications that draw their own
+/// caret report none, and then each step is a plain key press.
+#[derive(Default)]
+struct TypingTrail {
+    /// Where typing on the current line started: its left end and its foot.
+    start: Option<(i32, i32)>,
+    last: Option<std::time::Instant>,
+}
+
+impl TypingTrail {
+    const STEP: Duration = Duration::from_millis(90);
+
+    fn step(
+        &mut self,
+        now: std::time::Instant,
+        caret: impl FnOnce() -> Option<POINT>,
+    ) -> Option<Mark> {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::STEP)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        let Some(caret) = caret() else {
+            return Some(Mark::Press);
+        };
+        let (left, foot) = *self.start.get_or_insert((caret.x, caret.y));
+        if caret.y != foot || caret.x < left {
+            // Another line, or text that scrolled: a new trail starts here.
+            self.start = Some((caret.x, caret.y));
+            return Some(Mark::Press);
+        }
+        Some(if caret.x == left {
+            Mark::Press
+        } else {
+            Mark::Typed {
+                left,
+                right: caret.x,
+                foot,
+            }
         })
     }
 }

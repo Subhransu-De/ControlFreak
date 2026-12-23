@@ -1,6 +1,6 @@
-//! Shared look of the control indicator: the lamp the glow helper draws along the top of every
-//! display, and the tab the server draws hanging from it. Both processes take geometry and colour
-//! from this module, so a lamp segment painted by one lines up with the lamp painted by the other.
+//! Shared look of the control indicator: the pen line the glow helper draws around every display,
+//! and the words the server writes on it. Both processes take geometry and colour from this module
+//! and [`super::pen`], so the piece of line painted by one meets the line painted by the other.
 
 #![allow(unsafe_code)]
 
@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::pen::{self, Canvas, Dab, Inks, LineStyle, Sheet};
 use super::win32::{visit_monitors, windows_error};
 use windows::{
     Foundation::Numerics::Vector2,
@@ -21,20 +22,15 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_RECT_F, D2D_SIZE_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-                    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+                    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
                 },
-                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
-                D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-                D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE,
+                D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE,
                 D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Brush,
-                ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush,
-                ID2D1StrokeStyle,
+                D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory,
+                ID2D1PathGeometry, ID2D1SolidColorBrush,
             },
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -59,81 +55,12 @@ use windows::{
             WindowsAndMessaging::{
                 SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, ULW_ALPHA,
-                UpdateLayeredWindow,
+                UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
             },
         },
     },
-    core::{BOOL, Error as WindowsError, IUnknown, Interface, PCWSTR, w},
+    core::{BOOL, Error as WindowsError, IUnknown, Interface, w},
 };
-
-// ---------------------------------------------------------------------------------------------
-// Geometry shared by both processes
-// ---------------------------------------------------------------------------------------------
-
-/// Lamp thickness in DIPs. High Contrast administrator sessions use a thicker lamp, so the
-/// difference survives a theme that replaces every colour with the system highlight.
-const LAMP_DIP: f32 = 4.0;
-const LAMP_HIGH_CONTRAST_ADMIN_DIP: f32 = 7.0;
-/// When input may still be held the lamp becomes a double rule, so the warning is told apart by
-/// shape as well as colour: in High Contrast, where every lamp is the highlight colour, and for
-/// colour-blind users, for whom amber and the administrator red converge.
-const WARNING_LAMP_DIP: f32 = 8.0;
-/// An opaque line in the surface colour under the lamp keeps turquoise legible on white, where
-/// the lamp alone measures about 1.8:1.
-const KEYLINE_DIP: f32 = 1.0;
-
-/// Physical-pixel lamp geometry. The helper and the server both call [`lamp_geometry`] or
-/// [`warning_geometry`], so a tab's own lamp segment always covers exactly the rows of the
-/// helper's lamp beside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LampGeometry {
-    pub(crate) lamp: i32,
-    keyline: i32,
-    /// Two lit bands with a gap between them, instead of one solid band.
-    double: bool,
-}
-
-impl LampGeometry {
-    pub(crate) const fn height(self) -> i32 {
-        self.lamp + self.keyline
-    }
-
-    /// Whether lamp row `row` (from the top of the display) is lit; unlit lamp rows and the
-    /// keyline below them take the surface colour.
-    pub(crate) const fn lit(self, row: i32) -> bool {
-        if row >= self.lamp {
-            return false;
-        }
-        if !self.double {
-            return true;
-        }
-        // Three eighths lit, a quarter dark, three eighths lit: 3/2/3 at 100%, 6 lit pixels.
-        let band = (3 * self.lamp + 4) / 8;
-        row < band || row >= self.lamp - band
-    }
-}
-
-pub(crate) fn lamp_geometry(dpi: u32, high_contrast: bool, admin: bool) -> LampGeometry {
-    let lamp = if high_contrast && admin {
-        LAMP_HIGH_CONTRAST_ADMIN_DIP
-    } else {
-        LAMP_DIP
-    };
-    LampGeometry {
-        lamp: scale_px(lamp, dpi),
-        keyline: scale_px(KEYLINE_DIP, dpi),
-        double: false,
-    }
-}
-
-/// The lamp while input may still be held, in every palette.
-pub(crate) fn warning_geometry(dpi: u32) -> LampGeometry {
-    LampGeometry {
-        lamp: scale_px(WARNING_LAMP_DIP, dpi),
-        keyline: scale_px(KEYLINE_DIP, dpi),
-        double: true,
-    }
-}
 
 /// Rounds a DIP length to whole physical pixels, never below one pixel.
 fn scale_px(dip: f32, dpi: u32) -> i32 {
@@ -164,7 +91,8 @@ fn count_f(value: u32) -> f32 {
     value as f32
 }
 
-/// One monitor, in signed virtual-desktop pixels, with its effective DPI.
+/// One monitor without its taskbar, in signed virtual-desktop pixels, with its effective DPI. The
+/// line runs around what is left of the display, so it never lies over the taskbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Monitor {
     pub(crate) left: i32,
@@ -181,6 +109,15 @@ impl Monitor {
 
     pub(crate) const fn height(self) -> i32 {
         self.bottom - self.top
+    }
+
+    /// The same area for the pen, counted from its own corner.
+    pub(crate) fn sheet(self) -> Sheet {
+        Sheet {
+            width: to_f(self.width()),
+            height: to_f(self.height()),
+            s: scale(self.dpi),
+        }
     }
 
     /// The width and height a tab may take on this display, keeping clear of each edge.
@@ -274,11 +211,19 @@ fn monitor_info(monitor: HMONITOR) -> io::Result<Monitor> {
     // SAFETY: Both outputs are writable locals that outlive this synchronous call. A failure keeps
     // the 96 DPI default, which changes only the indicator's size, never its position.
     let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) };
+    // The taskbar's strip belongs to the taskbar. A work area Windows cannot name leaves the whole
+    // display, which is still the right place.
+    let work = info.rcWork;
+    let area = if work.right > work.left && work.bottom > work.top {
+        work
+    } else {
+        info.rcMonitor
+    };
     Ok(Monitor {
-        left: info.rcMonitor.left,
-        top: info.rcMonitor.top,
-        right: info.rcMonitor.right,
-        bottom: info.rcMonitor.bottom,
+        left: area.left,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
         dpi: dpi_x.max(96),
     })
 }
@@ -296,19 +241,6 @@ impl Rgb {
         Self(red, green, blue)
     }
 
-    /// `amount` of `self` over `base`; the tab's rim takes its tint from the state colour.
-    fn mix(self, base: Self, amount: f32) -> Self {
-        let channel = |a: u8, b: u8| {
-            let value = f32::from(a) * amount + f32::from(b) * (1.0 - amount);
-            u8::try_from(to_px(value).clamp(0, 255)).unwrap_or(u8::MAX)
-        };
-        Self(
-            channel(self.0, base.0),
-            channel(self.1, base.1),
-            channel(self.2, base.2),
-        )
-    }
-
     fn d2d(self) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
             r: f32::from(self.0) / 255.0,
@@ -319,28 +251,14 @@ impl Rgb {
     }
 }
 
-/// SAE J3134 recommends turquoise marker lamps to show that an automated system is driving.
-pub(crate) const TURQUOISE: Rgb = Rgb(0x38, 0xd6, 0xc4);
-const TURQUOISE_INK: Rgb = Rgb(0x06, 0x30, 0x2b);
-pub(crate) const ADMIN_RED: Rgb = Rgb(0xff, 0x5d, 0x55);
-const ADMIN_INK: Rgb = Rgb(0x3a, 0x0d, 0x0b);
-pub(crate) const AMBER: Rgb = Rgb(0xf5, 0xa5, 0x24);
-const AMBER_INK: Rgb = Rgb(0x3a, 0x25, 0x00);
-const STOP_GREY: Rgb = Rgb(0x8d, 0x91, 0x96);
-const STOP_INK: Rgb = Rgb(0x17, 0x18, 0x1a);
-const NEUTRAL_BADGE: Rgb = Rgb(0x3a, 0x3d, 0x41);
-const NEUTRAL_RIM: Rgb = Rgb(0x6b, 0x6f, 0x74);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Palette {
     pub(crate) high_contrast: bool,
-    pub(crate) surface: Rgb,
+    /// The paper inside boxes and around the words.
+    pub(crate) paper: Rgb,
+    /// The instructions on a card, and the less important ones.
     ink: Rgb,
-    ink2: Rgb,
-    divider: Rgb,
-    key_face: Rgb,
-    key_rim: Rgb,
-    key_lip: Rgb,
+    quiet: Rgb,
     highlight: Rgb,
     highlight_text: Rgb,
 }
@@ -348,15 +266,11 @@ pub(crate) struct Palette {
 impl Palette {
     pub(crate) const STANDARD: Self = Self {
         high_contrast: false,
-        surface: Rgb(0x20, 0x21, 0x23),
-        ink: Rgb(0xf3, 0xf4, 0xf4),
-        ink2: Rgb(0xa3, 0xa7, 0xab),
-        divider: Rgb(0x34, 0x37, 0x3b),
-        key_face: Rgb(0x2a, 0x2c, 0x2f),
-        key_rim: Rgb(0x4a, 0x4d, 0x52),
-        key_lip: Rgb(0x17, 0x18, 0x1b),
-        highlight: TURQUOISE,
-        highlight_text: TURQUOISE_INK,
+        paper: Rgb(0xff, 0xff, 0xff),
+        ink: Rgb(0x1d, 0x20, 0x33),
+        quiet: Rgb(0x4b, 0x50, 0x66),
+        highlight: pen::INK_BLUE,
+        highlight_text: Rgb(0xff, 0xff, 0xff),
     };
 
     /// High Contrast uses only the theme's window, window text, highlight and highlight text
@@ -369,13 +283,9 @@ impl Palette {
     ) -> Self {
         Self {
             high_contrast: true,
-            surface: window,
+            paper: window,
             ink: window_text,
-            ink2: window_text,
-            divider: window_text,
-            key_face: window,
-            key_rim: window_text,
-            key_lip: window,
+            quiet: window_text,
             highlight,
             highlight_text,
         }
@@ -399,22 +309,45 @@ impl Palette {
     }
 }
 
-/// What the lamp signals. The helper picks it from its protocol level and tone; the tab picks it
+/// What the line signals. The helper picks it from its protocol level and tone; the tab picks it
 /// from its own state, through the same mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LampTone {
+pub(crate) enum PenTone {
     Session { admin: bool },
     Warning,
 }
 
-pub(crate) fn lamp_color(tone: LampTone, palette: &Palette) -> Rgb {
+/// The colours of the pen line and its marks.
+pub(crate) fn pen_inks(tone: PenTone, palette: &Palette) -> Inks {
+    let ink = if palette.high_contrast {
+        palette.highlight
+    } else {
+        match tone {
+            PenTone::Session { admin: false } => pen::INK_BLUE,
+            PenTone::Session { admin: true } => pen::INK_RED,
+            PenTone::Warning => pen::INK_AMBER,
+        }
+    };
+    Inks {
+        ink,
+        halo: palette.paper,
+        halo_alpha: if palette.high_contrast {
+            255
+        } else {
+            HALO_ALPHA
+        },
+    }
+}
+
+/// The colour of the words on the line. Amber letters need a deeper ink than an amber line to stay
+/// readable on their pale edge.
+fn word_color(tone: PenTone, palette: &Palette) -> Rgb {
     if palette.high_contrast {
-        return palette.highlight;
+        return palette.ink;
     }
     match tone {
-        LampTone::Session { admin: false } => TURQUOISE,
-        LampTone::Session { admin: true } => ADMIN_RED,
-        LampTone::Warning => AMBER,
+        PenTone::Warning => Rgb(0x8f, 0x4c, 0x00),
+        session @ PenTone::Session { .. } => pen_inks(session, palette).ink,
     }
 }
 
@@ -453,8 +386,8 @@ pub(crate) fn animations_enabled() -> bool {
     result.is_err() || enabled.as_bool()
 }
 
-/// The Windows "Text size" accessibility setting, 1.0 to 2.25. It enlarges the tab's type, not
-/// its lamp or spacing.
+/// The Windows "Text size" accessibility setting, 1.0 to 2.25. It enlarges the words, not the
+/// line.
 pub(crate) fn text_scale() -> f32 {
     let mut value = 100_u32;
     let mut size = u32::try_from(size_of::<u32>()).unwrap_or(4);
@@ -477,7 +410,7 @@ pub(crate) fn text_scale() -> f32 {
     f32::from(u16::try_from(value.clamp(100, 225)).unwrap_or(100)) / 100.0
 }
 
-/// How the Stop button looks: at rest, under the pointer, and while pressed.
+/// How a control looks: at rest, under the pointer, and while pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ButtonState {
     Rest,
@@ -489,27 +422,30 @@ impl ButtonState {
     pub(crate) const ALL: [Self; 3] = [Self::Rest, Self::Hot, Self::Pressed];
 }
 
-/// Fill, rim and label colours of the Stop button. It is a piece of the tab: the tab's surface
-/// and text colours at rest, lighter under the pointer and darker while pressed, with a rim
-/// strong enough (3:1) to mark a control on a dark desktop. High Contrast has two looks, the
-/// window colours and the highlight colours.
-fn button_tones(state: ButtonState, palette: &Palette) -> (Rgb, Rgb, Rgb) {
+/// Fill and label colours of a control. Paper and ink at rest, a tint of the ink under the
+/// pointer, and the two swapped while pressed. High Contrast has two looks, the window colours and
+/// the highlight colours.
+fn button_tones(state: ButtonState, tone: PenTone, palette: &Palette) -> (Rgb, Rgb) {
     if palette.high_contrast {
         return match state {
-            ButtonState::Rest => (palette.surface, palette.ink, palette.ink),
-            ButtonState::Hot | ButtonState::Pressed => {
-                (palette.highlight, palette.ink, palette.highlight_text)
-            }
+            ButtonState::Rest => (palette.paper, palette.ink),
+            ButtonState::Hot | ButtonState::Pressed => (palette.highlight, palette.highlight_text),
         };
     }
+    let ink = word_color(tone, palette);
+    let tint = match tone {
+        PenTone::Session { admin: false } => Rgb(0xdd, 0xe1, 0xff),
+        PenTone::Session { admin: true } => Rgb(0xff, 0xdd, 0xe1),
+        PenTone::Warning => Rgb(0xff, 0xe9, 0xcf),
+    };
     match state {
-        ButtonState::Rest => (palette.surface, NEUTRAL_RIM, palette.ink),
-        ButtonState::Hot => (palette.divider, palette.ink2, palette.ink),
-        ButtonState::Pressed => (palette.key_lip, NEUTRAL_RIM, palette.ink),
+        ButtonState::Rest => (palette.paper, ink),
+        ButtonState::Hot => (tint, ink),
+        ButtonState::Pressed => (ink, palette.paper),
     }
 }
 
-/// The lamp and the tab fade in over the same time, from the same opacity, on the same smoothstep
+/// The line and the words fade in over the same time, from the same opacity, on the same smoothstep
 /// curve, so they arrive together.
 pub(crate) const FADE_IN: Duration = Duration::from_millis(150);
 /// The opacity a fade-in starts from, so its first frame is already visible.
@@ -519,7 +455,7 @@ pub(crate) const FADE_IN_FROM: f32 = 0.18;
 // What the tab says
 // ---------------------------------------------------------------------------------------------
 
-/// How long the two-line tab introduces a new session before settling into one row.
+/// How long the tab introduces a new session before it says what the agent is doing.
 const INTRO: Duration = Duration::from_secs(3);
 /// Waiting shows only after this long without an action, so quick actions never flicker.
 const WAITING_DELAY: Duration = Duration::from_secs(1);
@@ -531,7 +467,7 @@ const HANDBACK: Duration = Duration::from_secs(1);
 /// How long "reading the screen" stays after the last observation, so a quick capture is still
 /// seen.
 pub(crate) const READING: Duration = Duration::from_millis(1_500);
-/// A session that starts this soon after the last one ended skips the two-line introduction, so
+/// A session that starts this soon after the last one ended skips the introduction, so
 /// an agent working through one-shot actions does not keep re-announcing itself.
 const RETURN_GRACE: Duration = Duration::from_mins(1);
 
@@ -622,7 +558,7 @@ impl TabModel {
     pub(crate) fn view(&mut self, now: Instant, input: TabInputs) -> Option<TabView> {
         let admin = input.elevated;
         // The warning never changes its words while someone may be reading them; only a display
-        // too short for the full card shortens it (see `Painter::layout_within`).
+        // too short for the full card shortens it (see `Painter::layout`).
         if input.stop == StopStatus::CleanupFailed {
             self.handback = None;
             self.was_active = input.session_active;
@@ -719,20 +655,11 @@ impl TabModel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Badge {
-    Pointer { filled: bool },
-    Stop,
-    Warning,
-    Check,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Content {
     title: &'static str,
     status: &'static str,
     /// Recovery steps, each its own short paragraph under the status.
     steps: &'static [&'static str],
-    badge: Badge,
     esc: bool,
 }
 
@@ -744,16 +671,16 @@ const RECOVERY_STEPS: [&str; 3] = [
     "Restart your agent app to use ControlFreak again.",
 ];
 
-/// The tab's words as sentences, for screen readers, assuming one row says "Esc to stop" and two
-/// lines say "Press Esc to stop". The window name normally comes from what was actually painted
-/// (see `PaintedTab::spoken`); this is the name for the input-held warning, which always keeps
-/// the full card, even where a short display shows less.
+/// The tab's message as sentences, for screen readers. They hear whole sentences and the same words
+/// throughout a session, where the line shows a few that change with every action. The window name
+/// normally follows what was painted (see `PaintedTab::spoken`); this is the name for the
+/// input-held warning, which always keeps the full card, even where a short display shows less.
 pub(crate) fn spoken(view: TabView) -> String {
     say(&content(view), view.admin, !view.expanded)
 }
 
-/// Joins visible words into sentences: title, what the "Administrator" chip means, status,
-/// steps, then the stop instruction in the form shown.
+/// Joins a message into sentences: title, what the administrator word means, status, steps, then
+/// the stop instruction, in full while a session introduces itself.
 fn say(words: &Content, admin: bool, short_esc: bool) -> String {
     let mut sentences = vec![words.title.to_owned()];
     if admin {
@@ -796,149 +723,145 @@ const STOPPED_STEPS: [&str; 2] = [
     "Press Allow\u{a0}again with a mouse, touch or pen to let ControlFreak act.",
     "Using a screen reader or voice control? Restart your agent app instead.",
 ];
-const CHIP: &str = "Administrator";
+const ADMIN_WORD: &str = "administrator";
 
 fn content(view: TabView) -> Content {
-    let plain = |title, status, badge, esc| Content {
+    let plain = |title, status, esc| Content {
         title,
         status,
         steps: &[],
-        badge,
         esc,
     };
     match view.kind {
-        TabKind::Working => plain(
-            TITLE_ACTIVE,
-            WORKING_STATUS,
-            Badge::Pointer { filled: true },
-            true,
-        ),
+        TabKind::Working => plain(TITLE_ACTIVE, WORKING_STATUS, true),
         // While the agent waits, Esc belongs to the application: the hook passes it through, so
         // the tab does not offer it. The Stop button still works.
-        TabKind::Waiting => plain(
-            TITLE_ACTIVE,
-            WAITING_STATUS,
-            Badge::Pointer { filled: false },
-            false,
-        ),
+        TabKind::Waiting => plain(TITLE_ACTIVE, WAITING_STATUS, false),
         TabKind::Stopping => plain(
             "Stopping desktop control",
             "ControlFreak is releasing held keys and mouse buttons",
-            Badge::Stop,
             false,
         ),
-        // Shorter forms for short displays are cut from this card in `Painter::layout_within`.
+        // Shorter forms for short displays are cut from this card in `Painter::layout`.
         TabKind::InputHeld => Content {
             title: HELD_TITLE,
             status: "ControlFreak stopped but could not confirm it released everything.",
             steps: &RECOVERY_STEPS,
-            badge: Badge::Warning,
             esc: false,
         },
         TabKind::HandedBack { after_stop: false } => plain(
             "This PC is yours again",
             "ControlFreak released the keyboard and mouse",
-            Badge::Check,
             false,
         ),
         TabKind::HandedBack { after_stop: true } => plain(
             "This PC is yours again",
             "Restart your agent app to use ControlFreak",
-            Badge::Check,
             false,
         ),
         TabKind::Stopped => Content {
             title: STOPPED_TITLE,
             status: "",
             steps: &STOPPED_STEPS,
-            badge: Badge::Stop,
             esc: false,
         },
         // No session, so no Esc: reading never swallows a key.
-        TabKind::Reading => plain(
-            READING_TITLE,
-            READING_STATUS,
-            Badge::Pointer { filled: false },
-            false,
-        ),
+        TabKind::Reading => plain(READING_TITLE, READING_STATUS, false),
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Tones {
-    lamp: Option<Rgb>,
-    badge: Rgb,
-    badge_ink: Rgb,
-    rim: Rgb,
+/// What the agent is doing, as far as the backend says, for the words on the line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Doing {
+    #[default]
+    Working,
+    Clicking,
+    Typing,
+    Scrolling,
+    Dragging,
+    Pointing,
 }
 
-fn tones(view: TabView, palette: &Palette) -> Tones {
-    let session = LampTone::Session { admin: view.admin };
-    let (lamp, badge, badge_ink, rim) = match view.kind {
-        TabKind::Working | TabKind::Waiting => {
-            let (color, ink, rim_amount) = if view.admin {
-                (ADMIN_RED, ADMIN_INK, 0.55)
-            } else {
-                (TURQUOISE, TURQUOISE_INK, 0.40)
-            };
-            (
-                Some(lamp_color(session, palette)),
-                color,
-                ink,
-                color.mix(palette.surface, rim_amount),
-            )
+impl Doing {
+    const ALL: [Self; 6] = [
+        Self::Working,
+        Self::Clicking,
+        Self::Typing,
+        Self::Scrolling,
+        Self::Dragging,
+        Self::Pointing,
+    ];
+
+    pub(crate) fn from_code(code: u8) -> Self {
+        Self::ALL
+            .get(usize::from(code))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    const fn words(self) -> &'static str {
+        match self {
+            Self::Working => "agent is working",
+            Self::Clicking => "agent is clicking",
+            Self::Typing => "agent is typing",
+            Self::Scrolling => "agent is scrolling",
+            Self::Dragging => "agent is dragging",
+            Self::Pointing => "agent is pointing",
         }
-        // Stopping keeps the session's lamp: input may still be moving while keys are released.
-        // Its bare stop square is drawn in the text colour, so it never reads as disabled.
-        TabKind::Stopping => (
-            Some(lamp_color(session, palette)),
-            palette.ink,
-            STOP_INK,
-            STOP_GREY.mix(palette.surface, 0.40),
-        ),
-        TabKind::InputHeld => (
-            Some(lamp_color(LampTone::Warning, palette)),
-            AMBER,
-            AMBER_INK,
-            AMBER.mix(palette.surface, 0.40),
-        ),
-        // Nothing owns the PC any more, so no lamp; the stop square stays.
-        TabKind::Stopped => (
-            None,
-            palette.ink,
-            STOP_INK,
-            STOP_GREY.mix(palette.surface, 0.40),
-        ),
-        // Neither owns the PC: no lamp, and the neutral grey says nothing is being controlled.
-        TabKind::HandedBack { .. } => (
-            None,
-            NEUTRAL_BADGE,
-            palette.ink,
-            NEUTRAL_RIM.mix(palette.surface, 0.40),
-        ),
-        // Reading draws its badge as an outline in the badge colour. The tile grey of the
-        // handback is 1.5:1 on the surface, too faint for a line, so it takes the quiet text
-        // colour instead.
-        TabKind::Reading => (
-            None,
-            palette.ink2,
-            palette.ink,
-            NEUTRAL_RIM.mix(palette.surface, 0.40),
-        ),
-    };
-    if palette.high_contrast {
-        return Tones {
-            lamp: lamp.map(|_| palette.highlight),
-            badge: palette.highlight,
-            badge_ink: palette.highlight_text,
-            rim: palette.ink,
-        };
     }
-    Tones {
-        lamp,
-        badge,
-        badge_ink,
-        rim,
+}
+
+/// The few words written on the line. The whole message is in [`content`], for the window name.
+const fn line_words(view: TabView, doing: Doing) -> &'static str {
+    match view.kind {
+        TabKind::Working if view.expanded => "an agent is using this PC",
+        TabKind::Working => doing.words(),
+        TabKind::Waiting => "agent is waiting",
+        TabKind::Stopping => "stopping, letting go of every key",
+        TabKind::InputHeld => "a key or mouse button may be stuck",
+        TabKind::HandedBack { after_stop: false } => "all yours again",
+        TabKind::HandedBack { after_stop: true } => "agent stopped, restart your agent app",
+        TabKind::Stopped => "you stopped the agent",
+        TabKind::Reading => "agent is reading the screen",
+    }
+}
+
+/// What the control beside the words says. `esc` is whether Esc stops the agent right now.
+const fn control_label(kind: TabKind, esc: bool) -> Option<&'static str> {
+    match kind {
+        TabKind::Working if esc => Some("esc to stop"),
+        TabKind::Working | TabKind::Waiting => Some("stop"),
+        TabKind::Stopped => Some("allow again"),
+        _ => None,
+    }
+}
+
+const fn pen_tone(view: TabView) -> PenTone {
+    match view.kind {
+        TabKind::InputHeld => PenTone::Warning,
+        _ => PenTone::Session { admin: view.admin },
+    }
+}
+
+/// How the line beside the words is drawn, or `None` for a message without a line: nothing owns
+/// the PC any more, or something only reads the screen.
+const fn line_style(view: TabView, palette: &Palette) -> Option<LineStyle> {
+    match view.kind {
+        TabKind::Working | TabKind::Waiting | TabKind::Stopping => {
+            Some(session_style(view.admin, palette))
+        }
+        TabKind::InputHeld => Some(LineStyle::Double),
+        TabKind::HandedBack { .. } | TabKind::Stopped | TabKind::Reading => None,
+    }
+}
+
+/// How the line of a session is drawn. The glow helper asks the same question.
+pub(crate) const fn session_style(admin: bool, palette: &Palette) -> LineStyle {
+    if admin && palette.high_contrast {
+        LineStyle::Bold
+    } else {
+        LineStyle::Plain
     }
 }
 
@@ -953,7 +876,7 @@ pub(crate) struct DibSurface {
     previous: HGDIOBJ,
     bits: NonNull<u32>,
     pub(crate) width: usize,
-    height: usize,
+    pub(crate) height: usize,
 }
 
 impl DibSurface {
@@ -1038,6 +961,17 @@ impl DibSurface {
 
     /// Presents the surface at `origin`, with `alpha` applied to the whole window for fades.
     pub(crate) fn present(&self, hwnd: HWND, origin: POINT, alpha: u8) -> io::Result<()> {
+        self.present_part(hwnd, origin, alpha, None)
+    }
+
+    /// Presents the surface, of which only `dirty` changed since the last time.
+    pub(crate) fn present_part(
+        &self,
+        hwnd: HWND,
+        origin: POINT,
+        alpha: u8,
+        dirty: Option<RECT>,
+    ) -> io::Result<()> {
         let size = SIZE {
             cx: i32::try_from(self.width).unwrap_or(i32::MAX),
             cy: i32::try_from(self.height).unwrap_or(i32::MAX),
@@ -1049,22 +983,22 @@ impl DibSurface {
             SourceConstantAlpha: alpha,
             AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
         };
+        let update = UPDATELAYEREDWINDOWINFO {
+            cbSize: u32::try_from(size_of::<UPDATELAYEREDWINDOWINFO>()).unwrap_or(0),
+            pptDst: &raw const origin,
+            psize: &raw const size,
+            hdcSrc: self.dc,
+            pptSrc: &raw const source,
+            pblend: &raw const blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: dirty.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            ..Default::default()
+        };
         // SAFETY: The caller owns `hwnd`; this surface owns the memory DC and selected DIB, and all
         // parameter structures are locals. The synchronous call retains none of their pointers.
-        unsafe {
-            UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&raw const origin),
-                Some(&raw const size),
-                Some(self.dc),
-                Some(&raw const source),
-                COLORREF(0),
-                Some(&raw const blend),
-                ULW_ALPHA,
-            )
-        }
-        .map_err(|error| windows_error("UpdateLayeredWindow", &error))
+        unsafe { UpdateLayeredWindowIndirect(hwnd, &raw const update) }
+            .ok()
+            .map_err(|error| windows_error("UpdateLayeredWindowIndirect", &error))
     }
 
     /// Straight-alpha RGBA rows, for synthetic renders saved as PNG.
@@ -1102,42 +1036,98 @@ impl Drop for DibSurface {
 // Painter
 // ---------------------------------------------------------------------------------------------
 
-// Inter 4.1 (SIL Open Font License 1.1, see THIRD-PARTY-NOTICES.md), subset to Latin-1 and common
-// punctuation so copy edits do not need a new subset.
+// Inter 4.1 and Shantell Sans 1.011 (both SIL Open Font License 1.1, see THIRD-PARTY-NOTICES.md),
+// subset to Latin-1 and common punctuation so copy edits do not need a new subset.
 static INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 static INTER_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
-static INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
+static SHANTELL_BOLD: &[u8] = include_bytes!("../../assets/fonts/ShantellSans-Bold.ttf");
 
-const REGULAR: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT(400);
-const MEDIUM: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT(500);
-const SEMIBOLD: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT(600);
-/// Inter's cap height, used to centre the "Esc" keycap on the letters beside it.
-const CAP_HEIGHT: f32 = 0.727;
+/// The words on the line, in DIPs.
+const HAND_SIZE: f32 = 15.0;
+const BODY_SIZE: f32 = 14.0;
 /// The recovery steps wrap at this width, in DIPs: wide enough that each step is one line at
 /// normal text size, narrow enough to read as a short list.
 const DETAIL_WIDTH: f32 = 480.0;
+/// Height of a control and of the box drawn inside it. The rest is room for the box's edge.
+const CONTROL_HEIGHT: f32 = 32.0;
+const CONTROL_INSET: f32 = 3.0;
+/// The words keep this far from the line on each side, and the line's thin end this much more.
+const WORDS_CLEAR: f32 = 13.0;
+const PEN_LIFT: f32 = 20.0;
+/// The part of the top side the words get. It fits the longest ones, so the line does not have to
+/// move when they change.
+const GAP: f32 = 600.0;
+/// How opaque the paper of a box is, so a control still shows that it lies over the desktop.
+const PAPER_ALPHA: f32 = 0.95;
+const HALO_ALPHA: u8 = 204;
+
+/// The typefaces of the tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    /// The hand that writes on the line.
+    Hand,
+    Regular,
+    Medium,
+}
 
 /// Draws tabs with Direct2D and DirectWrite on the thread that created it.
 pub(crate) struct Painter {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     fonts: IDWriteFontCollection,
-    family: PCWSTR,
+    /// Whether the bundled fonts loaded; otherwise Segoe UI stands in for both.
+    bundled: bool,
     /// Replaced when Direct2D loses it, as after a display driver reset (see `Painter::draw`).
     target: RefCell<ID2D1DCRenderTarget>,
-    /// Whether tabs may say "Press Esc to stop". Cleared while no keyboard hook is confirmed
+    /// Whether tabs may say "esc to stop". Cleared while no keyboard hook is confirmed
     /// installed, so the tab never promises a stop key nothing is listening for.
     esc_hint: Cell<bool>,
+    /// What the agent is doing right now, which a working tab says.
+    doing: Cell<Doing>,
 }
 
-/// A painted tab: lamp segment, shoulders, body and shadow, in physical pixels.
+/// A painted tab: the words on the line, the line beside them, and a card with instructions when
+/// the message has any. In physical pixels.
 pub(crate) struct PaintedTab {
     pub(crate) surface: DibSurface,
     pub(crate) width: i32,
-    /// Where the tab body ends, from the top of the bitmap; a control hangs from here.
-    pub(crate) body_bottom: i32,
+    /// The place kept free for the control that goes with the message, and how it looks.
+    pub(crate) control: Option<Control>,
     /// The painted words as sentences, for the window name.
     pub(crate) spoken: String,
+}
+
+/// A control beside the words: Stop, or Allow again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Control {
+    /// Its corner in the painted tab.
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) look: ControlLook,
+}
+
+/// Everything the faces of a control depend on, apart from the palette and the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ControlLook {
+    pub(crate) label: &'static str,
+    pub(crate) admin: bool,
+    pub(crate) dpi: u32,
+    pub(crate) text_scale: f32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+}
+
+/// The columns of a display's top side, from its left edge, that the tab draws: the words and the
+/// line beside them. The glow helper leaves them clear. A display too narrow for the words and
+/// a stretch of line on each side gives the tab all of it.
+pub(crate) fn words_gap(width: i32, dpi: u32, text_scale: f32) -> (i32, i32) {
+    let s = scale(dpi);
+    let gap = to_px(GAP * s * text_scale.clamp(1.0, 2.25));
+    if width - gap < to_px(2.0 * (pen::REACH + 40.0) * s) {
+        return (0, width);
+    }
+    let left = (width - gap) / 2;
+    (left, left + gap)
 }
 
 struct Text {
@@ -1166,50 +1156,34 @@ impl Text {
 /// A rectangle in physical pixels: left, top, right, bottom.
 type Rect = (f32, f32, f32, f32);
 
-/// A text and where it goes: `y` is the top of its first line box and `baseline` the distance
-/// from there to its first baseline.
+/// A text and where it goes: `y` is the top of its first line box.
 struct Placed {
     text: Text,
     x: f32,
     y: f32,
-    baseline: f32,
     color: Rgb,
-}
-
-struct EscLayout {
-    press: (Text, f32, f32),
-    key: Rect,
-    key_text: (Text, f32, f32),
-    to_stop: (Text, f32, f32),
 }
 
 /// Everything measured before drawing, in physical pixels of the painted bitmap.
 struct Layout {
     palette: Palette,
-    tones: Tones,
-    badge_kind: Badge,
+    pen: PenTone,
     /// The painted words as sentences, the window name screen readers read.
     spoken: String,
     width: i32,
     height: i32,
-    lamp: Option<LampGeometry>,
-    /// Whether the lamp rows are painted. During a fade they are left clear, so the tab's copy
-    /// of the lamp never doubles the helper's lamp while both are partly transparent.
-    with_lamp: bool,
-    /// Tab body, excluding the shoulders and the shadow margin. It starts under the lamp and its
-    /// keyline, where the shoulders flare out, so the tab has the same outline with and without
-    /// a lamp.
-    body: Rect,
-    shoulder: f32,
-    radius: f32,
-    rim_width: f32,
     s: f32,
-    badge: (f32, f32),
-    badge_size: f32,
-    chip: Option<(Rect, Placed)>,
+    /// Left and right end of everything on the line, control included.
+    row: (f32, f32),
+    row_bottom: f32,
+    /// How the line beside the words is drawn, while there is one.
+    line: Option<LineStyle>,
+    words: Vec<Placed>,
+    /// The line under "administrator": its ends and its height.
+    underline: Option<(f32, f32, f32)>,
+    control: Option<Control>,
+    card: Option<Rect>,
     texts: Vec<Placed>,
-    divider: Option<Rect>,
-    esc: Option<EscLayout>,
 }
 
 impl Painter {
@@ -1225,18 +1199,19 @@ impl Painter {
         let dwrite: IDWriteFactory = dwrite5
             .cast()
             .map_err(|error| windows_error("IDWriteFactory", &error))?;
-        let (fonts, family) = match load_inter(&dwrite5) {
-            Ok(fonts) => (fonts, w!("Inter")),
-            Err(_) => (system_fonts(&dwrite)?, w!("Segoe UI")),
+        let (fonts, bundled) = match load_fonts(&dwrite5) {
+            Ok(fonts) => (fonts, true),
+            Err(_) => (system_fonts(&dwrite)?, false),
         };
         let target = RefCell::new(create_target(&d2d)?);
         Ok(Self {
             d2d,
             dwrite,
             fonts,
-            family,
+            bundled,
             target,
             esc_hint: Cell::new(true),
+            doing: Cell::new(Doing::Working),
         })
     }
 
@@ -1250,133 +1225,72 @@ impl Painter {
         self.esc_hint.get()
     }
 
-    /// Whether the bundled Inter loaded; otherwise Segoe UI stands in.
-    #[cfg(test)]
-    fn uses_inter(&self) -> bool {
-        // SAFETY: PCWSTR constants from `w!` are static, NUL-terminated UTF-16.
-        unsafe { self.family.to_string() }.is_ok_and(|family| family == "Inter")
+    /// Sets what a working tab says the agent is doing; returns `true` when that changes.
+    pub(crate) fn set_doing(&self, doing: Doing) -> bool {
+        self.doing.replace(doing) != doing
     }
 
-    /// Paints `view` for a display of `dpi` whose usable width is `max_width` physical pixels.
-    #[cfg(test)]
+    /// Paints `view` for the display `monitor`.
     pub(crate) fn paint(
         &self,
         view: TabView,
         palette: &Palette,
-        dpi: u32,
-        max_width: i32,
+        monitor: Monitor,
         text_scale: f32,
     ) -> io::Result<PaintedTab> {
-        self.paint_with_lamp(view, palette, dpi, (max_width, i32::MAX), text_scale, true)
-    }
-
-    /// Paints `view` within `(max_width, max_height)` physical pixels of a display, optionally
-    /// leaving the lamp rows clear for a fade.
-    pub(crate) fn paint_with_lamp(
-        &self,
-        view: TabView,
-        palette: &Palette,
-        dpi: u32,
-        (max_width, max_height): (i32, i32),
-        text_scale: f32,
-        with_lamp: bool,
-    ) -> io::Result<PaintedTab> {
-        let mut layout =
-            self.layout_within(view, palette, dpi, max_width, max_height, text_scale)?;
-        layout.with_lamp = with_lamp;
+        let layout = self.layout(view, palette, monitor, text_scale)?;
         let mut surface = DibSurface::create(layout.width, layout.height)?;
-        self.draw(&mut surface, &|| self.draw_tab_below_lamp(&layout))?;
-        // The body is a few pixels inside the bitmap, so rounding up cannot leave it.
-        #[allow(clippy::cast_possible_truncation)]
-        let body_bottom = layout.body.3.ceil() as i32;
+        self.draw(&mut surface, &|| self.draw_tab(&layout))?;
+        Self::draw_pen(&mut surface, &layout, monitor, text_scale);
         Ok(PaintedTab {
             surface,
             width: layout.width,
-            body_bottom,
+            control: layout.control,
             spoken: layout.spoken,
         })
     }
 
-    /// Paints the Stop button as `width` by `height` physical pixels: the tab's surface, corner
-    /// radius, rim and type, with `label` centred on it.
+    /// Paints one face of a control: a box drawn with the pen, with its label centred in it.
     pub(crate) fn paint_button(
         &self,
-        label: &str,
+        look: ControlLook,
         state: ButtonState,
         palette: &Palette,
-        dpi: u32,
-        text_scale: f32,
-        (width, height): (i32, i32),
     ) -> io::Result<DibSurface> {
-        let s = scale(dpi);
-        let size = 14.0 * s * text_scale.clamp(1.0, 2.25);
-        let text = self.text(label, SEMIBOLD, size, None)?;
-        let (fill, rim, ink) = button_tones(state, palette);
-        let rim_width = if palette.high_contrast {
-            (2.0 * s).round().max(2.0)
-        } else {
-            s.round().max(1.0)
-        };
-        let (x, baseline) = label_placement((to_f(width), to_f(height)), text.width, size);
-        let face = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: to_f(width),
-                bottom: to_f(height),
-            },
-            radiusX: (8.0 * s).round(),
-            radiusY: (8.0 * s).round(),
-        };
-        // Like the tab's rim, the stroke is the outermost pixels of the face.
-        let edge = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: rim_width / 2.0,
-                top: rim_width / 2.0,
-                right: to_f(width) - rim_width / 2.0,
-                bottom: to_f(height) - rim_width / 2.0,
-            },
-            radiusX: face.radiusX - rim_width / 2.0,
-            radiusY: face.radiusY - rim_width / 2.0,
-        };
-        let mut surface = DibSurface::create(width, height)?;
+        let s = scale(look.dpi);
+        let tone = PenTone::Session { admin: look.admin };
+        let size = HAND_SIZE * s * look.text_scale;
+        let text = self.text(look.label, Face::Hand, size, None)?;
+        let (fill, ink) = button_tones(state, tone, palette);
+        let inset = CONTROL_INSET * s;
+        let (width, height) = (to_f(look.width), to_f(look.height));
+        let outline = pen::box_outline((inset, inset, width - inset, height - inset), s);
+        let x = ((width - text.width) / 2.0).round();
+        let y = hand_baseline(height / 2.0, size) - text.baseline;
+        let mut surface = DibSurface::create(look.width, look.height)?;
         self.draw(&mut surface, &|| {
-            let fill = self.brush(fill)?;
-            let rim = self.brush(rim)?;
-            // SAFETY: The rectangles are locals and the brushes are live.
-            unsafe {
-                let target = self.target.borrow();
-                target.FillRoundedRectangle(&raw const face, &fill);
-                target.DrawRoundedRectangle(
-                    &raw const edge,
-                    &rim,
-                    rim_width,
-                    None::<&ID2D1StrokeStyle>,
-                );
-            }
-            self.draw_at(&text, x, baseline - text.baseline, ink)
+            self.fill_outline(&outline, fill, palette)?;
+            self.draw_at(&text, x, y, ink)
         })?;
+        let mut canvas = Canvas::new(0, 0, surface.width, surface.height);
+        canvas.stroke(&box_edge(&outline, s), s);
+        let stride = surface.width;
+        canvas.blend(pen_inks(tone, palette), surface.pixels(), stride, (0, 0));
         Ok(surface)
     }
 
-    /// Wraps `text` within `wrap` and then evens out its lines, so no heading or paragraph ends
-    /// with a single word on its own line.
-    fn balanced(
-        &self,
-        text: &str,
-        weight: DWRITE_FONT_WEIGHT,
-        size: f32,
-        wrap: f32,
-    ) -> io::Result<Text> {
-        let wrapped = self.text(text, weight, size, Some(wrap))?;
+    /// Wraps `text` within `wrap` and then evens out its lines, so no paragraph ends with a single
+    /// word on its own line.
+    fn balanced(&self, text: &str, face: Face, size: f32, wrap: f32) -> io::Result<Text> {
+        let wrapped = self.text(text, face, size, Some(wrap))?;
         if wrapped.lines < 2 {
             return Ok(wrapped);
         }
-        let natural = self.text(text, weight, size, None)?.width;
+        let natural = self.text(text, face, size, None)?.width;
         // Start from an even split and widen by about a word until no extra line appears.
         let mut width = (natural / count_f(wrapped.lines)).ceil();
         while width < wrap {
-            let attempt = self.text(text, weight, size, Some(width))?;
+            let attempt = self.text(text, face, size, Some(width))?;
             if attempt.lines <= wrapped.lines {
                 return Ok(attempt);
             }
@@ -1385,18 +1299,22 @@ impl Painter {
         Ok(wrapped)
     }
 
-    fn text(
-        &self,
-        text: &str,
-        weight: DWRITE_FONT_WEIGHT,
-        size: f32,
-        wrap_width: Option<f32>,
-    ) -> io::Result<Text> {
+    fn text(&self, text: &str, face: Face, size: f32, wrap_width: Option<f32>) -> io::Result<Text> {
+        let family = match (self.bundled, face) {
+            (false, _) => w!("Segoe UI"),
+            (true, Face::Hand) => w!("Shantell Sans"),
+            (true, Face::Regular | Face::Medium) => w!("Inter"),
+        };
+        let weight = DWRITE_FONT_WEIGHT(match face {
+            Face::Hand => 700,
+            Face::Regular => 400,
+            Face::Medium => 500,
+        });
         // SAFETY: The family name and locale are static NUL-terminated strings and the font
         // collection is a live COM object; DirectWrite copies what it keeps.
         let format = unsafe {
             self.dwrite.CreateTextFormat(
-                self.family,
+                family,
                 &self.fonts,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -1444,32 +1362,16 @@ impl Painter {
         })
     }
 
-    /// Lays out `view` without a height limit.
-    #[cfg(test)]
+    /// Lays out `view`, making it smaller only as far as the display needs. The input-held warning
+    /// first gives up its explanation, then its last step, keeping the remedy and its escalation;
+    /// only then does the type step down from the Windows text size, never below 100%.
     fn layout(
         &self,
         view: TabView,
         palette: &Palette,
-        dpi: u32,
-        max_width: i32,
+        monitor: Monitor,
         text_scale: f32,
     ) -> io::Result<Layout> {
-        self.layout_within(view, palette, dpi, max_width, i32::MAX, text_scale)
-    }
-
-    fn layout_within(
-        &self,
-        view: TabView,
-        palette: &Palette,
-        dpi: u32,
-        max_width: i32,
-        max_height: i32,
-        text_scale: f32,
-    ) -> io::Result<Layout> {
-        // At each type size the input-held warning first gives up its explanation, then its last
-        // step, keeping the remedy and its escalation; only then does the type step down from the
-        // Windows text size, never below 100%. A single step is the last resort. Every other
-        // state has one form.
         let mut full = content(view);
         full.esc &= self.esc_hint.get();
         let short = Content { status: "", ..full };
@@ -1485,12 +1387,14 @@ impl Painter {
         } else {
             &[full]
         };
+        let (_, max_height) = monitor.tab_space();
+        let gap = words_gap(monitor.width(), monitor.dpi, text_scale);
+        let place = |words, scale| self.layout_words(view, words, palette, monitor, gap, scale);
         let mut scale = text_scale.clamp(1.0, 2.25);
         loop {
             for words in forms {
-                let layout =
-                    self.layout_words(view, *words, palette, dpi, (max_width, max_height), scale)?;
-                if layout.width <= max_width && layout.height <= max_height {
+                let layout = place(*words, scale)?;
+                if layout.height <= max_height {
                     return Ok(layout);
                 }
             }
@@ -1503,488 +1407,271 @@ impl Painter {
                 } else {
                     full
                 };
-                return self.layout_words(view, last, palette, dpi, (max_width, max_height), 1.0);
+                return place(last, scale);
             }
             scale = (scale - 0.25).max(1.0);
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Measures everything on the line with letters `t` pixels per design unit.
+    fn row(&self, view: TabView, esc: bool, dpi: u32, t: f32) -> io::Result<Row> {
+        let s = scale(dpi);
+        let hand = |words| self.text(words, Face::Hand, HAND_SIZE * t, None);
+        let control_width = |text: &Text| (text.width + 20.0 * t + 2.0 * CONTROL_INSET * s).ceil();
+        let title = hand(line_words(view, self.doing.get()))?;
+        let admin = if view.admin {
+            Some(hand(ADMIN_WORD)?)
+        } else {
+            None
+        };
+        let control = match control_label(view.kind, esc) {
+            Some(label) => Some(ControlLook {
+                label,
+                admin: view.admin,
+                dpi,
+                text_scale: t / s,
+                width: to_px(control_width(&hand(label)?)),
+                height: to_px(CONTROL_HEIGHT * t),
+            }),
+            None => None,
+        };
+        let space = 14.0 * t;
+        let between = admin.as_ref().map_or(0.0, |text| space + text.width);
+        let after = |width: f32| between + space + width;
+        let width = title.width
+            + control
+                .as_ref()
+                .map_or(between, |control| after(to_f(control.width)));
+        // The Stop button keeps its place while the words of a session change, so it never moves
+        // away from a pointer on its way to it: "agent is working" is centred with it, and other
+        // words reach further or less far to the left.
+        let from_middle = if matches!(view.kind, TabKind::Working | TabKind::Waiting) {
+            let usual = hand(Doing::Working.words())?.width;
+            let whole = usual + after(control_width(&hand("esc to stop")?));
+            usual - whole / 2.0 - title.width
+        } else {
+            -width / 2.0
+        };
+        Ok(Row {
+            title,
+            admin,
+            control,
+            space,
+            width,
+            from_middle,
+            t,
+        })
+    }
+
+    /// The instructions of a message that has any, wrapped to `wrap` pixels.
+    fn paragraphs(
+        &self,
+        words: Content,
+        palette: &Palette,
+        t: f32,
+        wrap: f32,
+    ) -> io::Result<Vec<(Text, Rgb)>> {
+        if words.steps.is_empty() {
+            return Ok(Vec::new());
+        }
+        Some(words.status)
+            .filter(|status| !status.is_empty())
+            .into_iter()
+            .map(|status| (status, Face::Regular, palette.ink))
+            .chain(words.steps.iter().enumerate().map(|(index, step)| {
+                // The first step is the action, so it is the one set heavier.
+                if index == 0 {
+                    (*step, Face::Medium, palette.ink)
+                } else {
+                    (*step, Face::Regular, palette.quiet)
+                }
+            }))
+            .map(|(text, face, color)| {
+                self.balanced(text, face, BODY_SIZE * t, wrap)
+                    .map(|text| (text, color))
+            })
+            .collect()
+    }
+
     fn layout_words(
         &self,
         view: TabView,
         words: Content,
         palette: &Palette,
-        dpi: u32,
-        (max_width, max_height): (i32, i32),
+        monitor: Monitor,
+        (gap_left, gap_right): (i32, i32),
         text_scale: f32,
     ) -> io::Result<Layout> {
-        let s = scale(dpi);
-        let text_scale = text_scale.clamp(1.0, 2.25);
+        let s = scale(monitor.dpi);
         let t = s * text_scale;
-        let dip = |value: f32| value * s;
-        let tones = tones(view, palette);
-        let lamp = tones.lamp.map(|_| {
-            if view.kind == TabKind::InputHeld {
-                warning_geometry(dpi)
-            } else {
-                lamp_geometry(dpi, palette.high_contrast, view.admin)
-            }
-        });
-        let lamp_height = lamp.map_or(0.0, |lamp| to_f(lamp.height()));
-        // The input-held warning is never one row.
-        let compact = !view.expanded && view.kind != TabKind::InputHeld;
-        // One row is 34 DIP below the lamp: 6 + a 22 DIP keycap + 6.
-        let (pad_top, pad_bottom) = if compact {
-            (dip(6.0), dip(6.0))
+        let tone = pen_tone(view);
+        let margin = 4.0 * s;
+        let (max_width, _) = monitor.tab_space();
+        let line = line_style(view, palette);
+        let gap = if line.is_some() {
+            gap_right - gap_left
         } else {
-            (dip(9.0), dip(11.0))
+            0
         };
-        let pad_x = dip(16.0);
-        let shoulder = dip(8.0).round();
-        let radius = dip(8.0).round();
-        let margin = if palette.high_contrast {
-            dip(2.0).round()
+        // The words leave the line room to run up to them. A display that gives its whole top side
+        // to the tab has no line there.
+        let room = if line.is_some() && gap < monitor.width() {
+            to_f(gap) - 2.0 * (WORDS_CLEAR + PEN_LIFT) * s
         } else {
-            dip(12.0).round()
+            to_f(max_width) - 2.0 * margin
         };
-        // The badge grows with Windows text size, up to half again, so it stays in proportion
-        // with the title without crowding the row.
-        let badge_size = (18.0 * s * text_scale.min(1.5)).round();
-        let text_left = pad_x + badge_size + dip(11.0);
-        let title_line = (22.0 * t).round();
-        let body_line = (20.0 * t).round();
-        let rule = s.round().max(1.0);
-        let gap = dip(7.0);
-        let max_body = to_f(max_width) - 2.0 * (shoulder + margin);
+        let mut row = self.row(view, words.esc, monitor.dpi, t)?;
+        if row.reach() * 2.0 > room {
+            // Shorter words would say less, so the same words are written smaller.
+            let smaller = t * room / (row.reach() * 2.0) * 0.96;
+            row = self.row(view, words.esc, monitor.dpi, smaller)?;
+        }
 
-        // Measure everything on one line first.
-        let title = self.text(words.title, SEMIBOLD, 16.0 * t, None)?;
-        let chip = if view.admin {
-            Some(self.text(CHIP, SEMIBOLD, 12.0 * t, None)?)
-        } else {
-            None
-        };
-        let chip_width = chip
-            .as_ref()
-            .map_or(0.0, |chip| (chip.width + dip(12.0)).round());
-        // One row carries the status in the slot after the title. Working shows the stop key and
-        // waiting does not, so the tab changes width between them: the change marks when Esc
-        // stops the agent.
-        let attribution = if compact {
-            Some(self.text(words.status, REGULAR, 14.0 * t, None)?)
-        } else {
-            None
-        };
-        let attribution_slot = attribution.as_ref().map_or(0.0, |text| text.width);
-        let held = view.kind == TabKind::InputHeld;
-        let full_press = self.text("Press", MEDIUM, 14.0 * t, None)?;
-        let key_text = self.text("Esc", SEMIBOLD, 13.0 * t, None)?;
-        let to_stop = self.text("to stop", MEDIUM, 14.0 * t, None)?;
-        let key_width = (key_text.width + dip(14.0)).max(36.0 * t).round();
-        let esc_span = |press: f32| {
-            let lead = if press > 0.0 { press + gap } else { 0.0 };
-            lead + key_width + gap + to_stop.width
-        };
-        // One row, and the narrowest stacked tab, say "[Esc] to stop" without "Press".
-        let mut short = compact;
-        let mut esc_width = esc_span(if short { 0.0 } else { full_press.width });
-        let esc_block = if words.esc {
-            dip(14.0) + rule + dip(14.0) + esc_width
-        } else {
-            0.0
-        };
-        let mut column = title.width
-            + if chip.is_some() {
-                dip(8.0) + chip_width
-            } else {
-                0.0
-            }
-            + attribution
-                .as_ref()
-                .map_or(0.0, |_| dip(10.0) + attribution_slot);
-        if !compact && !held {
-            column = column.max(self.text(words.status, REGULAR, 14.0 * t, None)?.width);
-        }
-        if !words.steps.is_empty() {
-            column = column.max(DETAIL_WIDTH * t);
-        }
-        let single = text_left + column + esc_block + pad_x;
-        if compact && single > max_body {
-            // One row does not fit this display; the two-line tab can stack instead.
-            return self.layout_within(
-                TabView {
-                    expanded: true,
-                    ..view
-                },
-                palette,
-                dpi,
-                max_width,
-                max_height,
-                text_scale,
-            );
-        }
-        let stacked = single > max_body;
-        let wrap = if stacked {
-            (max_body - text_left - pad_x).max(dip(120.0))
-        } else {
-            column
-        };
-        // A stacked stop line that still does not fit drops "Press", then moves under the badge.
-        if stacked && text_left + esc_width + pad_x > max_body {
-            short = true;
-            esc_width = esc_span(0.0);
-        }
-        let esc_indent = if stacked && text_left + esc_width + pad_x > max_body {
-            pad_x
-        } else {
-            text_left
-        };
-        let press = if short {
-            self.text("", MEDIUM, 14.0 * t, None)?
-        } else {
-            full_press
-        };
-
-        // Final text, wrapped where the width requires it.
-        let title = if stacked {
-            self.balanced(words.title, SEMIBOLD, 16.0 * t, wrap)?
-        } else {
-            title
-        };
-        let status = if compact || words.status.is_empty() {
-            None
-        } else {
-            Some(self.balanced(words.status, REGULAR, 14.0 * t, wrap)?)
-        };
-        // Steps wrap with the type: Windows text size widens them as it enlarges the letters. The
-        // first step is the action, so it is the one set in Medium.
-        let paragraph_width = wrap.min(DETAIL_WIDTH * t);
-        let steps = words
-            .steps
+        let pad = 16.0 * s;
+        let wrap = (DETAIL_WIDTH * t).min(to_f(max_width) - 2.0 * (pad + margin));
+        let paragraphs = self.paragraphs(words, palette, t, wrap)?;
+        let card_width = paragraphs
             .iter()
-            .enumerate()
-            .map(|(index, step)| {
-                let weight = if index == 0 { MEDIUM } else { REGULAR };
-                self.balanced(step, weight, 14.0 * t, paragraph_width)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+            .map(|(text, _)| text.width)
+            .fold(0.0, f32::max)
+            + 2.0 * pad;
 
-        // Stack the text column. Every text records where its first baseline sits, so texts that
-        // share a row can share one whole-pixel baseline.
-        let title_baseline = title.set_line(title_line)?;
-        let mut texts = Vec::new();
-        let mut y = 0.0_f32;
-        let mut used = title.width;
-        let title_rows = count_f(title.lines);
-        let title_width = title.width;
-        texts.push(Placed {
-            text: title,
-            x: text_left,
-            y,
-            baseline: title_baseline,
-            color: palette.ink,
-        });
-        y += title_line * title_rows;
-        let chip_height = (18.0 * t).round();
-        let chip = chip.map(|text| {
-            let (left, top) = if stacked {
-                let top = y + dip(3.0);
-                y = top + chip_height + dip(4.0);
-                (text_left, top)
-            } else {
-                // Centred on the title's line; it is put on whole pixels with everything else.
-                (
-                    text_left + title_width + dip(8.0),
-                    (title_line - chip_height) / 2.0,
-                )
-            };
-            used = used.max(left - text_left + chip_width);
-            let rect = (left, top, left + chip_width, top + chip_height);
-            let text_x = left + (chip_width - text.width) / 2.0;
-            let text_y = top + (chip_height - text.natural_line) / 2.0;
-            let baseline = text.baseline;
-            (
-                rect,
-                Placed {
-                    text,
-                    x: text_x,
-                    y: text_y,
-                    baseline,
-                    color: palette.ink,
-                },
-            )
-        });
-        if let Some(text) = attribution {
-            let baseline = text.set_line(title_line)?;
-            let x = used + text_left + dip(10.0);
-            used = x - text_left + attribution_slot;
-            texts.push(Placed {
-                text,
-                x,
-                // On the title's baseline.
-                y: title_baseline - baseline,
-                baseline,
-                color: palette.ink2,
-            });
-        }
-        // The status, then each recovery step as its own paragraph. The explanation and the action
-        // share the full ink, the action set heavier; the rest are quieter. Gaps grow with the
-        // type so steps stay distinct at large text sizes; without a status, the first step sits
-        // under the title like one.
-        let status_color = if steps.is_empty() && !held {
-            palette.ink2
-        } else {
-            palette.ink
+        // The bitmap: at least the columns the glow helper leaves clear, and even with them, so
+        // both are centred on the same pixel.
+        let needed = to_px((2.0 * row.reach()).max(card_width) + 2.0 * margin);
+        let width = needed.max(gap);
+        let width = width + (monitor.width() - width).rem_euclid(2);
+        let centre = to_f(width) / 2.0;
+        // The words sit on the line. Larger type needs more room above it than the line has.
+        let middle = (pen::EDGE * s).max(CONTROL_HEIGHT / 2.0 * row.t).round();
+        let row_bottom = 2.0 * middle;
+        let mut layout = Layout {
+            palette: *palette,
+            pen: tone,
+            spoken: say(&words, view.admin, !view.expanded),
+            width,
+            height: to_px(row_bottom + margin),
+            s,
+            row: (0.0, 0.0),
+            row_bottom,
+            line,
+            words: Vec::new(),
+            underline: None,
+            control: None,
+            card: None,
+            texts: Vec::new(),
         };
-        let first_gap = if status.is_some() { 10.0 } else { 0.0 };
-        let paragraphs = status
-            .map(|text| (text, status_color, 0.0))
-            .into_iter()
-            .chain(steps.into_iter().enumerate().map(|(index, text)| {
-                let (gap, color) = if index == 0 {
-                    (first_gap, palette.ink)
-                } else {
-                    (6.0, palette.ink2)
-                };
-                (text, color, (gap * t).round())
-            }));
-        for (text, color, space) in paragraphs {
-            let baseline = text.set_line(body_line)?;
-            used = used.max(text.width);
-            y += space;
+        layout.place_row(row, centre, middle, word_color(tone, palette));
+        layout.place_card(paragraphs, centre, card_width, (t, pad, margin))?;
+        Ok(layout)
+    }
+}
+
+/// Everything on the line, measured but not yet placed, in physical pixels.
+struct Row {
+    title: Text,
+    admin: Option<Text>,
+    control: Option<ControlLook>,
+    /// Between two of them.
+    space: f32,
+    width: f32,
+    /// Where the row starts, from the middle of the display.
+    from_middle: f32,
+    /// Pixels per design unit of its letters.
+    t: f32,
+}
+
+impl Row {
+    /// How far the row reaches from the middle, on its longer side.
+    fn reach(&self) -> f32 {
+        (-self.from_middle).max(self.from_middle + self.width)
+    }
+}
+
+impl Layout {
+    /// Puts the words and the control side by side on the line.
+    fn place_row(&mut self, row: Row, centre: f32, middle: f32, color: Rgb) {
+        let baseline = hand_baseline(middle, HAND_SIZE * row.t);
+        // Rounded only where something is placed, so the control does not shift by a pixel with the
+        // width of the words.
+        let mut x = centre + row.from_middle;
+        self.row = (x, x + row.width);
+        let place = |text: Text, x: f32| Placed {
+            x: x.round(),
+            y: baseline - text.baseline,
+            text,
+            color,
+        };
+        let title_width = row.title.width;
+        self.words.push(place(row.title, x));
+        x += title_width;
+        if let Some(text) = row.admin {
+            let from = x + row.space;
+            x = from + text.width;
+            self.underline = Some((from, x, baseline + 4.0 * row.t));
+            self.words.push(place(text, from));
+        }
+        self.control = row.control.map(|look| Control {
+            left: to_px(x + row.space),
+            top: to_px(middle) - look.height / 2,
+            look,
+        });
+    }
+
+    /// Puts the paragraphs under one another on a card below the row, each baseline on a whole
+    /// pixel.
+    fn place_card(
+        &mut self,
+        paragraphs: Vec<(Text, Rgb)>,
+        centre: f32,
+        width: f32,
+        (t, pad, margin): (f32, f32, f32),
+    ) -> io::Result<()> {
+        if paragraphs.is_empty() {
+            return Ok(());
+        }
+        let left = (centre - width / 2.0).round();
+        let top = (self.row_bottom + 8.0 * self.s).round();
+        let line = (20.0 * t).round();
+        let mut y = top + 11.0 * self.s;
+        for (index, (text, color)) in paragraphs.into_iter().enumerate() {
+            if index > 0 {
+                y += (6.0 * t).round();
+            }
+            let baseline = text.set_line(line)?;
             let rows = count_f(text.lines);
-            texts.push(Placed {
+            self.texts.push(Placed {
                 text,
-                x: text_left,
-                y,
-                baseline,
+                x: (left + pad).round(),
+                y: (y + baseline).round() - baseline,
                 color,
             });
-            y += body_line * rows;
+            y += line * rows;
         }
-        let text_height = y;
-        let column = if stacked { used } else { column };
-        let content_top = lamp_height + pad_top;
+        let bottom = (y + 12.0 * self.s).round();
+        self.card = Some((left, top, (left + width).round(), bottom));
+        self.height = to_px(bottom + margin);
+        Ok(())
+    }
+}
 
-        // The stop instruction: beside the text behind a vertical rule, or under it when stacked.
-        let key_height = (if compact { 22.0 } else { 24.0 } * t).round();
-        let mut divider = None;
-        let mut esc = None;
-        let (body_width, body_height, text_offset) = if words.esc {
-            let press_baseline = press.set_line(body_line)?;
-            let key_baseline = key_text.set_line(body_line)?;
-            to_stop.set_line(body_line)?;
-            let row = |left: f32, centre: f32, press, key_text, to_stop| {
-                esc_row(
-                    (press, key_text, to_stop),
-                    (left, centre),
-                    (press_baseline, key_baseline),
-                    (key_width, key_height),
-                    s,
-                    t,
-                )
-            };
-            if stacked {
-                let rule_top = (content_top + text_height + dip(9.0)).round();
-                let row_top = rule_top + rule + dip(9.0);
-                let row_height = key_height.max(body_line);
-                let width = (text_left + column).max(esc_indent + esc_width) + pad_x;
-                divider = Some((esc_indent, rule_top, width - pad_x, rule_top + rule));
-                let centre = row_top + row_height / 2.0;
-                esc = Some(row(esc_indent, centre, press, key_text, to_stop));
-                (width, row_top + row_height + pad_bottom, content_top)
-            } else {
-                let block = text_height.max(key_height);
-                let divider_x = (text_left + column + dip(14.0)).round();
-                let esc_left = divider_x + rule + dip(14.0);
-                let inset = if compact { dip(2.0) } else { dip(3.0) };
-                divider = Some((
-                    divider_x,
-                    content_top + inset,
-                    divider_x + rule,
-                    content_top + block - inset,
-                ));
-                let text_offset = content_top + ((block - text_height) / 2.0).round();
-                // The stop line is its own cell behind the rule: its keycap is centred on the
-                // block, in one row as in two lines, so the cap has the same space above and
-                // below it as the badge at the other end of the row.
-                let centre = content_top + block / 2.0;
-                esc = Some(row(esc_left, centre, press, key_text, to_stop));
-                (
-                    esc_left + esc_width + pad_x,
-                    content_top + block + pad_bottom,
-                    text_offset,
-                )
-            }
-        } else {
-            (
-                text_left + column + pad_x,
-                content_top + text_height + pad_bottom,
-                content_top,
-            )
-        };
+/// Where the baseline of the hand goes so its small letters are centred on `middle`.
+fn hand_baseline(middle: f32, size: f32) -> f32 {
+    (middle + 0.30 * size).round()
+}
 
-        // Shift everything into bitmap coordinates, snapping each baseline to a whole pixel.
-        let body_width = body_width.round();
-        let body_height = body_height.round();
-        let left = margin + shoulder;
-        let snap = |placed: Placed, dy: f32| Placed {
-            x: (placed.x + left).round(),
-            y: (placed.y + dy + placed.baseline).round() - placed.baseline,
-            ..placed
-        };
-        let texts = texts
-            .into_iter()
-            .map(|placed| snap(placed, text_offset))
-            .collect();
-        // The chip's edges land on whole pixels, like the badge and the keycap, and its text
-        // moves with it, so neither blurs at fractional scales.
-        let chip = chip.map(|((x0, y0, x1, y1), text)| {
-            let (dx, dy) = ((x0 + left).round() - x0, (y0 + text_offset).round() - y0);
-            let placed = Placed {
-                x: (text.x + dx).round(),
-                y: (text.y + dy + text.baseline).round() - text.baseline,
-                ..text
-            };
-            ((x0 + dx, y0 + dy, x1 + dx, y1 + dy), placed)
-        });
-        let badge = (
-            (left + pad_x).round(),
-            (text_offset + (title_line - badge_size) / 2.0).round(),
-        );
-        let spoken = say(&words, view.admin, short);
-        Ok(Layout {
-            palette: *palette,
-            tones,
-            badge_kind: words.badge,
-            spoken,
-            width: to_px(body_width + 2.0 * (shoulder + margin)),
-            height: to_px(body_height + margin),
-            lamp,
-            with_lamp: true,
-            body: (left, lamp_height, left + body_width, body_height),
-            shoulder,
-            radius,
-            rim_width: if palette.high_contrast {
-                dip(2.0).round().max(2.0)
-            } else {
-                rule
-            },
-            s,
-            badge,
-            badge_size,
-            chip,
-            texts,
-            divider: divider.map(|(x0, y0, x1, y1)| {
-                (
-                    (x0 + left).round(),
-                    y0.round(),
-                    (x1 + left).round(),
-                    y1.round(),
-                )
-            }),
-            esc: esc.map(|esc| esc.shifted(left)),
+fn box_edge(outline: &[(f32, f32)], s: f32) -> Vec<Dab> {
+    outline
+        .iter()
+        .map(|&(x, y)| Dab {
+            x,
+            y,
+            half: 1.1 * s,
         })
-    }
+        .collect()
 }
 
-/// Lays out "Press [Esc] to stop" with the keycap centred on `centre` and all three texts on
-/// one baseline, rounded to a whole pixel.
-fn esc_row(
-    (press, key_text, to_stop): (Text, Text, Text),
-    (left, centre): (f32, f32),
-    (press_baseline, key_baseline): (f32, f32),
-    (key_width, key_height): (f32, f32),
-    s: f32,
-    t: f32,
-) -> EscLayout {
-    let gap = 7.0 * s;
-    // "Press" is empty in the short "[Esc] to stop" form, and then takes no gap either.
-    let press_gap = if press.width > 0.0 { gap } else { 0.0 };
-    let key_left = (left + press.width + press_gap).round();
-    let (key_top, baseline) = key_placement(centre, key_height, s, t);
-    let key_text_x = key_left + (key_width - key_text.width) / 2.0;
-    let key_text_y = baseline - key_baseline;
-    let to_stop_x = key_left + key_width + gap;
-    let text_top = baseline - press_baseline;
-    EscLayout {
-        press: (press, left, text_top),
-        key: (
-            key_left,
-            key_top,
-            key_left + key_width,
-            key_top + key_height,
-        ),
-        key_text: (key_text, key_text_x, key_text_y),
-        to_stop: (to_stop, to_stop_x, text_top),
-    }
-}
-
-/// Where a one-line label of `text_width` set at `size` goes on a face of `(width, height)`: its
-/// left edge and its baseline, both on whole pixels, with the capitals centred between the top
-/// and the bottom.
-fn label_placement((width, height): (f32, f32), text_width: f32, size: f32) -> (f32, f32) {
-    (
-        ((width - text_width) / 2.0).round(),
-        (height / 2.0 + CAP_HEIGHT * size / 2.0).round(),
-    )
-}
-
-/// Where a keycap of `key_height` centred on `centre` starts, and the baseline of the stop line
-/// beside it, both on whole pixels. The cap is what is centred, because its box is what the eye
-/// measures against the tab's edges; the 14 px capitals then sit in the middle of the key face,
-/// which is the cap without the lip along its bottom edge.
-fn key_placement(centre: f32, key_height: f32, s: f32, t: f32) -> (f32, f32) {
-    let lip = s.round().max(1.0);
-    let key_top = (centre - key_height / 2.0).round();
-    let cap_centre = key_top + (key_height - lip) / 2.0;
-    (key_top, (cap_centre + CAP_HEIGHT * 14.0 * t / 2.0).round())
-}
-
-impl EscLayout {
-    fn shifted(self, dx: f32) -> Self {
-        let Self {
-            press,
-            key,
-            key_text,
-            to_stop,
-        } = self;
-        Self {
-            press: (press.0, (press.1 + dx).round(), press.2),
-            key: (key.0 + dx, key.1, key.2 + dx, key.3),
-            key_text: (key_text.0, (key_text.1 + dx).round(), key_text.2),
-            to_stop: (to_stop.0, (to_stop.1 + dx).round(), to_stop.2),
-        }
-    }
-}
-
-/// The pointer arrow of the working, waiting and reading badges, on a 16 x 22 design grid.
-const POINTER: [(f32, f32); 7] = [
-    (1.0, 1.0),
-    (1.0, 18.5),
-    (5.6, 14.3),
-    (8.6, 21.0),
-    (11.6, 19.7),
-    (8.7, 13.2),
-    (14.8, 13.2),
-];
-
-/// The centre of area of a simple polygon: the point a filled glyph balances on, and so where
-/// the eye puts its middle.
-fn polygon_centroid(points: &[(f32, f32)]) -> (f32, f32) {
-    let (mut area, mut x, mut y) = (0.0_f32, 0.0_f32, 0.0_f32);
-    for (index, &(x0, y0)) in points.iter().enumerate() {
-        let (x1, y1) = points[(index + 1) % points.len()];
-        let cross = x0 * y1 - x1 * y0;
-        area += cross;
-        x += (x0 + x1) * cross;
-        y += (y0 + y1) * cross;
-    }
-    (x / (3.0 * area), y / (3.0 * area))
-}
-
-fn load_inter(factory: &IDWriteFactory5) -> io::Result<IDWriteFontCollection> {
+fn load_fonts(factory: &IDWriteFactory5) -> io::Result<IDWriteFontCollection> {
     // SAFETY: Each call takes live COM objects created here. The in-memory loader copies the font
     // bytes because no owner object is supplied, so nothing borrows the statics afterwards.
     unsafe {
@@ -1997,7 +1684,7 @@ fn load_inter(factory: &IDWriteFactory5) -> io::Result<IDWriteFontCollection> {
         let builder = factory
             .CreateFontSetBuilder()
             .map_err(|error| windows_error("CreateFontSetBuilder", &error))?;
-        for data in [INTER_REGULAR, INTER_MEDIUM, INTER_SEMIBOLD] {
+        for data in [INTER_REGULAR, INTER_MEDIUM, SHANTELL_BOLD] {
             let file = loader
                 .CreateInMemoryFontFileReference(
                     factory,
@@ -2118,160 +1805,124 @@ impl Painter {
             .map_err(|error| windows_error("EndDraw", &error))
     }
 
-    /// Draws the tab, keeping the lamp rows clear when the layout leaves the lamp out.
-    fn draw_tab_below_lamp(&self, layout: &Layout) -> io::Result<()> {
-        let target = self.target.borrow();
-        // Without the lamp, everything is clipped below the lamp rows so they stay transparent
-        // and the helper's lamp shows through unchanged.
-        let clip = layout
-            .lamp
-            .filter(|_| !layout.with_lamp)
-            .map(|lamp| D2D_RECT_F {
-                left: 0.0,
-                top: to_f(lamp.height()),
-                right: to_f(layout.width),
-                bottom: to_f(layout.height),
-            });
-        if let Some(clip) = clip {
-            // SAFETY: `clip` is a local; the matching pop follows the draw below.
-            unsafe { target.PushAxisAlignedClip(&raw const clip, D2D1_ANTIALIAS_MODE_ALIASED) };
-        }
-        let drawn = self.draw_tab(layout);
-        if clip.is_some() {
-            // SAFETY: Pops the clip pushed above on the same target.
-            unsafe { target.PopAxisAlignedClip() };
-        }
-        drawn
-    }
-
+    /// The parts Direct2D draws: the paper of the card, and every word.
     fn draw_tab(&self, layout: &Layout) -> io::Result<()> {
-        let target = self.target.borrow();
         let palette = &layout.palette;
-        let s = layout.s;
-        if !palette.high_contrast {
-            // A soft 0 2 6 shadow at about 18%, built from widening low-alpha strokes so it needs
-            // no effect pipeline. It follows the open outline: closing the top edge would fold the
-            // path back on itself at each shoulder and the miter join would smear a spike along
-            // the lamp.
-            // Round caps let it fade out at the tip of each shoulder; a flat cap would cut
-            // the shadow off along a straight vertical edge there.
-            let shadow = self.tab_path(layout, s * 2.0, 0.0, false)?;
-            let black = self.brush(Rgb(0, 0, 0))?;
-            let round = self.round_stroke()?;
-            for (width, alpha) in [(2.0, 0.07), (5.0, 0.05), (9.0, 0.035), (13.0, 0.02)] {
-                // SAFETY: The brush, geometry and stroke style are live objects created from
-                // this factory and target.
-                unsafe {
-                    black.SetOpacity(alpha);
-                    target.DrawGeometry(&shadow, &black, width * s, &round);
-                }
-            }
+        if let Some(card) = layout.card {
+            self.fill_outline(&pen::box_outline(card, layout.s), palette.paper, palette)?;
         }
-        let body = self.tab_path(layout, 0.0, 0.0, true)?;
-        // The rim is the outermost pixels of the body: its stroke runs half its width inside the
-        // outline, so a one-pixel rim is one whole pixel in the rim colour and not two half-lit
-        // ones astride the edge.
-        let rim = self.tab_path(layout, 0.0, layout.rim_width / 2.0, false)?;
-        let surface = self.brush(palette.surface)?;
-        let rim_brush = self.brush(layout.tones.rim)?;
-        // SAFETY: Geometry and brushes are live objects created from this factory and target.
-        unsafe {
-            target.FillGeometry(&body, &surface, None::<&ID2D1Brush>);
-            target.DrawGeometry(
-                &rim,
-                &rim_brush,
-                layout.rim_width,
-                None::<&ID2D1StrokeStyle>,
-            );
-        }
-        if let (Some(lamp), Some(color), true) = (layout.lamp, layout.tones.lamp, layout.with_lamp)
-        {
-            // Row by row through the shared rule, so a double warning lamp matches the helper's
-            // pixel for pixel.
-            let width = to_f(layout.width);
-            let lamp_brush = self.brush(color)?;
-            for row in 0..lamp.height() {
-                let line = D2D_RECT_F {
-                    left: 0.0,
-                    top: to_f(row),
-                    right: width,
-                    bottom: to_f(row + 1),
-                };
-                let brush = if lamp.lit(row) { &lamp_brush } else { &surface };
-                // SAFETY: The rectangle is a local and the brushes are live.
-                unsafe { target.FillRectangle(&raw const line, brush) };
-            }
-        }
-        self.draw_badge(layout)?;
-        if let Some((rect, text)) = &layout.chip {
-            self.draw_chip(layout, *rect, text)?;
-        }
-        for placed in &layout.texts {
-            self.draw_text(placed, placed.color)?;
-        }
-        if let Some((x0, y0, x1, y1)) = layout.divider {
-            let rule = D2D_RECT_F {
-                left: x0,
-                top: y0,
-                right: x1,
-                bottom: y1,
+        if palette.high_contrast {
+            // The theme's own window colour under the words, instead of a pale edge around them.
+            let (left, right) = layout.row;
+            let plate = D2D_RECT_F {
+                left: (left - 6.0 * layout.s).round(),
+                top: 0.0,
+                right: (right + 6.0 * layout.s).round(),
+                bottom: layout.row_bottom,
             };
-            let brush = self.brush(palette.divider)?;
+            let brush = self.brush(palette.paper)?;
             // SAFETY: The rectangle is a local and the brush is live.
-            unsafe { target.FillRectangle(&raw const rule, &brush) };
+            unsafe { self.target.borrow().FillRectangle(&raw const plate, &brush) };
         }
-        if let Some(esc) = &layout.esc {
-            self.draw_key(layout, esc)?;
+        for word in &layout.words {
+            if !palette.high_contrast {
+                self.draw_halo(word, layout.s)?;
+            }
+            self.draw_text(word)?;
+        }
+        for text in &layout.texts {
+            self.draw_text(text)?;
         }
         Ok(())
     }
 
-    fn draw_key(&self, layout: &Layout, esc: &EscLayout) -> io::Result<()> {
-        let target = self.target.borrow();
-        let palette = &layout.palette;
+    /// The parts the pen draws, over what Direct2D drew: the line beside the words, the line under
+    /// "administrator" and the edge of the card.
+    fn draw_pen(surface: &mut DibSurface, layout: &Layout, monitor: Monitor, text_scale: f32) {
         let s = layout.s;
-        let (x0, y0, x1, y1) = esc.key;
-        let line = s.round().max(1.0);
-        let face = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: x0 + line / 2.0,
-                top: y0 + line / 2.0,
-                right: x1 - line / 2.0,
-                bottom: y1 - line / 2.0,
-            },
-            radiusX: 4.0 * s,
-            radiusY: 4.0 * s,
-        };
-        let lip = D2D_RECT_F {
-            left: x0 + 4.0 * s,
-            top: y1 - 2.0 * line,
-            right: x1 - 4.0 * s,
-            bottom: y1 - line,
-        };
-        let face_brush = self.brush(palette.key_face)?;
-        let lip_brush = self.brush(palette.key_lip)?;
-        let rim_brush = self.brush(palette.key_rim)?;
-        // SAFETY: The rectangles are locals and the brushes are live.
-        unsafe {
-            target.FillRoundedRectangle(&raw const face, &face_brush);
-            if !palette.high_contrast {
-                target.FillRectangle(&raw const lip, &lip_brush);
+        let inks = pen_inks(layout.pen, &layout.palette);
+        let stride = surface.width;
+        let (left, right) = words_gap(monitor.width(), monitor.dpi, text_scale);
+        // Words that take the whole top side have no line beside them.
+        if let Some(style) = layout.line.filter(|_| left > 0) {
+            let offset = (monitor.width() - layout.width) / 2;
+            let sheet = monitor.sheet();
+            let clear = WORDS_CLEAR * s;
+            let strokes = pen::Line::new(sheet, to_f(right - left), [None; 4]).beside_words(
+                style,
+                to_f(right - left),
+                to_f(offset) + layout.row.0 - clear,
+                to_f(offset) + layout.row.1 + clear,
+            );
+            // Only the columns the helper leaves clear, so the two pieces never overlap.
+            let from = left.max(offset);
+            let to = right.min(offset + layout.width);
+            if let (Ok(width), Ok(x)) = (usize::try_from(to - from), usize::try_from(from - offset))
+            {
+                let height = surface
+                    .height
+                    .min(usize::try_from(to_px(pen::REACH * s)).unwrap_or(1));
+                let mut canvas = Canvas::new(from, 0, width, height);
+                for stroke in &strokes {
+                    canvas.stroke(stroke, s);
+                }
+                canvas.blend(inks, surface.pixels(), stride, (x, 0));
             }
-            target.DrawRoundedRectangle(
-                &raw const face,
-                &rim_brush,
-                line,
-                None::<&ID2D1StrokeStyle>,
+        }
+        let mut canvas = Canvas::new(0, 0, surface.width, surface.height);
+        if let Some((left, right, y)) = layout.underline {
+            let dab = |x: f32, y: f32| Dab { x, y, half: s };
+            canvas.stroke(
+                &[
+                    dab(left, y),
+                    dab(f32::midpoint(left, right), y + 0.8 * s),
+                    dab(right, y - 0.3 * s),
+                ],
+                s,
             );
         }
-        for (text, x, y) in [&esc.press, &esc.key_text, &esc.to_stop] {
-            self.draw_at(text, *x, *y, palette.ink)?;
+        if let Some(card) = layout.card {
+            canvas.stroke(&box_edge(&pen::box_outline(card, s), s), s);
+        }
+        canvas.blend(inks, surface.pixels(), stride, (0, 0));
+    }
+
+    /// Fills the inside of a box drawn by hand.
+    fn fill_outline(&self, outline: &[(f32, f32)], fill: Rgb, palette: &Palette) -> io::Result<()> {
+        let path = self.polygon(outline)?;
+        let brush = self.brush(fill)?;
+        // SAFETY: The geometry and the brush are live objects of this factory and target.
+        unsafe {
+            if !palette.high_contrast {
+                brush.SetOpacity(PAPER_ALPHA);
+            }
+            self.target
+                .borrow()
+                .FillGeometry(&path, &brush, None::<&ID2D1Brush>);
         }
         Ok(())
     }
 
-    fn draw_text(&self, placed: &Placed, color: Rgb) -> io::Result<()> {
-        self.draw_at(&placed.text, placed.x, placed.y, color)
+    /// The pale edge around words that stand on the desktop itself: the words in the paper
+    /// colour, set around where the ink goes.
+    fn draw_halo(&self, word: &Placed, s: f32) -> io::Result<()> {
+        for (radius, steps) in [(2.3_f32, 14_u8), (1.2, 8)] {
+            for step in 0..steps {
+                let angle = f32::from(step) / f32::from(steps) * std::f32::consts::TAU;
+                let (dx, dy) = (angle.cos() * radius * s, angle.sin() * radius * s);
+                self.draw_at(
+                    &word.text,
+                    word.x + dx,
+                    word.y + dy,
+                    Palette::STANDARD.paper,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_text(&self, placed: &Placed) -> io::Result<()> {
+        self.draw_at(&placed.text, placed.x, placed.y, placed.color)
     }
 
     fn draw_at(&self, text: &Text, x: f32, y: f32, color: Rgb) -> io::Result<()> {
@@ -2299,287 +1950,9 @@ impl Painter {
         .map_err(|error| windows_error("CreateSolidColorBrush", &error))
     }
 
-    /// The tab outline: concave shoulders flaring into the keyline under the lamp (or into the
-    /// display's edge when there is no lamp), straight sides, rounded lower corners. `closed`
-    /// adds the top edge for filling; the rim strokes the open outline only, so the tab joins the
-    /// lamp without a line across it. `inset` moves the outline that far into the body.
-    fn tab_path(
-        &self,
-        layout: &Layout,
-        dy: f32,
-        inset: f32,
-        closed: bool,
-    ) -> io::Result<ID2D1PathGeometry> {
-        let (x0, top, x1, bottom) = layout.body;
-        // Moving into the body shrinks the convex lower corners and widens the concave shoulders.
-        let (f, r) = (layout.shoulder + inset, (layout.radius - inset).max(0.0));
-        let (x0, x1) = (x0 + inset, x1 - inset);
-        let bottom = bottom + dy - inset;
-        let top = top + dy - inset;
-        let arc = |x: f32, y: f32, radius: f32, clockwise: bool| D2D1_ARC_SEGMENT {
-            point: Vector2::new(x, y),
-            size: D2D_SIZE_F {
-                width: radius,
-                height: radius,
-            },
-            rotationAngle: 0.0,
-            sweepDirection: if clockwise {
-                D2D1_SWEEP_DIRECTION_CLOCKWISE
-            } else {
-                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
-            },
-            arcSize: D2D1_ARC_SIZE_SMALL,
-        };
-        let left_shoulder = arc(x0, top + f, f, true);
-        let bottom_left = arc(x0 + r, bottom, r, false);
-        let bottom_right = arc(x1, bottom - r, r, false);
-        let right_shoulder = arc(x1 + f, top, f, true);
-        // SAFETY: The geometry and its sink are created and closed here; every argument is a
-        // value or a local that outlives the synchronous call.
-        unsafe {
-            let path = self
-                .d2d
-                .CreatePathGeometry()
-                .map_err(|error| windows_error("CreatePathGeometry", &error))?;
-            let sink = path
-                .Open()
-                .map_err(|error| windows_error("ID2D1PathGeometry::Open", &error))?;
-            sink.BeginFigure(
-                Vector2::new(x0 - f, top),
-                if closed {
-                    D2D1_FIGURE_BEGIN_FILLED
-                } else {
-                    D2D1_FIGURE_BEGIN_HOLLOW
-                },
-            );
-            sink.AddArc(&raw const left_shoulder);
-            sink.AddLine(Vector2::new(x0, bottom - r));
-            sink.AddArc(&raw const bottom_left);
-            sink.AddLine(Vector2::new(x1 - r, bottom));
-            sink.AddArc(&raw const bottom_right);
-            sink.AddLine(Vector2::new(x1, top + f));
-            sink.AddArc(&raw const right_shoulder);
-            sink.EndFigure(if closed {
-                D2D1_FIGURE_END_CLOSED
-            } else {
-                D2D1_FIGURE_END_OPEN
-            });
-            sink.Close()
-                .map_err(|error| windows_error("ID2D1GeometrySink::Close", &error))?;
-            Ok(path)
-        }
-    }
-
-    /// The "Administrator" chip: filled red normally, outlined in the text colour in High Contrast.
-    fn draw_chip(&self, layout: &Layout, (x0, y0, x1, y1): Rect, text: &Placed) -> io::Result<()> {
-        let s = layout.s;
-        let palette = &layout.palette;
-        let chip = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: x0,
-                top: y0,
-                right: x1,
-                bottom: y1,
-            },
-            radiusX: 4.0 * s,
-            radiusY: 4.0 * s,
-        };
-        if palette.high_contrast {
-            let outline = (1.5 * s).max(1.0);
-            let inner = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x0 + outline / 2.0,
-                    top: y0 + outline / 2.0,
-                    right: x1 - outline / 2.0,
-                    bottom: y1 - outline / 2.0,
-                },
-                ..chip
-            };
-            let ink = self.brush(palette.ink)?;
-            // SAFETY: The rectangle is a local and the brush is live.
-            unsafe {
-                self.target.borrow().DrawRoundedRectangle(
-                    &raw const inner,
-                    &ink,
-                    outline,
-                    None::<&ID2D1StrokeStyle>,
-                );
-            }
-            self.draw_text(text, palette.ink)
-        } else {
-            let red = self.brush(ADMIN_RED)?;
-            // SAFETY: The rectangle is a local and the brush is live.
-            unsafe {
-                self.target
-                    .borrow()
-                    .FillRoundedRectangle(&raw const chip, &red);
-            }
-            self.draw_text(text, ADMIN_INK)
-        }
-    }
-
-    fn draw_badge(&self, layout: &Layout) -> io::Result<()> {
-        // Badge geometry scales with the badge, which also follows the Windows text size.
-        let s = layout.badge_size / 18.0;
-        let (x, y) = layout.badge;
-        let size = layout.badge_size;
-        let tones = layout.tones;
-        let target = self.target.borrow();
-        let rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + size,
-                bottom: y + size,
-            },
-            radiusX: 4.0 * s,
-            radiusY: 4.0 * s,
-        };
-        // Waiting draws the badge as an outline, and stopping draws a bare stop square, so it never
-        // reads as the empty box of the handback's check; every other state fills it.
-        let outline = matches!(layout.badge_kind, Badge::Pointer { filled: false });
-        let bare = layout.badge_kind == Badge::Stop;
-        let badge = self.brush(tones.badge)?;
-        if outline {
-            let stroke = (1.5 * s).max(1.0);
-            let inner = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x + stroke / 2.0,
-                    top: y + stroke / 2.0,
-                    right: x + size - stroke / 2.0,
-                    bottom: y + size - stroke / 2.0,
-                },
-                ..rect
-            };
-            // SAFETY: The rectangle is a local and the brush is live.
-            unsafe {
-                target.DrawRoundedRectangle(
-                    &raw const inner,
-                    &badge,
-                    stroke,
-                    None::<&ID2D1StrokeStyle>,
-                );
-            }
-        } else if !bare {
-            // SAFETY: The rectangle is a local and the brush is live.
-            unsafe { target.FillRoundedRectangle(&raw const rect, &badge) };
-        }
-        let glyph = self.brush(if outline || bare {
-            tones.badge
-        } else {
-            tones.badge_ink
-        })?;
-        self.draw_glyph(layout, (x + size / 2.0, y + size / 2.0), &glyph)
-    }
-
-    /// The badge symbol, centred on `(cx, cy)`.
-    fn draw_glyph(
-        &self,
-        layout: &Layout,
-        (cx, cy): (f32, f32),
-        glyph: &ID2D1SolidColorBrush,
-    ) -> io::Result<()> {
-        let s = layout.badge_size / 18.0;
-        let target = self.target.borrow();
-        match layout.badge_kind {
-            Badge::Pointer { .. } => {
-                // The arrow from a 16 x 22 design grid, drawn 12 DIP tall. Its weight is on the
-                // badge centre, not the middle of its bounding box: the arrow is all on the left
-                // of that box, with only the thin wing and tail reaching right, so centring the
-                // box leaves the arrow looking off to the left.
-                let k = 12.0 * s / 22.0;
-                let (mx, my) = polygon_centroid(&POINTER);
-                let path = self.polyline(&POINTER, (cx - mx * k, cy - my * k), k, true, true)?;
-                // SAFETY: The geometry and brush are live.
-                unsafe { target.FillGeometry(&path, glyph, None::<&ID2D1Brush>) };
-            }
-            Badge::Stop => {
-                // Drawn without a tile, so 12 DIP keeps it as heavy as the other badges.
-                let half = 6.0 * s;
-                let square = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - half,
-                        top: cy - half,
-                        right: cx + half,
-                        bottom: cy + half,
-                    },
-                    radiusX: 2.0 * s,
-                    radiusY: 2.0 * s,
-                };
-                // SAFETY: The rectangle is a local and the brush is live.
-                unsafe { target.FillRoundedRectangle(&raw const square, glyph) };
-            }
-            Badge::Warning => {
-                // An 11 DIP triangle with an exclamation mark, from a 12-unit grid.
-                let k = 11.0 * s / 12.0;
-                let (ox, oy) = (cx - 6.0 * k, cy - 6.0 * k);
-                let round = self.round_stroke()?;
-                let triangle = self.polyline(
-                    &[(6.0, 1.4), (11.0, 10.4), (1.0, 10.4)],
-                    (ox, oy),
-                    k,
-                    false,
-                    true,
-                )?;
-                let dot = D2D1_ELLIPSE {
-                    point: Vector2::new(ox + 6.0 * k, oy + 8.8 * k),
-                    radiusX: 0.85 * k,
-                    radiusY: 0.85 * k,
-                };
-                // SAFETY: Geometry, stroke style and brush are live; the ellipse is a local.
-                unsafe {
-                    target.DrawGeometry(&triangle, glyph, 1.5 * s, &round);
-                    target.DrawLine(
-                        Vector2::new(ox + 6.0 * k, oy + 4.8 * k),
-                        Vector2::new(ox + 6.0 * k, oy + 7.1 * k),
-                        glyph,
-                        1.5 * s,
-                        &round,
-                    );
-                    target.FillEllipse(&raw const dot, glyph);
-                }
-            }
-            Badge::Check => {
-                let k = 10.0 * s / 12.0;
-                let round = self.round_stroke()?;
-                let check = self.polyline(
-                    &[(2.4, 6.3), (5.0, 8.8), (9.7, 3.5)],
-                    (cx - 6.0 * k, cy - 6.0 * k),
-                    k,
-                    false,
-                    false,
-                )?;
-                // SAFETY: Geometry, stroke style and brush are live.
-                unsafe { target.DrawGeometry(&check, glyph, 1.7 * s, &round) };
-            }
-        }
-        Ok(())
-    }
-
-    fn round_stroke(&self) -> io::Result<ID2D1StrokeStyle> {
-        let properties = D2D1_STROKE_STYLE_PROPERTIES {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            dashCap: D2D1_CAP_STYLE_ROUND,
-            lineJoin: D2D1_LINE_JOIN_ROUND,
-            miterLimit: 10.0,
-            ..Default::default()
-        };
-        // SAFETY: `properties` is a local that outlives this synchronous call.
-        unsafe { self.d2d.CreateStrokeStyle(&raw const properties, None) }
-            .map_err(|error| windows_error("CreateStrokeStyle", &error))
-    }
-
-    /// A glyph path from design-grid points scaled by `k` and placed at `origin`.
-    fn polyline(
-        &self,
-        points: &[(f32, f32)],
-        (ox, oy): (f32, f32),
-        k: f32,
-        filled: bool,
-        closed: bool,
-    ) -> io::Result<ID2D1PathGeometry> {
-        let point = |(x, y): (f32, f32)| Vector2::new(ox + x * k, oy + y * k);
+    /// A closed, filled path through `points`.
+    fn polygon(&self, points: &[(f32, f32)]) -> io::Result<ID2D1PathGeometry> {
+        let point = |&(x, y): &(f32, f32)| Vector2::new(x, y);
         // SAFETY: The geometry and sink are created and closed here from value arguments.
         unsafe {
             let path = self
@@ -2589,25 +1962,28 @@ impl Painter {
             let sink = path
                 .Open()
                 .map_err(|error| windows_error("ID2D1PathGeometry::Open", &error))?;
-            sink.BeginFigure(
-                point(points[0]),
-                if filled {
-                    D2D1_FIGURE_BEGIN_FILLED
-                } else {
-                    D2D1_FIGURE_BEGIN_HOLLOW
-                },
-            );
-            for &next in &points[1..] {
+            sink.BeginFigure(point(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
+            for next in &points[1..] {
                 sink.AddLine(point(next));
             }
-            sink.EndFigure(if closed {
-                D2D1_FIGURE_END_CLOSED
-            } else {
-                D2D1_FIGURE_END_OPEN
-            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()
                 .map_err(|error| windows_error("ID2D1GeometrySink::Close", &error))?;
             Ok(path)
+        }
+    }
+}
+
+#[cfg(test)]
+impl Monitor {
+    /// A synthetic display of this size, in physical pixels.
+    pub(crate) const fn synthetic(width: i32, height: i32, dpi: u32) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+            dpi,
         }
     }
 }
@@ -2642,57 +2018,45 @@ mod tests {
         TabKind::Reading,
     ];
 
-    #[test]
-    fn both_processes_round_the_lamp_identically_at_every_scale() {
-        for (dpi, lamp, keyline) in [
-            (96, 4, 1),
-            (120, 5, 1),
-            (144, 6, 2),
-            (168, 7, 2),
-            (192, 8, 2),
-        ] {
-            assert_eq!(
-                lamp_geometry(dpi, false, false),
-                LampGeometry {
-                    lamp,
-                    keyline,
-                    double: false
-                },
-                "{dpi} DPI"
-            );
+    const SCALES: [u32; 5] = [96, 120, 144, 168, 192];
+
+    /// A Full HD display at 100%, scaled up with the DPI.
+    fn display(dpi: u32) -> Monitor {
+        Monitor::synthetic(scale_px(1920.0, dpi), scale_px(1032.0, dpi), dpi)
+    }
+
+    fn view(kind: TabKind, admin: bool, expanded: bool) -> TabView {
+        TabView {
+            kind,
+            admin,
+            expanded,
         }
-        assert_eq!(lamp_geometry(96, true, true).lamp, 7);
-        assert_eq!(lamp_geometry(96, false, true).lamp, 4);
-        assert_eq!(scale_px(0.1, 96), 1, "never thinner than one pixel");
     }
 
     #[test]
-    fn lamp_colour_follows_session_and_contrast() {
+    fn the_ink_follows_the_session_and_the_contrast_theme() {
         let standard = Palette::STANDARD;
+        let ink = |tone, palette: &Palette| pen_inks(tone, palette).ink;
         assert_eq!(
-            lamp_color(LampTone::Session { admin: false }, &standard),
-            TURQUOISE
+            ink(PenTone::Session { admin: false }, &standard),
+            pen::INK_BLUE
         );
         assert_eq!(
-            lamp_color(LampTone::Session { admin: true }, &standard),
-            ADMIN_RED
+            ink(PenTone::Session { admin: true }, &standard),
+            pen::INK_RED
         );
-        assert_eq!(lamp_color(LampTone::Warning, &standard), AMBER);
+        assert_eq!(ink(PenTone::Warning, &standard), pen::INK_AMBER);
         let contrast =
             Palette::high_contrast(Rgb(0, 0, 0), Rgb(255, 255, 255), Rgb(1, 2, 3), Rgb(4, 5, 6));
-        for tone in [LampTone::Session { admin: true }, LampTone::Warning] {
-            assert_eq!(lamp_color(tone, &contrast), Rgb(1, 2, 3));
+        for tone in [PenTone::Session { admin: true }, PenTone::Warning] {
+            assert_eq!(ink(tone, &contrast), Rgb(1, 2, 3));
+            assert_eq!(pen_inks(tone, &contrast).halo, Rgb(0, 0, 0));
         }
-    }
-
-    #[test]
-    fn rim_is_a_mix_of_the_state_colour_over_the_surface() {
-        // 0.4 * 0xd6 + 0.6 * 0x21 = 105.4 for green.
-        assert_eq!(
-            TURQUOISE.mix(Palette::STANDARD.surface, 0.40),
-            Rgb(0x2a, 0x69, 0x63)
-        );
-        assert_eq!(Rgb(0, 0, 0).mix(Rgb(255, 255, 255), 1.0), Rgb(0, 0, 0));
+        // Every ink is the highlight there, so shape tells the three apart.
+        let style = |kind, admin| line_style(view(kind, admin, false), &contrast);
+        assert_eq!(style(TabKind::Working, false), Some(LineStyle::Plain));
+        assert_eq!(style(TabKind::Working, true), Some(LineStyle::Bold));
+        assert_eq!(style(TabKind::InputHeld, false), Some(LineStyle::Double));
         assert_eq!(
             Rgb::from_colorref(COLORREF(0x0012_3456)),
             Rgb(0x56, 0x34, 0x12)
@@ -2931,81 +2295,124 @@ mod tests {
     }
 
     #[test]
-    fn narrow_displays_with_large_text_keep_the_whole_stop_line_inside() {
+    fn narrow_displays_with_large_text_keep_everything_on_the_display() {
         let painter = Painter::new().unwrap();
-        for kind in [TabKind::Working, TabKind::Waiting, TabKind::InputHeld] {
-            for (width, scale) in [(320, 2.0), (320, 2.25), (420, 2.25), (360, 1.5)] {
+        for kind in ALL_KINDS {
+            for (width, scale) in [
+                (320, 2.0),
+                (320, 2.25),
+                (420, 2.25),
+                (360, 1.5),
+                (640, 2.25),
+            ] {
+                let monitor = Monitor::synthetic(width, 640, 96);
                 let layout = painter
-                    .layout(
-                        TabView {
-                            kind,
-                            admin: true,
-                            expanded: false,
-                        },
-                        &Palette::STANDARD,
-                        96,
-                        width,
-                        scale,
-                    )
+                    .layout(view(kind, true, false), &Palette::STANDARD, monitor, scale)
                     .unwrap();
+                let edge = to_f(layout.width - width) / 2.0;
+                let (left, right) = layout.row;
                 assert!(
-                    layout.width <= width,
-                    "{kind:?} at {width} DIP and {scale}x text is {} wide",
+                    layout.width <= width && left >= edge && right <= to_f(layout.width) - edge,
+                    "{kind:?} at {width} DIP and {scale}x text takes {left} to {right} of {}",
                     layout.width
                 );
-                if let Some(esc) = &layout.esc {
-                    assert!(esc.to_stop.1 + esc.to_stop.0.width <= layout.body.2);
+                if let Some(control) = layout.control {
+                    assert!(control.left + control.look.width <= layout.width);
+                    assert!(control.left >= 0 && control.top >= 0);
                 }
             }
         }
     }
 
     #[test]
-    fn one_row_is_thirty_four_dip_below_the_lamp() {
+    fn the_words_fit_the_gap_the_helper_leaves_at_every_scale() {
         let painter = Painter::new().unwrap();
-        for dpi in [96, 144] {
-            let layout = painter
-                .layout(
-                    TabView {
-                        kind: TabKind::Working,
-                        admin: true,
-                        expanded: false,
-                    },
-                    &Palette::STANDARD,
-                    dpi,
-                    3840,
-                    1.0,
-                )
-                .unwrap();
-            let lamp = to_f(layout.lamp.unwrap().height());
-            let below = layout.body.3 - lamp;
-            assert!(
-                (below - 34.0 * scale(dpi)).abs() <= 1.0,
-                "{dpi} DPI: {below}"
-            );
-            assert!(
-                layout.esc.as_ref().unwrap().press.0.width < 0.5,
-                "one row says \"[Esc] to stop\""
-            );
+        for dpi in SCALES {
+            for scale in [1.0, 1.5, 2.25] {
+                let monitor = display(dpi);
+                let (left, right) = words_gap(monitor.width(), dpi, scale);
+                assert!(left > 0 && right < monitor.width(), "{dpi} DPI, {scale}x");
+                for kind in ALL_KINDS {
+                    for doing in Doing::ALL {
+                        painter.set_doing(doing);
+                        for expanded in [false, true] {
+                            let view = view(kind, true, expanded);
+                            let layout = painter
+                                .layout(view, &Palette::STANDARD, monitor, scale)
+                                .unwrap();
+                            if let Some(control) = layout.control {
+                                assert!(
+                                    (control.look.text_scale - scale).abs() < 1e-3,
+                                    "nothing has to shrink: {view:?} {doing:?}"
+                                );
+                            }
+                            let offset = (monitor.width() - layout.width) / 2;
+                            if layout.line.is_some() {
+                                assert!(offset <= left, "covers the gap: {view:?}");
+                                assert!(offset + layout.width >= right);
+                                assert!(to_f(offset) + layout.row.0 > to_f(left));
+                                assert!(to_f(offset) + layout.row.1 < to_f(right));
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn the_stop_button_keeps_its_place_while_the_words_change() {
+        let painter = Painter::new().unwrap();
+        let monitor = display(96);
+        for admin in [false, true] {
+            let place = |kind, expanded| {
+                let layout = painter
+                    .layout(
+                        view(kind, admin, expanded),
+                        &Palette::STANDARD,
+                        monitor,
+                        1.0,
+                    )
+                    .unwrap();
+                let control = layout.control.unwrap();
+                let left = (monitor.width() - layout.width) / 2 + control.left;
+                (left, control.top)
+            };
+            let first = place(TabKind::Working, true);
+            assert_eq!(place(TabKind::Waiting, false), first);
+            for doing in Doing::ALL {
+                painter.set_doing(doing);
+                assert_eq!(place(TabKind::Working, false), first, "{doing:?}");
+            }
+            painter.set_esc_hint(false);
+            assert_eq!(place(TabKind::Working, false), first, "without the key");
+            painter.set_esc_hint(true);
+        }
+    }
+
+    #[test]
+    fn a_display_too_narrow_for_line_and_words_gives_the_top_to_the_words() {
+        assert_eq!(words_gap(600, 96, 1.0), (0, 600));
+        assert_eq!(words_gap(1920, 96, 1.0), (660, 1260));
+        let (left, right) = words_gap(1921, 96, 1.0);
+        assert_eq!(right - left, 600, "an odd display keeps the same gap");
     }
 
     #[test]
     fn short_displays_drop_the_explanation_then_the_last_step_but_never_reword() {
         let painter = Painter::new().unwrap();
-        let held = TabView {
-            kind: TabKind::InputHeld,
-            admin: false,
-            expanded: true,
-        };
-        let within = |height| {
+        let held = view(TabKind::InputHeld, false, true);
+        let within = |height: i32| {
+            // The space a tab gets is the display without a margin of 16 on each edge.
+            let monitor = Monitor::synthetic(1920, height + 32, 96);
             painter
-                .layout_within(held, &Palette::STANDARD, 96, 1920, height, 1.0)
+                .layout(held, &Palette::STANDARD, monitor, 1.0)
                 .unwrap()
         };
         let step = |index: usize| RECOVERY_STEPS[index].trim_end_matches('.');
         let full = within(1080);
         assert!(full.spoken.contains("could not confirm"));
+        assert_eq!(full.texts.len(), 4, "the explanation and three steps");
 
         let short = within(full.height - 1);
         assert!(short.height < full.height);
@@ -3019,8 +2426,8 @@ mod tests {
                 .iter()
                 .map(|placed| placed.text.lines)
                 .collect::<Vec<_>>(),
-            [1, 1, 1, 1],
-            "the title, then the three steps word for word, a line each"
+            [1, 1, 1],
+            "the three steps word for word, a line each"
         );
         for index in 0..3 {
             assert!(short.spoken.contains(step(index)), "{}", short.spoken);
@@ -3037,55 +2444,23 @@ mod tests {
     }
 
     #[test]
-    fn the_window_name_follows_what_was_painted() {
-        let painter = Painter::new().unwrap();
-        let row = TabView {
-            kind: TabKind::Working,
-            admin: false,
-            expanded: false,
-        };
-        let wide = painter
-            .paint(row, &Palette::STANDARD, 96, 1920, 1.0)
-            .unwrap();
-        assert_eq!(
-            wide.spoken,
-            "An agent is using this PC. ControlFreak is working. Esc to stop."
-        );
-        // Too narrow for one row: painted with two lines, so it says "Press".
-        let narrow = painter
-            .paint(row, &Palette::STANDARD, 96, 360, 1.0)
-            .unwrap();
-        assert_eq!(
-            narrow.spoken,
-            "An agent is using this PC. ControlFreak is working. Press Esc to stop."
-        );
-    }
-
-    #[test]
     fn recovery_fits_short_displays_at_large_text_sizes() {
         let painter = Painter::new().unwrap();
-        let full = TabView {
-            kind: TabKind::InputHeld,
-            admin: true,
-            expanded: true,
-        };
-        // The space the running tab gets, after its clearance from the display's edges.
+        let full = view(TabKind::InputHeld, true, true);
         for (width, height) in [(320, 640), (640, 360), (1280, 720)] {
             for dpi in [96, 144] {
-                let display = Monitor {
-                    left: 0,
-                    top: 0,
-                    right: scale_px(to_f(width), dpi),
-                    bottom: scale_px(to_f(height), dpi),
+                let monitor = Monitor::synthetic(
+                    scale_px(to_f(width), dpi),
+                    scale_px(to_f(height), dpi),
                     dpi,
-                };
-                let (room_x, room_y) = display.tab_space();
+                );
+                let (_, room) = monitor.tab_space();
                 for scale in [1.0, 2.0, 2.25] {
                     let layout = painter
-                        .layout_within(full, &Palette::STANDARD, dpi, room_x, room_y, scale)
+                        .layout(full, &Palette::STANDARD, monitor, scale)
                         .unwrap();
                     assert!(
-                        layout.width <= room_x && layout.height <= room_y,
+                        layout.width <= monitor.width() && layout.height <= room,
                         "{width}x{height} DIP at {dpi} DPI and {scale}x text is {}x{}",
                         layout.width,
                         layout.height
@@ -3101,11 +2476,6 @@ mod tests {
                 }
             }
         }
-        // With room to spare, all three steps stay.
-        let roomy = painter
-            .layout_within(full, &Palette::STANDARD, 96, 1920, 1080, 1.0)
-            .unwrap();
-        assert_eq!(roomy.texts.len(), 5, "title, status and three steps");
     }
 
     #[test]
@@ -3220,22 +2590,20 @@ mod tests {
 
     #[test]
     fn the_stopped_card_says_how_to_allow_input_and_who_cannot() {
-        let view = TabView {
-            kind: TabKind::Stopped,
-            admin: false,
-            expanded: true,
-        };
-        let words = spoken(view);
+        let stopped = view(TabKind::Stopped, false, true);
+        let words = spoken(stopped);
         assert!(words.starts_with("You stopped the agent."), "{words}");
         assert!(words.contains("Press Allow\u{a0}again with a mouse, touch or pen"));
         assert!(words.contains("screen reader or voice control"));
         assert!(words.contains("Restart your agent app"));
         assert!(!words.contains("Esc"), "nothing to stop: {words}");
         let painter = Painter::new().unwrap();
-        let tab = painter
-            .paint(view, &Palette::STANDARD, 96, 1920, 1.0)
+        let layout = painter
+            .layout(stopped, &Palette::STANDARD, display(96), 1.0)
             .unwrap();
-        assert_eq!(tab.spoken, words, "the window name is the painted words");
+        assert_eq!(layout.spoken, words, "the window name is the message");
+        assert_eq!(layout.texts.len(), 2, "both ways back are on the card");
+        assert_eq!(layout.control.unwrap().look.label, "allow again");
     }
 
     #[test]
@@ -3340,332 +2708,61 @@ mod tests {
         }
     }
 
-    /// Where the first baseline of a placed text lands in the bitmap.
-    fn baseline_of(text: &Text, y: f32) -> f32 {
-        let mut lines = [DWRITE_LINE_METRICS::default(); 4];
-        let mut count = 0;
-        // SAFETY: `lines` and `count` are writable locals for this synchronous call.
-        unsafe { text.layout.GetLineMetrics(Some(&mut lines), &raw mut count) }.unwrap();
-        y + lines[0].baseline
-    }
-
-    const SCALES: [u32; 5] = [96, 120, 144, 168, 192];
-
     #[test]
-    fn the_one_row_tab_keeps_its_running_text_and_its_stop_line_each_on_one_whole_pixel_baseline() {
-        let painter = Painter::new().unwrap();
-        for dpi in SCALES {
-            for admin in [false, true] {
-                let view = TabView {
-                    kind: TabKind::Working,
-                    admin,
-                    expanded: false,
-                };
-                let layout = painter
-                    .layout(view, &Palette::STANDARD, dpi, 3840, 1.0)
-                    .unwrap();
-                let esc = layout.esc.as_ref().unwrap();
-                let running: Vec<f32> = layout
-                    .texts
-                    .iter()
-                    .map(|placed| baseline_of(&placed.text, placed.y))
-                    .collect();
-                let stop_line: Vec<f32> = [&esc.press, &esc.key_text, &esc.to_stop]
-                    .into_iter()
-                    .map(|(text, _, y)| baseline_of(text, *y))
-                    .collect();
-                assert_eq!(running.len(), 2, "title and attribution");
-                for line in [&running, &stop_line] {
-                    for baseline in line {
-                        assert!(
-                            (baseline - line[0]).abs() < 0.01,
-                            "{dpi} DPI admin={admin}: {line:?}"
-                        );
-                        assert!(
-                            (baseline - baseline.round()).abs() < 0.01,
-                            "whole pixel at {dpi} DPI: {baseline}"
-                        );
-                    }
-                }
-                // The stop line is centred with its keycap, so its smaller type sits a little
-                // above the title's baseline, never far from it.
-                let lift = running[0] - stop_line[0];
-                assert!(
-                    (0.0..=2.0 * scale(dpi)).contains(&lift),
-                    "{dpi} DPI: stop line {lift} px above the title's baseline"
-                );
-            }
+    fn the_line_says_what_the_agent_does_and_who_owns_the_pc() {
+        let working = view(TabKind::Working, false, false);
+        let mut said = Vec::new();
+        for (code, doing) in (0_u8..).zip(Doing::ALL) {
+            assert_eq!(Doing::from_code(code), doing);
+            said.push(line_words(working, doing));
         }
+        assert_eq!(Doing::from_code(200), Doing::Working);
+        said.push(line_words(
+            view(TabKind::Working, false, true),
+            Doing::Typing,
+        ));
+        said.push(line_words(
+            view(TabKind::Waiting, false, false),
+            Doing::Typing,
+        ));
+        for (index, words) in said.iter().enumerate() {
+            assert!(words.contains("agent is"), "{words}");
+            assert!(!said[..index].contains(words), "{words} says one thing");
+        }
+        // The introduction names what happens to the PC before it names single actions.
+        assert_eq!(said[6], "an agent is using this PC");
     }
 
     #[test]
-    fn the_badge_the_chip_and_the_keycap_have_equal_space_above_and_below_in_the_one_row_tab() {
+    fn only_working_offers_the_stop_key_and_only_a_session_the_stop_control() {
         let painter = Painter::new().unwrap();
-        for dpi in SCALES {
-            for (kind, admin) in [(TabKind::Working, false), (TabKind::Waiting, true)] {
-                let view = TabView {
-                    kind,
-                    admin,
-                    expanded: false,
-                };
-                let layout = painter
-                    .layout(view, &Palette::STANDARD, dpi, 3840, 1.0)
-                    .unwrap();
-                let (_, top, _, bottom) = layout.body;
-                // Only working shows the keycap; waiting has none.
-                let key = layout.esc.as_ref().map(|esc| esc.key);
-                assert_eq!(key.is_some(), kind == TabKind::Working);
-                let key = key.map(|key| ("keycap", (key.1, key.3)));
-                let badge = (layout.badge.1, layout.badge.1 + layout.badge_size);
-                let chip = layout
-                    .chip
-                    .as_ref()
-                    .map(|(rect, _)| ("chip", (rect.1, rect.3)));
-                let parts = key.into_iter().chain([("badge", badge)]);
-                for (name, (y0, y1)) in parts.chain(chip) {
-                    let (above, below) = (y0 - top, bottom - y1);
-                    assert!(
-                        (above - below).abs() <= 1.0,
-                        "{dpi} DPI {kind:?}: {name} has {above} px above and {below} px below"
-                    );
-                }
-            }
-        }
-        // One row at 100%: 6 + a 22 px keycap + 6, and the label's capitals in the middle of
-        // the face above the lip.
-        assert_eq!(key_placement(22.0, 22.0, 1.0, 1.0), (11.0, 27.0));
-        assert_eq!(key_placement(44.0, 44.0, 2.0, 2.0), (22.0, 53.0));
-    }
-
-    #[test]
-    fn the_chip_and_the_rule_land_on_whole_pixels_at_every_scale() {
-        let painter = Painter::new().unwrap();
-        let whole = |value: f32| (value - value.round()).abs() < 0.001;
-        for dpi in SCALES {
-            for (expanded, width) in [(false, 3840), (true, 3840), (true, 360 * 2)] {
-                let view = TabView {
-                    kind: TabKind::Working,
-                    admin: true,
-                    expanded,
-                };
-                let layout = painter
-                    .layout(view, &Palette::STANDARD, dpi, width, 1.0)
-                    .unwrap();
-                let ((x0, y0, x1, y1), text) = layout.chip.as_ref().unwrap();
-                assert!(
-                    [*x0, *y0, *x1, *y1].into_iter().all(whole),
-                    "{dpi} DPI expanded={expanded}: chip at {:?}",
-                    (x0, y0, x1, y1)
-                );
-                let off_centre = text.x + text.text.width / 2.0 - (x0 + x1) / 2.0;
-                assert!(
-                    off_centre.abs() <= 0.51,
-                    "{dpi} DPI: chip text {off_centre} px off centre"
-                );
-                let (x0, y0, x1, y1) = layout.divider.unwrap();
-                assert!(
-                    [x0, y0, x1, y1].into_iter().all(whole),
-                    "{dpi} DPI expanded={expanded}: rule at {:?}",
-                    (x0, y0, x1, y1)
-                );
-            }
-        }
-    }
-
-    /// The opaque colour of a painted pixel, or `None` where the tab is not fully opaque.
-    fn pixel(tab: &mut PaintedTab, x: f32, y: f32) -> Option<Rgb> {
-        let width = tab.surface.width;
-        let [blue, green, red, alpha] =
-            tab.surface.pixels()[at_px(y) * width + at_px(x)].to_le_bytes();
-        (alpha == 255).then_some(Rgb(red, green, blue))
-    }
-
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn at_px(value: f32) -> usize {
-        // Test coordinates are small non-negative pixel positions inside a painted bitmap.
-        value.floor().max(0.0) as usize
-    }
-
-    /// Where the ink in `region` (left, top, right, bottom) of an opaque part of the bitmap has
-    /// its centre, taking each pixel as a mix of `paper` and `ink`.
-    fn ink_centre(
-        surface: &mut DibSurface,
-        (x0, y0, x1, y1): (usize, usize, usize, usize),
-        paper: Rgb,
-        ink: Rgb,
-    ) -> (f32, f32) {
-        let width = surface.width;
-        let pixels = surface.pixels();
-        let channels = |color: Rgb| [color.0, color.1, color.2].map(f32::from);
-        let (paper, ink) = (channels(paper), channels(ink));
-        let span: f32 = (0..3).map(|c| (ink[c] - paper[c]).powi(2)).sum();
-        let (mut weight, mut sum_x, mut sum_y) = (0.0_f32, 0.0_f32, 0.0_f32);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let [blue, green, red, _] = pixels[y * width + x].to_le_bytes();
-                let here = [red, green, blue].map(f32::from);
-                let cover: f32 = (0..3)
-                    .map(|c| (here[c] - paper[c]) * (ink[c] - paper[c]))
-                    .sum::<f32>()
-                    / span;
-                let cover = cover.clamp(0.0, 1.0);
-                weight += cover;
-                sum_x += cover * (count_px(x) + 0.5);
-                sum_y += cover * (count_px(y) + 0.5);
-            }
-        }
-        (sum_x / weight, sum_y / weight)
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn count_px(value: usize) -> f32 {
-        // Pixel indexes inside a tab bitmap are exactly representable.
-        value as f32
-    }
-
-    #[test]
-    fn the_pointer_sits_on_the_centre_of_its_badge_at_every_scale() {
-        // A unit square balances on its middle; the arrow balances left of the middle of its
-        // 13.8 x 20 box, which is why centring that box left it off-centre.
-        let square = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
-        assert_eq!(polygon_centroid(&square), (1.0, 1.0));
-        let (x, y) = polygon_centroid(&POINTER);
-        assert!(
-            (x - 5.857).abs() < 0.01 && (y - 11.401).abs() < 0.01,
-            "{x} {y}"
-        );
-
-        let painter = Painter::new().unwrap();
-        for dpi in SCALES {
-            for (kind, text_scale) in [
-                (TabKind::Working, 1.0),
-                (TabKind::Waiting, 1.0),
-                (TabKind::Reading, 1.0),
-                (TabKind::Working, 1.5),
-            ] {
-                let view = TabView {
-                    kind,
-                    admin: false,
-                    expanded: false,
-                };
-                let palette = Palette::STANDARD;
-                let layout = painter
-                    .layout(view, &palette, dpi, 7680, text_scale)
-                    .unwrap();
-                let mut tab = painter
-                    .paint(view, &palette, dpi, 7680, text_scale)
-                    .unwrap();
-                let (x, y) = layout.badge;
-                let size = layout.badge_size;
-                // Inside the badge's outline and rounded corners, where only the arrow is.
-                let inset = (2.6 * size / 18.0).ceil();
-                let region = (
-                    at_px(x + inset),
-                    at_px(y + inset),
-                    at_px(x + size - inset),
-                    at_px(y + size - inset),
-                );
-                let (paper, ink) = if kind == TabKind::Working {
-                    (layout.tones.badge, layout.tones.badge_ink)
-                } else {
-                    (palette.surface, layout.tones.badge)
-                };
-                let (ink_x, ink_y) = ink_centre(&mut tab.surface, region, paper, ink);
-                let (off_x, off_y) = (ink_x - (x + size / 2.0), ink_y - (y + size / 2.0));
-                assert!(
-                    off_x.abs() < 0.2 && off_y.abs() < 0.2,
-                    "{dpi} DPI {kind:?} at {text_scale}x text: the arrow is ({off_x}, {off_y}) \
-                     px off the badge centre"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_rim_is_one_crisp_line_inside_the_body_at_every_scale() {
-        let painter = Painter::new().unwrap();
-        let view = TabView {
-            kind: TabKind::Working,
-            admin: false,
-            expanded: true,
+        let label = |kind| {
+            painter
+                .layout(
+                    view(kind, false, false),
+                    &Palette::STANDARD,
+                    display(120),
+                    1.0,
+                )
+                .unwrap()
+                .control
+                .map(|control| control.look.label)
         };
-        let night = Palette::high_contrast(
-            Rgb(0, 0, 0),
-            Rgb(255, 255, 255),
-            Rgb(0x1a, 0xeb, 0xff),
-            Rgb(0, 0, 0),
+        for kind in ALL_KINDS {
+            let expected = match kind {
+                TabKind::Working => Some("esc to stop"),
+                TabKind::Waiting => Some("stop"),
+                TabKind::Stopped => Some("allow again"),
+                _ => None,
+            };
+            assert_eq!(label(kind), expected, "{kind:?}");
+        }
+        painter.set_esc_hint(false);
+        assert_eq!(
+            label(TabKind::Working),
+            Some("stop"),
+            "no hook, no promise of a key"
         );
-        for palette in [Palette::STANDARD, night] {
-            for dpi in SCALES {
-                let layout = painter.layout(view, &palette, dpi, 3840, 1.0).unwrap();
-                let mut tab = painter.paint(view, &palette, dpi, 3840, 1.0).unwrap();
-                let (left, top, right, bottom) = layout.body;
-                let rim = layout.rim_width;
-                let middle = f32::midpoint(top, bottom);
-                let what = format!("{dpi} DPI high_contrast={}", palette.high_contrast);
-                // Every rim pixel is the rim colour at full strength, on the left, the right and
-                // along the bottom, and the surface starts right after it.
-                for (x, y) in [
-                    (left, middle),
-                    (left + rim - 1.0, middle),
-                    (right - 1.0, middle),
-                    (f32::midpoint(left, right), bottom - 1.0),
-                ] {
-                    assert_eq!(pixel(&mut tab, x, y), Some(layout.tones.rim), "{what}");
-                }
-                assert_eq!(
-                    pixel(&mut tab, left + rim, middle),
-                    Some(palette.surface),
-                    "{what}"
-                );
-                assert_eq!(
-                    pixel(&mut tab, left - 1.0, middle),
-                    None,
-                    "{what}: nothing opaque outside the body"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_shoulders_flare_under_the_lamp_as_they_do_without_one() {
-        let painter = Painter::new().unwrap();
-        for dpi in SCALES {
-            for kind in [TabKind::Working, TabKind::InputHeld, TabKind::Reading] {
-                let view = TabView {
-                    kind,
-                    admin: false,
-                    expanded: kind == TabKind::InputHeld,
-                };
-                let layout = painter
-                    .layout(view, &Palette::STANDARD, dpi, 3840, 1.0)
-                    .unwrap();
-                let mut tab = painter
-                    .paint(view, &Palette::STANDARD, dpi, 3840, 1.0)
-                    .unwrap();
-                let (left, top, right, _) = layout.body;
-                assert!(
-                    (top - layout.lamp.map_or(0.0, |lamp| to_f(lamp.height()))).abs() < 0.001,
-                    "the body starts under the lamp and its keyline"
-                );
-                let near = (1.5 * layout.s).round();
-                let beyond = layout.shoulder + 2.0;
-                for (inside, outside) in [
-                    (left - near, left - beyond),
-                    (right + near - 1.0, right + beyond - 1.0),
-                ] {
-                    assert!(
-                        pixel(&mut tab, inside, top).is_some(),
-                        "{dpi} DPI {kind:?}: the shoulder is solid in the first row under the \
-                         lamp"
-                    );
-                    assert!(
-                        pixel(&mut tab, outside, top).is_none(),
-                        "{dpi} DPI {kind:?}: and ends at its tip"
-                    );
-                }
-            }
-        }
     }
 
     /// WCAG relative luminance contrast of two colours, 1 to 21.
@@ -3686,120 +2783,78 @@ mod tests {
     }
 
     #[test]
-    fn every_badge_symbol_stands_out_from_what_it_is_drawn_on() {
+    fn words_stay_readable_on_their_pale_edge_and_on_every_face() {
         let palette = Palette::STANDARD;
-        for kind in ALL_KINDS {
-            for admin in [false, true] {
-                let view = TabView {
-                    kind,
-                    admin,
-                    expanded: true,
-                };
-                let tones = tones(view, &palette);
-                // An outlined or bare badge is drawn in the badge colour on the tab; a filled
-                // one carries its symbol in the badge's ink.
-                let (symbol, ground) = match content(view).badge {
-                    Badge::Pointer { filled: false } | Badge::Stop => {
-                        (tones.badge, palette.surface)
-                    }
-                    _ => (tones.badge_ink, tones.badge),
-                };
-                let ratio = contrast(symbol, ground);
-                assert!(ratio >= 3.0, "{kind:?} admin={admin}: {ratio}:1");
+        for tone in [
+            PenTone::Session { admin: false },
+            PenTone::Session { admin: true },
+            PenTone::Warning,
+        ] {
+            let words = contrast(word_color(tone, &palette), palette.paper);
+            assert!(words >= 4.5, "{tone:?} words are {words}:1");
+            let line = contrast(pen_inks(tone, &palette).ink, palette.paper);
+            assert!(line >= 3.0, "{tone:?} line is {line}:1");
+            for state in ButtonState::ALL {
+                let (fill, ink) = button_tones(state, tone, &palette);
+                let label = contrast(ink, fill);
+                assert!(label >= 3.9, "{tone:?} {state:?} label is {label}:1");
             }
+        }
+        assert!(contrast(palette.quiet, palette.paper) >= 4.5);
+    }
+
+    fn look(label: &'static str, dpi: u32) -> ControlLook {
+        ControlLook {
+            label,
+            admin: false,
+            dpi,
+            text_scale: 1.0,
+            width: scale_px(120.0, dpi),
+            height: scale_px(32.0, dpi),
         }
     }
 
     #[test]
-    fn the_stop_button_is_a_rounded_piece_of_the_tab_with_a_centred_label() {
-        assert_eq!(label_placement((104.0, 32.0), 72.0, 14.0), (16.0, 21.0));
-        assert_eq!(label_placement((208.0, 64.0), 143.0, 28.0), (33.0, 42.0));
-
+    fn a_control_is_a_filled_box_with_three_faces() {
         let painter = Painter::new().unwrap();
-        let palette = Palette::STANDARD;
         for dpi in SCALES {
-            let (width, height) = (scale_px(104.0, dpi), scale_px(32.0, dpi));
+            let look = look("esc to stop", dpi);
             let mut fills = Vec::new();
             for state in ButtonState::ALL {
                 let mut face = painter
-                    .paint_button("Stop agent", state, &palette, dpi, 1.0, (width, height))
+                    .paint_button(look, state, &Palette::STANDARD)
                     .unwrap();
-                let (fill, rim, ink) = button_tones(state, &palette);
-                let row = |y: i32| usize::try_from(y * width).unwrap();
-                let column = |x: i32| usize::try_from(x).unwrap();
+                let width = face.width;
+                let (fill, _) =
+                    button_tones(state, PenTone::Session { admin: false }, &Palette::STANDARD);
+                let inside = usize::try_from(scale_px(8.0, dpi)).unwrap();
+                let middle = face.height / 2 * width + inside;
                 let pixels = face.pixels();
-                assert_eq!(pixels[0] >> 24, 0, "{dpi} DPI: the corners are cut round");
-                let opaque = |color: Rgb| {
-                    0xff00_0000
-                        | u32::from(color.0) << 16
-                        | u32::from(color.1) << 8
-                        | u32::from(color.2)
-                };
-                assert_eq!(
-                    pixels[column(width / 2)],
-                    opaque(rim),
-                    "{dpi} DPI {state:?}: the rim is the outermost row at full strength"
-                );
-                let beside_label = row(height / 2) + column(scale_px(8.0, dpi));
-                assert_eq!(pixels[beside_label], opaque(fill), "{dpi} DPI {state:?}");
-                fills.push(pixels[beside_label]);
-                let inset = usize::try_from(scale_px(8.0, dpi)).unwrap();
-                let region = (
-                    inset,
-                    inset / 2,
-                    usize::try_from(width).unwrap() - inset,
-                    usize::try_from(height).unwrap() - inset / 2,
-                );
-                let (ink_x, _) = ink_centre(&mut face, region, fill, ink);
-                assert!(
-                    (ink_x - to_f(width) / 2.0).abs() <= 1.0,
-                    "{dpi} DPI {state:?}: the label's ink is centred at {ink_x} of {width}"
-                );
-                assert!(contrast(ink, fill) >= 4.5 && contrast(rim, palette.surface) >= 3.0);
+                assert_eq!(pixels[0], 0, "{dpi} DPI: nothing outside the box");
+                // Layered windows let clicks through wherever nothing is painted, so the box has
+                // to be filled.
+                let [blue, green, red, alpha] = pixels[middle].to_le_bytes();
+                assert!(alpha >= 240, "{dpi} DPI {state:?}: {alpha}");
+                for (drawn, wanted) in [(red, fill.0), (green, fill.1), (blue, fill.2)] {
+                    let expected = f32::from(wanted) * f32::from(alpha) / 255.0;
+                    assert!((f32::from(drawn) - expected).abs() <= 3.0);
+                }
+                fills.push(pixels[middle]);
             }
             assert!(
                 fills[0] != fills[1] && fills[0] != fills[2] && fills[1] != fills[2],
                 "rest, hot and pressed are three different faces"
             );
         }
-        let contrast_theme =
+        let theme =
             Palette::high_contrast(Rgb(0, 0, 0), Rgb(255, 255, 255), Rgb(1, 2, 3), Rgb(4, 5, 6));
+        let tones = |state| button_tones(state, PenTone::Session { admin: true }, &theme);
+        assert_eq!(tones(ButtonState::Rest), (Rgb(0, 0, 0), Rgb(255, 255, 255)));
         assert_eq!(
-            button_tones(ButtonState::Rest, &contrast_theme),
-            (Rgb(0, 0, 0), Rgb(255, 255, 255), Rgb(255, 255, 255))
-        );
-        assert_eq!(
-            button_tones(ButtonState::Hot, &contrast_theme),
-            (Rgb(1, 2, 3), Rgb(255, 255, 255), Rgb(4, 5, 6)),
+            tones(ButtonState::Hot),
+            (Rgb(1, 2, 3), Rgb(4, 5, 6)),
             "High Contrast uses only the theme's own colours"
         );
-    }
-
-    #[test]
-    fn the_badge_grows_with_text_size_up_to_half_again() {
-        let painter = Painter::new().unwrap();
-        let view = TabView {
-            kind: TabKind::Working,
-            admin: false,
-            expanded: true,
-        };
-        let size = |scale| {
-            painter
-                .layout(view, &Palette::STANDARD, 96, 3840, scale)
-                .unwrap()
-                .badge_size
-        };
-        assert!((size(1.0) - 18.0).abs() < f32::EPSILON);
-        assert!((size(1.25) - 23.0).abs() < f32::EPSILON);
-        assert!((size(2.0) - 27.0).abs() < f32::EPSILON);
-    }
-
-    fn lamp_rows_are_opaque(tab: &mut PaintedTab, lamp: LampGeometry) -> bool {
-        let width = usize::try_from(tab.width).unwrap();
-        let rows = usize::try_from(lamp.height()).unwrap();
-        tab.surface.pixels()[..width * rows]
-            .iter()
-            .all(|pixel| *pixel >> 24 == 255)
     }
 
     #[test]
@@ -3812,18 +2867,19 @@ mod tests {
         assert!(!target_lost(&Ok(())));
 
         let painter = Painter::new().unwrap();
-        let view = TabView {
-            kind: TabKind::Working,
-            admin: false,
-            expanded: true,
+        let paint = || {
+            painter
+                .paint(
+                    view(TabKind::Working, false, true),
+                    &Palette::STANDARD,
+                    display(96),
+                    1.0,
+                )
+                .unwrap()
         };
-        let mut before = painter
-            .paint(view, &Palette::STANDARD, 96, 1920, 1.0)
-            .unwrap();
+        let mut before = paint();
         painter.target.replace(create_target(&painter.d2d).unwrap());
-        let mut after = painter
-            .paint(view, &Palette::STANDARD, 96, 1920, 1.0)
-            .unwrap();
+        let mut after = paint();
         assert!(
             before.surface.rgba_rows() == after.surface.rgba_rows(),
             "a rebuilt target draws the same tab"
@@ -3831,125 +2887,38 @@ mod tests {
     }
 
     #[test]
-    fn painter_draws_every_state_with_the_bundled_font() {
+    fn painter_draws_every_state_with_the_bundled_fonts() {
         let painter = Painter::new().unwrap();
-        assert!(painter.uses_inter(), "Inter loads from memory");
-        for palette in [
-            Palette::STANDARD,
-            Palette::high_contrast(
-                Rgb(0, 0, 0),
-                Rgb(255, 255, 255),
-                Rgb(0x1a, 0xeb, 0xff),
-                Rgb(0, 0, 0),
-            ),
-        ] {
+        assert!(painter.bundled, "the bundled fonts load");
+        for dpi in [96, 144] {
             for kind in ALL_KINDS {
-                for (expanded, admin) in [(true, false), (false, true)] {
-                    let view = TabView {
-                        kind,
-                        admin,
-                        expanded,
+                for admin in [false, true] {
+                    let monitor = display(dpi);
+                    let view = view(kind, admin, true);
+                    let mut tab = painter
+                        .paint(view, &Palette::STANDARD, monitor, 1.0)
+                        .unwrap();
+                    let width = tab.surface.width;
+                    let pixels = tab.surface.pixels();
+                    let ink = pixels.iter().filter(|pixel| *pixel >> 24 == 255).count();
+                    assert!(ink > 200, "{view:?} at {dpi} DPI painted {ink} pixels");
+                    // The line runs up to the words from both ends of the tab, or not at all.
+                    let row = |x: usize| {
+                        (0..usize::try_from(scale_px(30.0, dpi)).unwrap())
+                            .any(|y| pixels[y * width + x] >> 24 == 255)
                     };
-                    let mut tab = painter.paint(view, &palette, 144, 2560, 1.0).unwrap();
-                    let opaque = tab
-                        .surface
-                        .pixels()
-                        .iter()
-                        .filter(|pixel| **pixel >> 24 == 255)
-                        .count();
-                    assert!(
-                        opaque > tab.surface.pixels().len() / 3,
-                        "{view:?} paints an opaque body"
-                    );
-                    if !matches!(
-                        kind,
-                        TabKind::HandedBack { .. } | TabKind::Stopped | TabKind::Reading
-                    ) {
-                        // The tab's own lamp segment is opaque edge to edge, so it meets the
-                        // helper's lamp without a seam.
-                        let lamp = if kind == TabKind::InputHeld {
-                            warning_geometry(144)
-                        } else {
-                            lamp_geometry(144, palette.high_contrast, admin)
-                        };
-                        assert!(lamp_rows_are_opaque(&mut tab, lamp), "{view:?}");
-                    }
+                    let line = line_style(view, &Palette::STANDARD).is_some();
+                    assert_eq!(row(1), line, "{view:?}: left end");
+                    assert_eq!(row(width - 2), line, "{view:?}: right end");
                 }
             }
         }
-    }
-
-    #[test]
-    fn only_working_offers_the_stop_key() {
-        let painter = Painter::new().unwrap();
-        for (expanded, admin) in [(true, false), (false, false), (true, true), (false, true)] {
-            let layout = |kind| {
-                painter
-                    .layout(
-                        TabView {
-                            kind,
-                            admin,
-                            expanded,
-                        },
-                        &Palette::STANDARD,
-                        120,
-                        3840,
-                        1.0,
-                    )
-                    .unwrap()
-            };
-            let working = layout(TabKind::Working);
-            let waiting = layout(TabKind::Waiting);
-            assert!(working.esc.is_some() && working.spoken.contains("Esc to stop"));
-            assert!(
-                waiting.esc.is_none() && !waiting.spoken.contains("Esc"),
-                "expanded {expanded}, admin {admin}: {}",
-                waiting.spoken
-            );
-        }
-    }
-
-    #[test]
-    fn compact_tab_is_one_row_and_narrow_displays_stack_instead_of_clipping() {
-        let painter = Painter::new().unwrap();
-        let view = |expanded| TabView {
-            kind: TabKind::Waiting,
-            admin: true,
-            expanded,
-        };
-        let compact = painter
-            .paint(view(false), &Palette::STANDARD, 96, 1920, 1.0)
-            .unwrap();
-        let expanded = painter
-            .paint(view(true), &Palette::STANDARD, 96, 1920, 1.0)
-            .unwrap();
-        assert!(compact.surface.height < expanded.surface.height);
-        let narrow = painter
-            .paint(view(true), &Palette::STANDARD, 96, 360, 1.0)
-            .unwrap();
-        assert!(narrow.width <= 360, "fits the display");
-        assert!(
-            narrow.surface.height > expanded.surface.height,
-            "the stop line moves below the message"
-        );
-        let narrow_compact = painter
-            .paint(view(false), &Palette::STANDARD, 96, 360, 1.0)
-            .unwrap();
-        assert_eq!(
-            narrow_compact.surface.height, narrow.surface.height,
-            "one row gives way to the stacked tab"
-        );
-        let large_text = painter
-            .paint(view(true), &Palette::STANDARD, 96, 1280, 2.0)
-            .unwrap();
-        assert!(large_text.width <= 1280);
     }
 
     /// Writes synthetic renders for design review. Set `CONTROLFREAK_INDICATOR_RENDERS` to a
     /// folder.
     #[test]
     #[ignore = "writes PNG renders for design review"]
-    #[allow(clippy::too_many_lines)]
     fn render_review_pngs() {
         let Some(folder) = std::env::var_os("CONTROLFREAK_INDICATOR_RENDERS") else {
             return;
@@ -3963,12 +2932,6 @@ mod tests {
             Rgb(0xd6, 0xb4, 0xfd),
             Rgb(0x2b, 0x2b, 0x2b),
         );
-        let desert = Palette::high_contrast(
-            Rgb(0xff, 0xfa, 0xef),
-            Rgb(0x3d, 0x3d, 0x3d),
-            Rgb(0x90, 0x39, 0x09),
-            Rgb(0xff, 0xf5, 0xe3),
-        );
         let names = [
             ("working", TabKind::Working),
             ("waiting", TabKind::Waiting),
@@ -3979,159 +2942,41 @@ mod tests {
             ("stopped", TabKind::Stopped),
             ("reading", TabKind::Reading),
         ];
-        let mut cases = Vec::new();
-        // Only views TabModel can produce: stopping and the input-held warning always have two
-        // lines or more, a handback never carries the administrator chip, only the handback
-        // after a stop has two lines, and reading the screen is one row without a chip.
-        let occurs = |view: TabView| match view.kind {
-            TabKind::Stopping | TabKind::InputHeld => view.expanded,
-            TabKind::HandedBack { after_stop } => !view.admin && view.expanded == after_stop,
-            TabKind::Reading => !view.admin && !view.expanded,
-            TabKind::Stopped => !view.admin && view.expanded,
-            _ => true,
-        };
-        for (name, kind) in names {
-            for admin in [false, true] {
-                for expanded in [true, false] {
-                    if !occurs(TabView {
-                        kind,
-                        admin,
-                        expanded,
-                    }) {
-                        continue;
-                    }
-                    for dpi in [96, 120, 144] {
-                        cases.push((
-                            format!(
-                                "{name}{}{}-{dpi}",
-                                if admin { "-admin" } else { "" },
-                                if expanded { "" } else { "-compact" }
-                            ),
-                            TabView {
-                                kind,
-                                admin,
-                                expanded,
-                            },
-                            Palette::STANDARD,
-                            dpi,
-                            3840,
-                            1.0,
-                        ));
-                    }
-                }
-            }
-        }
-        for (palette_name, palette) in [("night", night), ("desert", desert)] {
+        let mut surfaces: Vec<(String, DibSurface)> = Vec::new();
+        painter.set_doing(Doing::Typing);
+        for (palette_name, palette) in [("", Palette::STANDARD), ("hc-", night)] {
             for (name, kind) in names {
-                for admin in [false, true] {
-                    for expanded in [true, false] {
-                        let view = TabView {
-                            kind,
-                            admin,
-                            expanded,
-                        };
-                        if !occurs(view) {
-                            continue;
-                        }
-                        cases.push((
-                            format!(
-                                "hc-{palette_name}-{name}{}{}",
-                                if admin { "-admin" } else { "" },
-                                if expanded { "" } else { "-compact" }
-                            ),
-                            view,
-                            palette,
-                            96,
-                            3840,
-                            1.0,
-                        ));
-                    }
-                }
-            }
-        }
-        for (name, kind, admin, width, text) in [
-            ("narrow-420-working", TabKind::Working, false, 420, 1.0),
-            ("narrow-320-waiting-admin", TabKind::Waiting, true, 320, 1.0),
-            ("narrow-320-held-admin", TabKind::InputHeld, true, 320, 1.0),
-            ("text-200-waiting-admin", TabKind::Waiting, true, 1280, 2.0),
-            ("text-200-held", TabKind::InputHeld, false, 1280, 2.0),
-            ("text-200-narrow-held", TabKind::InputHeld, false, 640, 2.0),
-        ] {
-            cases.push((
-                name.to_owned(),
-                TabView {
-                    kind,
-                    admin,
-                    expanded: true,
-                },
-                Palette::STANDARD,
-                96,
-                width,
-                text,
-            ));
-        }
-        let mut tabs: Vec<(String, PaintedTab)> = cases
-            .into_iter()
-            .map(|(name, view, palette, dpi, width, text)| {
-                (
-                    name,
-                    painter.paint(view, &palette, dpi, width, text).unwrap(),
-                )
-            })
-            .collect();
-        // A display too short for the whole warning at a large text size.
-        for (name, admin, text) in [
-            ("short-640x360-held", false, 2.0),
-            ("short-640x360-held-admin", true, 2.25),
-        ] {
-            let display = Monitor {
-                left: 0,
-                top: 0,
-                right: 640,
-                bottom: 360,
-                dpi: 96,
-            };
-            let view = TabView {
-                kind: TabKind::InputHeld,
-                admin,
-                expanded: true,
-            };
-            let tab = painter
-                .paint_with_lamp(
-                    view,
-                    &Palette::STANDARD,
-                    96,
-                    display.tab_space(),
-                    text,
-                    true,
-                )
-                .unwrap();
-            tabs.push((name.to_owned(), tab));
-        }
-        let mut surfaces: Vec<(String, DibSurface)> = tabs
-            .into_iter()
-            .map(|(name, tab)| (name, tab.surface))
-            .collect();
-        // The Stop button that hangs under the working and waiting tabs, and Allow again under
-        // the user's stop, in each of their looks.
-        for (palette_name, palette) in [("", Palette::STANDARD), ("hc-night-", night)] {
-            for (state_name, state) in [
-                ("rest", ButtonState::Rest),
-                ("hot", ButtonState::Hot),
-                ("pressed", ButtonState::Pressed),
-            ] {
-                for dpi in [96, 120, 144] {
-                    let size = (scale_px(104.0, dpi), scale_px(32.0, dpi));
-                    for (button, label) in [("stop", "Stop agent"), ("allow-again", "Allow again")]
-                    {
-                        let face = painter
-                            .paint_button(label, state, &palette, dpi, 1.0, size)
+                for (dpi, admin, width, scale) in [
+                    (96, false, 1920, 1.0),
+                    (144, true, 2880, 1.0),
+                    (96, true, 420, 1.0),
+                    (96, false, 1920, 2.0),
+                ] {
+                    let monitor = Monitor::synthetic(width, 1032, dpi);
+                    let mut tab = painter
+                        .paint(view(kind, admin, false), &palette, monitor, scale)
+                        .unwrap();
+                    // The control is a window of its own; put it where it goes.
+                    if let Some(control) = tab.control {
+                        let mut face = painter
+                            .paint_button(control.look, ButtonState::Rest, &palette)
                             .unwrap();
-                        surfaces.push((
-                            format!("{palette_name}{button}-button-{state_name}-{dpi}"),
-                            face,
-                        ));
+                        let (stride, from) = (tab.surface.width, face.width);
+                        let left = usize::try_from(control.left).unwrap();
+                        let top = usize::try_from(control.top).unwrap();
+                        let pixels = tab.surface.pixels();
+                        for (row, line) in face.pixels().chunks_exact(from).enumerate() {
+                            for (x, pixel) in line.iter().enumerate() {
+                                if pixel >> 24 > 0 {
+                                    pixels[(top + row) * stride + left + x] = *pixel;
+                                }
+                            }
+                        }
                     }
+                    surfaces.push((
+                        format!("{palette_name}{name}-{dpi}-{width}-{scale}"),
+                        tab.surface,
+                    ));
                 }
             }
         }

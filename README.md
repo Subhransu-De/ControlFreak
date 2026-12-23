@@ -58,8 +58,8 @@ See all 29 tools in the [tool reference](https://github.com/Subhransu-De/Control
 | Check the app it just built | Clicks through the app's window and takes a screenshot of each step. |
 | Work across monitors and desktops | Finds windows on every display and switches virtual desktops. |
 
-While an agent is in control, a turquoise line runs along the top of every display with a tab
-that says "An agent is using this PC". Press Esc while the agent is working, or click the **Stop agent** button on the tab, to stop it. While the tab says the agent is waiting, Esc goes to your application. The agent cannot press either: ControlFreak ignores injected input for both. After your stop, the agent can still read the screen but cannot send input until you press **Allow again** on the tab with a mouse, touch or pen, or restart ControlFreak from your MCP client (its server restart control, or quit and reopen the client). With a screen reader or voice control, restart the client: Allow again takes only a mouse, touch or pen. Do not end the process by hand.
+While an agent is in control, a blue pen line runs around every display, with words at the top
+that say what the agent is doing. Press Esc while the agent is working, or click the **Stop agent** button beside the words, to stop it. While they say the agent is waiting, Esc goes to your application. The agent cannot press either: ControlFreak ignores injected input for both. After your stop, the agent can still read the screen but cannot send input until you press **Allow again** at the top of the screen with a mouse, touch or pen, or restart ControlFreak from your MCP client (its server restart control, or quit and reopen the client). With a screen reader or voice control, restart the client: Allow again takes only a mouse, touch or pen. Do not end the process by hand.
 
 ## Install
 

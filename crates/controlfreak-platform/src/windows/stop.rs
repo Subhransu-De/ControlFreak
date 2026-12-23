@@ -1,6 +1,7 @@
 #![allow(unsafe_code)]
 
-//! The session tab, its Stop and Allow again controls and the physical-Esc monitor.
+//! The session tab, its Stop and Allow again controls and the physical-Esc monitor. The tab is the
+//! words in the middle of the control line's top side, with the piece of line beside them.
 //!
 //! Two threads, so a slow paint can never delay a keystroke. The tab thread paints the tab and
 //! its controls and owns every window. The Esc thread owns the low-level keyboard hook, and only
@@ -12,7 +13,7 @@ use std::{
     collections::HashMap,
     io,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -62,10 +63,11 @@ use windows::{
 
 use super::desktop::virtual_desktop_manager;
 use super::indicator::{
-    Activity, ButtonState, DibSurface, FADE_IN, FADE_IN_FROM, Monitor, PaintedTab, Painter,
-    Palette, READING, StopStatus, TabInputs, TabKind, TabModel, TabView, animations_enabled,
-    enumerate_monitors, read_monitors, spoken, text_scale, usable_monitors,
+    Activity, ButtonState, ControlLook, DibSurface, Doing, FADE_IN, FADE_IN_FROM, Monitor,
+    PaintedTab, Painter, Palette, READING, StopStatus, TabInputs, TabKind, TabModel, TabView,
+    animations_enabled, enumerate_monitors, read_monitors, spoken, text_scale, usable_monitors,
 };
+use super::mark::Mark;
 use super::win32::{ComApartment, windows_error};
 
 const CLASS_NAME: windows::core::PCWSTR = w!("ControlFreakUserStop");
@@ -75,7 +77,7 @@ const CLASS_NAME: windows::core::PCWSTR = w!("ControlFreakUserStop");
 const POLL_INTERVAL_MS: u32 = 100;
 /// Frame interval while a tab fades in or out.
 const FADE_FRAME_MS: u32 = 16;
-/// The tab fades in with the lamp, and fades out over the same short time.
+/// The tab fades in with the line, and fades out over the same short time.
 const TAB_FADE: Duration = FADE_IN;
 /// While a tab is shown, display, contrast, text-size and animation settings and the foreground
 /// desktop are re-read at least this often, and at once when Windows announces a change.
@@ -83,13 +85,12 @@ const SETTINGS_INTERVAL: Duration = Duration::from_millis(500);
 /// With nothing shown the tab thread has nothing to follow: Windows announces display and
 /// setting changes as messages, and a session wakes the thread. This is only a safety net.
 const IDLE_SETTINGS_INTERVAL: Duration = Duration::from_secs(2);
-/// The label of the Stop button, which is also its accessible name.
-const STOP_BUTTON_LABEL: &str = "Stop agent";
+/// The accessible name of the Stop button. It stays the same while the painted label says whether
+/// Esc stops the agent too.
+const STOP_BUTTON_NAME: &str = "Stop agent";
 /// The window class of the Allow again control. Deliberately not `BUTTON`: see [`ButtonRole`].
 const ALLOW_AGAIN_CLASS: windows::core::PCWSTR = w!("ControlFreakAllowAgain");
-/// The words painted on the Allow again control.
-const ALLOW_AGAIN_LABEL: &str = "Allow again";
-/// Its accessible name, which says that assistive technology cannot press it.
+/// The accessible name of the Allow again control, which says that assistive technology cannot press it.
 const ALLOW_AGAIN_NAME: &str = "Allow again, with a mouse, touch or pen only";
 /// Identifies this module's subclass on the Stop button.
 const BUTTON_SUBCLASS_ID: usize = 0x5354_4f50;
@@ -187,8 +188,14 @@ pub struct SessionSignals {
     announce_read: AtomicBool,
     /// The tab shows "Esc to stop". Written by the tab thread, read by the Esc hook.
     esc_hint: AtomicBool,
+    /// What the running action does, a [`Doing`]. Only words: nothing is decided by it.
+    doing: AtomicU8,
+    /// Draws a mark around what an action touched, while a glow helper runs.
+    marks: Mutex<Option<MarkSink>>,
     elevated: bool,
 }
+
+type MarkSink = Box<dyn Fn(Mark) + Send>;
 
 impl SessionSignals {
     pub fn new(elevated: bool) -> Self {
@@ -198,6 +205,8 @@ impl SessionSignals {
             ui_thread: AtomicU32::new(0),
             announce_read: AtomicBool::new(false),
             esc_hint: AtomicBool::new(false),
+            doing: AtomicU8::new(0),
+            marks: Mutex::new(None),
             elevated,
         }
     }
@@ -218,6 +227,36 @@ impl SessionSignals {
         self.activity
             .store(if acting { 2 } else { 1 }, Ordering::SeqCst);
         self.wake();
+    }
+
+    /// Sends every later mark to `sink`, which must return at once: it is called between the steps
+    /// of an action. It replaces the sink of an earlier helper.
+    pub fn draw_marks_with(&self, sink: impl Fn(Mark) + Send + 'static) {
+        *self.marks.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(sink));
+    }
+
+    /// Records what the action that now runs does, for the words on the line.
+    pub(super) fn begin(&self, doing: Doing) {
+        if self.doing.swap(doing as u8, Ordering::AcqRel) != doing as u8 {
+            self.wake();
+        }
+    }
+
+    /// Draws a mark around what an action touched. A mark is decoration: nothing waits for it and
+    /// nothing fails without it.
+    pub(super) fn mark(&self, mark: Mark) {
+        if let Some(sink) = self
+            .marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            sink(mark);
+        }
+    }
+
+    fn doing(&self) -> Doing {
+        Doing::from_code(self.doing.load(Ordering::Acquire))
     }
 
     /// Records that the indicator was hidden at the end of a session.
@@ -724,8 +763,8 @@ impl Drop for NativeStop {
 }
 
 /// The tab on one display: a click-through, capture-excluded layered window centred on the
-/// display's top edge, hanging from the lamp the glow helper draws there. Its Stop button is the
-/// one part that takes clicks.
+/// display's top edge, in the gap the glow helper leaves in its line there. Its control is the one
+/// part that takes clicks.
 struct TabWindow {
     hwnd: HWND,
     monitor: Monitor,
@@ -736,52 +775,22 @@ struct TabWindow {
     name: String,
     button: TabButton,
     allow_again: TabButton,
-    text_scale: f32,
 }
 
-/// Size of a tab control (Stop or Allow again) in physical pixels for one display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ButtonMetrics {
-    width: i32,
-    height: i32,
-    /// Space between the tab body and the button.
-    gap: i32,
-}
-
-/// The button grows with the display's DPI and with the Windows text size, so its label never
-/// clips.
-fn button_metrics(dpi: u32, text_scale: f32) -> ButtonMetrics {
-    let dpi_scale = f64::from(dpi.max(96)) / 96.0;
-    let text = f64::from(text_scale.clamp(1.0, 2.25));
-    let px = |dip: f64, scale: f64| -> i32 {
-        // Small positive DIP values times a bounded scale.
-        #[allow(clippy::cast_possible_truncation)]
-        let value = (dip * scale).round() as i32;
-        value
-    };
-    ButtonMetrics {
-        width: px(104.0, dpi_scale * text),
-        height: px(32.0, dpi_scale * text),
-        gap: px(6.0, dpi_scale),
-    }
-}
-
-/// Where the button goes: centred under the tab body, kept inside the display. `None` when the
-/// display is too short to show it.
-fn button_origin(
+/// Where a control painted at `(left, top)` of its tab goes: beside the words, kept inside the
+/// display. `None` when the display is too small to show it.
+fn control_origin(
     monitor: Monitor,
-    tab_left: i32,
-    tab_width: i32,
-    body_bottom: i32,
-    metrics: ButtonMetrics,
+    tab: POINT,
+    (left, top): (i32, i32),
+    look: ControlLook,
 ) -> Option<POINT> {
-    let y = monitor.top + body_bottom + metrics.gap;
-    if y + metrics.height > monitor.bottom || metrics.width > monitor.width() {
+    let y = tab.y + top;
+    if y + look.height > monitor.bottom || look.width > monitor.width() {
         return None;
     }
-    let centred = tab_left + (tab_width - metrics.width) / 2;
     Some(POINT {
-        x: centred.clamp(monitor.left, monitor.right - metrics.width),
+        x: (tab.x + left).clamp(monitor.left, monitor.right - look.width),
         y,
     })
 }
@@ -840,16 +849,9 @@ enum ButtonRole {
 }
 
 impl ButtonRole {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Stop => STOP_BUTTON_LABEL,
-            Self::AllowAgain => ALLOW_AGAIN_LABEL,
-        }
-    }
-
     const fn accessible_name(self) -> &'static str {
         match self {
-            Self::Stop => STOP_BUTTON_LABEL,
+            Self::Stop => STOP_BUTTON_NAME,
             Self::AllowAgain => ALLOW_AGAIN_NAME,
         }
     }
@@ -866,14 +868,13 @@ impl ButtonRole {
 /// module's own class instead, so only a mouse, finger or pen can press it (see [`ButtonRole`]).
 ///
 /// The window text is the accessible name; the picture and the press are handled here. Both are
-/// layered and show faces the tab's painter made, so they have the tab's colours, type and
-/// rounded corners. The press is tracked here (see [`pointer_message`]), because a top-level
+/// layered and show faces the tab's painter made, so they have the tab's ink, hand and paper. The press is tracked here (see [`pointer_message`]), because a top-level
 /// button reports its click to the desktop window, where nothing of ours hears it.
 struct TabButton {
     role: ButtonRole,
     hwnd: HWND,
-    /// The DPI, text scale and palette the faces were painted for.
-    fitted: Option<(u32, u32, Palette)>,
+    /// The look and palette the faces were painted for.
+    fitted: Option<(ControlLook, Palette)>,
     shown: Option<(i32, i32, i32, i32)>,
 }
 
@@ -941,23 +942,14 @@ impl TabButton {
         })
     }
 
-    /// Paints the button's faces for this display's DPI, the Windows text size and the palette.
-    /// Returns whether they were painted anew.
-    fn fit(
-        &mut self,
-        painter: &Painter,
-        palette: &Palette,
-        dpi: u32,
-        text_scale: f32,
-        metrics: ButtonMetrics,
-    ) -> io::Result<bool> {
-        let key = (dpi, text_scale.to_bits(), *palette);
+    /// Paints the button's faces for its label, size and the palette. Returns whether they were
+    /// painted anew.
+    fn fit(&mut self, painter: &Painter, palette: &Palette, look: ControlLook) -> io::Result<bool> {
+        let key = (look, *palette);
         if self.fitted == Some(key) {
             return Ok(false);
         }
-        let size = (metrics.width, metrics.height);
-        let label = self.role.label();
-        let paint = |state| painter.paint_button(label, state, palette, dpi, text_scale, size);
+        let paint = |state| painter.paint_button(look, state, palette);
         let [rest, hot, pressed] = ButtonState::ALL;
         let faces = [paint(rest)?, paint(hot)?, paint(pressed)?];
         BUTTON_LOOKS.with(|looks| {
@@ -1329,12 +1321,11 @@ impl TabWindow {
             name: String::new(),
             button,
             allow_again,
-            text_scale: 1.0,
         })
     }
 
-    /// Shows or hides the Stop button and the Allow again control under the tab body, in the
-    /// same place; `(stop, allow_again)` says which is offered, and at most one is. Each is shown
+    /// Shows or hides the Stop button and the Allow again control beside the words, in the same
+    /// place; `(stop, allow_again)` says which is offered, and at most one is. Each is shown
     /// only while it is offered, the tab is fully shown and the display has room for it.
     fn place_controls(
         &mut self,
@@ -1342,24 +1333,22 @@ impl TabWindow {
         painter: &Painter,
         palette: &Palette,
     ) -> io::Result<()> {
-        let metrics = button_metrics(self.monitor.dpi, self.text_scale);
-        let rect = self.tab.as_ref().filter(|_| self.visible).and_then(|tab| {
-            button_origin(
-                self.monitor,
-                self.origin.x,
-                tab.width,
-                tab.body_bottom,
-                metrics,
-            )
-            .map(|origin| (origin.x, origin.y, metrics.width, metrics.height))
-        });
-        let (dpi, text_scale) = (self.monitor.dpi, self.text_scale);
+        let placed = self
+            .tab
+            .as_ref()
+            .filter(|_| self.visible)
+            .and_then(|tab| tab.control)
+            .and_then(|control| {
+                let place = (control.left, control.top);
+                control_origin(self.monitor, self.origin, place, control.look)
+                    .map(|origin| (origin, control.look))
+            });
         // Hide first, so the two never stand in the same place at once.
         for (control, offered) in [
             (&mut self.button, stop),
             (&mut self.allow_again, allow_again),
         ] {
-            if !offered || rect.is_none() {
+            if !offered || placed.is_none() {
                 control.hide();
             }
         }
@@ -1367,9 +1356,9 @@ impl TabWindow {
             (&mut self.button, stop),
             (&mut self.allow_again, allow_again),
         ] {
-            if let Some(rect) = rect.filter(|_| offered) {
-                let repainted = control.fit(painter, palette, dpi, text_scale, metrics)?;
-                control.place(rect, repainted)?;
+            if let Some((origin, look)) = placed.filter(|_| offered) {
+                let repainted = control.fit(painter, palette, look)?;
+                control.place((origin.x, origin.y, look.width, look.height), repainted)?;
             }
         }
         Ok(())
@@ -1377,21 +1366,8 @@ impl TabWindow {
 
     /// Paints `view` for this display and names the window with its words, so a window rebuilt
     /// after a display change is named as soon as it has something to show.
-    fn paint(
-        &mut self,
-        painter: &Painter,
-        view: TabView,
-        settings: &Settings,
-        with_lamp: bool,
-    ) -> io::Result<()> {
-        let tab = painter.paint_with_lamp(
-            view,
-            &settings.palette,
-            self.monitor.dpi,
-            self.monitor.tab_space(),
-            settings.text_scale,
-            with_lamp,
-        )?;
+    fn paint(&mut self, painter: &Painter, view: TabView, settings: &Settings) -> io::Result<()> {
+        let tab = painter.paint(view, &settings.palette, self.monitor, settings.text_scale)?;
         // Name the window with the words actually painted, which a narrow display or a large
         // text size can change. A possibly held key keeps every recovery step in its name.
         let name = if view.kind == TabKind::InputHeld {
@@ -1400,7 +1376,6 @@ impl TabWindow {
             tab.spoken.clone()
         };
         self.origin = tab_origin(self.monitor, tab.width);
-        self.text_scale = settings.text_scale;
         self.tab = Some(tab);
         self.set_name(&name);
         Ok(())
@@ -1551,7 +1526,7 @@ impl Fade {
         if !animated || progress >= 1.0 {
             return self.to;
         }
-        // The same smoothstep easing the helper uses for the lamp.
+        // The same smoothstep easing the helper uses for the line.
         let eased = progress * progress * (3.0 - 2.0 * progress);
         self.from + (self.to - self.from) * eased
     }
@@ -1575,10 +1550,10 @@ enum Phase {
     FadingOut(Fade),
 }
 
-/// Paints and presents the tab on every display. Every change of message, including between two
-/// lines and one row, is painted at once at full strength. Only appearing and disappearing fade,
-/// over [`TAB_FADE`], and only with Windows animations on. While a fade runs the tab leaves its
-/// lamp rows clear, so its copy of the lamp never doubles the helper's lamp.
+/// Paints and presents the tab on every display. Every change of message is painted at once at full
+/// strength. Only appearing and disappearing fade, over [`TAB_FADE`], and only with Windows
+/// animations on. The tab and the helper never draw the same column of the line, so a fade never
+/// doubles it.
 struct Presenter {
     painter: Painter,
     shown: Option<TabView>,
@@ -1609,14 +1584,14 @@ impl Presenter {
         !matches!(self.phase, Phase::Steady)
     }
 
-    /// Whether the Stop button is shown: only under a steady tab that says an agent owns the PC.
+    /// Whether the Stop button is shown: only with a steady tab that says an agent owns the PC.
     /// Stopping, a possibly held key, a handback and reading the screen never offer it, because
     /// there is nothing left to stop or no session to stop.
     fn stop_button_offered(&self) -> bool {
         !self.fading() && self.shown.is_some_and(|view| stop_button_for(view.kind))
     }
 
-    /// Whether the steady tab is the user's stop, under which Allow again may hang. The caller
+    /// Whether the steady tab is the user's stop, which Allow again may go with. The caller
     /// also asks the latch whether a re-arm would succeed now.
     fn allow_again_offered(&self) -> bool {
         !self.fading() && self.shown.is_some_and(|view| view.kind == TabKind::Stopped)
@@ -1631,15 +1606,9 @@ impl Presenter {
             && !matches!(self.phase, Phase::FadingOut(_))
     }
 
-    fn paint(
-        &self,
-        tabs: &mut [TabWindow],
-        view: TabView,
-        settings: &Settings,
-        with_lamp: bool,
-    ) -> io::Result<()> {
+    fn paint(&self, tabs: &mut [TabWindow], view: TabView, settings: &Settings) -> io::Result<()> {
         for tab in tabs {
-            tab.paint(&self.painter, view, settings, with_lamp)?;
+            tab.paint(&self.painter, view, settings)?;
         }
         Ok(())
     }
@@ -1672,36 +1641,34 @@ impl Presenter {
             match view {
                 None => {
                     self.alert_pending = false;
-                    if let Some(shown) = self.shown {
-                        self.paint(tabs, shown, settings, !animated)?;
+                    if self.shown.is_some() {
                         self.phase = Phase::FadingOut(fade(self.alpha, 0.0));
                     }
                 }
                 // Stopping and a possibly held key show at once at full strength, cancelling any
                 // fade in progress; with animations off, everything does.
                 Some(next) if urgent(next) || !animated => {
-                    self.paint(tabs, next, settings, true)?;
+                    self.paint(tabs, next, settings)?;
                     self.shown = Some(next);
                     self.alpha = 1.0;
                     self.phase = Phase::Steady;
                 }
                 Some(next) if self.shown.is_none() || matches!(self.phase, Phase::FadingOut(_)) => {
-                    self.paint(tabs, next, settings, false)?;
+                    self.paint(tabs, next, settings)?;
                     self.shown = Some(next);
-                    // The first frame presented is already at the lamp's starting opacity.
+                    // The first frame presented is already at the line's starting opacity.
                     self.alpha = self.alpha.max(FADE_IN_FROM);
                     self.phase = Phase::FadingIn(fade(self.alpha, 1.0));
                 }
                 // A new message replaces the old one at once, at the current strength.
                 Some(next) => {
-                    let steady = matches!(self.phase, Phase::Steady);
-                    self.paint(tabs, next, settings, steady)?;
+                    self.paint(tabs, next, settings)?;
                     self.shown = Some(next);
                 }
             }
             self.present(tabs)?;
         } else if repaint && let Some(shown) = self.shown {
-            self.paint(tabs, shown, settings, !self.fading())?;
+            self.paint(tabs, shown, settings)?;
             self.present(tabs)?;
         }
         match self.phase {
@@ -1710,9 +1677,6 @@ impl Presenter {
                 self.alpha = fade.alpha(now, animated);
                 if fade.done(now, animated) {
                     self.phase = Phase::Steady;
-                    if let Some(shown) = self.shown {
-                        self.paint(tabs, shown, settings, true)?;
-                    }
                 }
                 self.present(tabs)?;
             }
@@ -1784,7 +1748,7 @@ fn announces(previous: Option<TabView>, next: TabView) -> bool {
 }
 
 /// Moves the tab windows to the virtual desktop of the foreground window, as the glow helper does
-/// for the lamp, so a desktop switch never leaves the lamp without its stop instruction.
+/// for the line, so a desktop switch never leaves the line without its stop instruction.
 fn follow_foreground_desktop(
     manager: &IVirtualDesktopManager,
     current: &mut Option<GUID>,
@@ -1886,6 +1850,7 @@ fn tab_loop(
         repaint |= presenter
             .painter
             .set_esc_hint(controller.esc_stop_available());
+        repaint |= presenter.painter.set_doing(signals.doing());
         if now >= next_settings
             || SETTINGS_CHANGED.with(|flag| flag.replace(false))
             || displays.must_read_now(session_owned)
@@ -1935,7 +1900,7 @@ fn tab_loop(
         presenter.update(&mut native.tabs, view, &settings, repaint, now)?;
         signals.show_esc_hint(presenter.shows_esc_hint());
         // The Stop button is offered with a tab that says an agent owns the PC, once it is fully
-        // on screen, and never with any other message. Allow again hangs under the user's stop
+        // on screen, and never with any other message. Allow again stands beside the user's stop
         // once its work has drained, when a press can succeed.
         let offered = (
             presenter.stop_button_offered(),
@@ -2120,6 +2085,23 @@ mod tests {
     }
 
     #[test]
+    fn marks_and_words_reach_their_listeners_and_need_none() {
+        let signals = SessionSignals::new(false);
+        signals.mark(Mark::Press);
+        signals.begin(Doing::Typing);
+        assert_eq!(signals.doing(), Doing::Typing);
+        let (sender, marks) = mpsc::channel();
+        signals.draw_marks_with(move |mark| {
+            let _ = sender.send(mark);
+        });
+        signals.mark(Mark::Unchanged);
+        assert_eq!(marks.try_recv(), Ok(Mark::Unchanged));
+        assert!(marks.try_recv().is_err(), "nothing is kept for later");
+        signals.clear();
+        assert_eq!(signals.activity(), Activity::Idle);
+    }
+
+    #[test]
     fn tab_is_centred_on_each_display_even_at_negative_origins() {
         for (left, right) in [(-1920, 0), (0, 2560), (-3840, -1920)] {
             let monitor = Monitor {
@@ -2223,7 +2205,7 @@ mod tests {
         assert!(presenter.fading(), "a new tab fades in");
         assert!(
             (presenter.alpha - FADE_IN_FROM).abs() < f32::EPSILON,
-            "from the lamp's starting opacity, so they arrive together"
+            "from the line's starting opacity, so they arrive together"
         );
         assert!(
             presenter.alert_pending,
@@ -2394,7 +2376,6 @@ mod tests {
                 text_scale: 1.0,
                 animated: false,
             },
-            true,
         )
         .unwrap();
         tab.present(255).unwrap();
@@ -2403,7 +2384,7 @@ mod tests {
         unsafe { GetWindowRect(tab.hwnd, &raw mut rect) }.unwrap();
         assert_eq!(
             rect.top, monitor.top,
-            "the tab hangs from the display's top edge"
+            "the tab starts at the display's top edge"
         );
         let mut affinity = 0_u32;
         // SAFETY: `affinity` is writable for the synchronous call and the window is live.
@@ -2756,13 +2737,25 @@ mod tests {
 
     #[test]
     fn the_stop_button_fits_the_display_and_text_size_and_stays_on_the_display() {
-        let at_100 = button_metrics(96, 1.0);
-        assert_eq!((at_100.width, at_100.height), (104, 32));
-        let at_200 = button_metrics(192, 1.0);
-        assert_eq!((at_200.width, at_200.height), (208, 64));
-        let big_text = button_metrics(96, 2.0);
-        assert_eq!((big_text.width, big_text.height), (208, 64));
-        assert_eq!(button_metrics(96, 9.0), button_metrics(96, 2.25));
+        let painter = Painter::new().unwrap();
+        let control = |dpi, scale| {
+            let monitor = Monitor::synthetic(3840, 2064, dpi);
+            let view = TabView {
+                kind: TabKind::Waiting,
+                admin: false,
+                expanded: false,
+            };
+            let tab = painter.paint(view, &Palette::STANDARD, monitor, scale);
+            tab.unwrap().control.unwrap().look
+        };
+        let at_100 = control(96, 1.0);
+        assert_eq!(at_100.height, 32);
+        assert!(at_100.width >= 48, "wide enough to hit: {}", at_100.width);
+        for grown in [control(192, 1.0), control(96, 2.0)] {
+            assert_eq!(grown.height, 64);
+            assert!(grown.width > at_100.width * 3 / 2);
+        }
+        assert_eq!(control(96, 9.0), control(96, 2.25));
 
         let monitor = Monitor {
             left: -1920,
@@ -2771,24 +2764,20 @@ mod tests {
             bottom: 780,
             dpi: 96,
         };
-        let origin = button_origin(monitor, -1260, 600, 80, at_100).unwrap();
-        assert_eq!(
-            origin.y,
-            monitor.top + 80 + at_100.gap,
-            "under the tab body"
-        );
-        assert_eq!(origin.x, -1260 + (600 - 104) / 2, "centred under the tab");
-        let edge = button_origin(monitor, -40, 600, 80, at_100).unwrap();
+        let tab = |x| POINT { x, y: monitor.top };
+        let origin = control_origin(monitor, tab(-1260), (400, 2), at_100).unwrap();
+        assert_eq!((origin.x, origin.y), (-860, monitor.top + 2), "in the tab");
+        let edge = control_origin(monitor, tab(-40), (400, 2), at_100).unwrap();
         assert_eq!(
             edge.x,
             monitor.right - at_100.width,
             "never off the display"
         );
         let short = Monitor {
-            bottom: monitor.top + 100,
+            bottom: monitor.top + 20,
             ..monitor
         };
-        assert!(button_origin(short, -1260, 600, 80, at_100).is_none());
+        assert!(control_origin(short, tab(-1260), (400, 2), at_100).is_none());
     }
 
     #[test]
@@ -2856,7 +2845,7 @@ mod tests {
             !show(&mut presenter, TabKind::Stopped),
             "the user already stopped"
         );
-        assert!(presenter.allow_again_offered(), "Allow again hangs there");
+        assert!(presenter.allow_again_offered(), "Allow again goes there");
         assert!(
             !show(&mut presenter, TabKind::Reading),
             "reading the screen owns nothing to stop"
@@ -2877,7 +2866,12 @@ mod tests {
         };
         let paint = |painter: &Painter| {
             painter
-                .paint(view, &Palette::STANDARD, 96, 3840, 1.0)
+                .paint(
+                    view,
+                    &Palette::STANDARD,
+                    Monitor::synthetic(1920, 1032, 96),
+                    1.0,
+                )
                 .unwrap()
         };
         assert!(
@@ -2888,7 +2882,7 @@ mod tests {
         assert!(!painter.set_esc_hint(false), "no change, no repaint");
         let without = paint(&painter);
         assert!(!without.spoken.contains("Esc"), "{}", without.spoken);
-        assert!(without.body_bottom > 0);
+        assert_eq!(without.control.unwrap().look.label, "stop");
         assert!(painter.set_esc_hint(true));
         assert!(paint(&painter).spoken.contains("Esc to stop"));
     }
@@ -2956,26 +2950,38 @@ mod tests {
         })
     }
 
-    /// Paints the first display's Stop button and shows it under a tab-sized space.
-    fn show_stop_button(native: &mut NativeStop) -> (HWND, ButtonMetrics, POINT) {
+    /// How a control looks on `monitor`, with the size the tab gives it.
+    fn control_look(monitor: Monitor, label: &'static str) -> ControlLook {
+        let dpi = i32::try_from(monitor.dpi).unwrap();
+        ControlLook {
+            label,
+            admin: false,
+            dpi: monitor.dpi,
+            text_scale: 1.0,
+            width: 120 * dpi / 96,
+            height: 32 * dpi / 96,
+        }
+    }
+
+    /// Paints the first display's Stop button and shows it near the top of the display.
+    fn show_stop_button(native: &mut NativeStop) -> (HWND, ControlLook, POINT) {
         let painter = Painter::new().unwrap();
         let monitor = enumerate_monitors().unwrap().remove(0);
         native.sync_monitors(&[monitor]).unwrap();
         let button = &mut native.tabs[0].button;
-        let metrics = button_metrics(monitor.dpi, 1.0);
-        let fit = |button: &mut TabButton| {
-            button
-                .fit(&painter, &Palette::STANDARD, monitor.dpi, 1.0, metrics)
-                .unwrap()
-        };
+        let look = control_look(monitor, "esc to stop");
+        let fit = |button: &mut TabButton| button.fit(&painter, &Palette::STANDARD, look).unwrap();
         assert_eq!(look_of(button.hwnd), None, "not painted until offered");
         assert!(fit(button));
-        assert!(!fit(button), "painted once per DPI, text size and palette");
-        let origin = button_origin(monitor, monitor.left, monitor.width(), 40, metrics).unwrap();
+        assert!(!fit(button), "painted once per label, size and palette");
+        let origin = POINT {
+            x: monitor.left + (monitor.width() - look.width) / 2,
+            y: monitor.top + 40,
+        };
         button
-            .place((origin.x, origin.y, metrics.width, metrics.height), true)
+            .place((origin.x, origin.y, look.width, look.height), true)
             .unwrap();
-        (button.hwnd, metrics, origin)
+        (button.hwnd, look, origin)
     }
 
     #[test]
@@ -3344,11 +3350,9 @@ mod tests {
                 let (stop, _, origin) = show_stop_button(&mut native);
                 let painter = Painter::new().unwrap();
                 let monitor = native.tabs[0].monitor;
-                let metrics = button_metrics(monitor.dpi, 1.0);
+                let metrics = control_look(monitor, "allow again");
                 let allow = &mut native.tabs[0].allow_again;
-                allow
-                    .fit(&painter, &Palette::STANDARD, monitor.dpi, 1.0, metrics)
-                    .unwrap();
+                allow.fit(&painter, &Palette::STANDARD, metrics).unwrap();
                 allow
                     .place(
                         (

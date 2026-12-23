@@ -1,8 +1,9 @@
 #![allow(unsafe_code)]
 
-//! The native helper that draws the control lamp: a steady line along the top edge of every
-//! display while a client owns the desktop. The server process draws the tab that hangs from it;
-//! both take their geometry and colour from [`super::indicator`].
+//! The native helper that draws the control line: one pen line around every display while a client
+//! owns the desktop, and the marks around what the agent touches. The server process writes the
+//! words in the middle of its top side; both take their geometry and colour from
+//! [`super::indicator`] and [`super::pen`].
 
 use std::{
     io::{self, BufRead, BufWriter, Write},
@@ -19,7 +20,7 @@ use super::win32::{
 };
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM},
         System::{
             Com::{CLSCTX_ALL, CoCreateInstance},
             LibraryLoader::GetModuleHandleW,
@@ -29,14 +30,14 @@ use windows::{
             Shell::{IVirtualDesktopManager, VirtualDesktopManager},
             WindowsAndMessaging::{
                 CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                DispatchMessageW, GetForegroundWindow, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE,
-                MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-                PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-                SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-                TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-                WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
-                WM_THEMECHANGED, WNDCLASSW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                DispatchMessageW, GetCursorPos, GetForegroundWindow, HTTRANSPARENT, HWND_TOPMOST,
+                MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+                PeekMessageW, PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
+                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
+                SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE,
+                WM_SYSCOLORCHANGE, WM_THEMECHANGED, WNDCLASSW, WS_DISABLED, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
@@ -44,17 +45,23 @@ use windows::{
 };
 
 use super::indicator::{
-    DibSurface, FADE_IN, FADE_IN_FROM, LampGeometry, LampTone, Monitor, Palette, Rgb, TopologyGap,
-    animations_enabled, lamp_color, lamp_geometry, read_monitors, usable_monitors,
-    warning_geometry,
+    DibSurface, FADE_IN, FADE_IN_FROM, Monitor, Palette, PenTone, TopologyGap, animations_enabled,
+    pen_inks, read_monitors, session_style, text_scale, usable_monitors, words_gap,
+};
+use super::mark::Mark;
+use super::pen::{
+    Canvas, Dab, Inks, Line, LineStyle, Motion, REACH, Sheet, arrow, bumps, circle, dashes,
+    question, smooth, wave,
 };
 
 const PROTOCOL_PREFIX: &str = "CFP/1";
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-/// While the lamp is shown, the shell is polled this often to follow the desktop and keep the
-/// lamp above windows that became topmost after it. Neither has a window message.
+/// Between frames while something moves, and between looks at the pointer while nothing does.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const STILL_INTERVAL: Duration = Duration::from_millis(50);
+/// While the line is shown, the shell is polled this often to follow the desktop and keep the
+/// line above windows that became topmost after it. Neither has a window message.
 const TOPOLOGY_INTERVAL: Duration = Duration::from_millis(500);
-/// While the lamp is hidden nothing needs following; display, DPI and colour changes arrive as
+/// While the line is hidden nothing needs following; display, DPI and colour changes arrive as
 /// window messages, so this is only a safety net.
 const HIDDEN_TOPOLOGY_INTERVAL: Duration = Duration::from_secs(2);
 /// Set by the window procedure when Windows announces a display, DPI or colour change.
@@ -62,6 +69,12 @@ static TOPOLOGY_DIRTY: AtomicBool = AtomicBool::new(false);
 const MINIMUM_VISIBLE: Duration = Duration::from_millis(800);
 const FADE_OUT: Duration = Duration::from_millis(250);
 const INITIAL_VISIBLE_OPACITY: f64 = FADE_IN_FROM as f64;
+/// The line grows out of the words over this time. It starts with a visible piece, because the
+/// first frame of a level authorizes input.
+const GROW: Duration = Duration::from_millis(850);
+const FIRST_GROWTH: f32 = 0.12;
+/// When the loops start to rise out of the grown line, and for how long, in seconds.
+const RISE: (f32, f32) = (0.8, 0.4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HelperConfig {
@@ -166,8 +179,13 @@ pub(crate) fn run(config: HelperConfig) -> io::Result<()> {
         }
 
         if visual.visible && now >= next_frame {
-            renderer.render(visual.level, visual.opacity(now, renderer.animated))?;
-            next_frame = now + FRAME_INTERVAL;
+            let moving = renderer.render(visual.stage(now, renderer.animated), now)?;
+            next_frame = now
+                + if moving {
+                    FRAME_INTERVAL
+                } else {
+                    STILL_INTERVAL
+                };
         }
 
         // Sleep until the next frame, or while hidden until the safety poll. A command from the
@@ -182,7 +200,7 @@ pub(crate) fn run(config: HelperConfig) -> io::Result<()> {
     }
 }
 
-/// How often the shell is polled for the lamp's desktop and z-order.
+/// How often the shell is polled for the line's desktop and z-order.
 const fn topology_interval(visible: bool) -> Duration {
     if visible {
         TOPOLOGY_INTERVAL
@@ -271,16 +289,22 @@ impl Level {
         }
     }
 
+    const fn acting(self) -> bool {
+        matches!(self, Self::Acting | Self::ElevatedActing)
+    }
+
     const fn elevated(self) -> bool {
         matches!(self, Self::ElevatedArmed | Self::ElevatedActing)
     }
 }
 
-/// The lamp's message beyond the session itself. `Warning` is sent once the server knows input
-/// may still be held, and turns the lamp amber until the helper exits.
+/// The line's message beyond the session itself. `Warning` is sent once the server knows input may
+/// still be held, and draws the line double and amber until the helper exits. `Cut` is sent when
+/// the user stops the agent and lasts until the next session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tone {
     Normal,
+    Cut,
     Warning,
 }
 
@@ -288,6 +312,7 @@ impl Tone {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "NORMAL" => Some(Self::Normal),
+            "CUT" => Some(Self::Cut),
             "WARNING" => Some(Self::Warning),
             _ => None,
         }
@@ -296,6 +321,7 @@ impl Tone {
     const fn state(self) -> &'static str {
         match self {
             Self::Normal => "TONE_NORMAL",
+            Self::Cut => "TONE_CUT",
             Self::Warning => "TONE_WARNING",
         }
     }
@@ -303,10 +329,23 @@ impl Tone {
 
 #[derive(Clone, Copy)]
 enum ProtocolCommand {
-    Level { sequence: u64, level: Level },
-    Tone { sequence: u64, tone: Tone },
-    Ping { sequence: u64 },
-    Hide { sequence: u64, shutdown: bool },
+    Level {
+        sequence: u64,
+        level: Level,
+    },
+    Tone {
+        sequence: u64,
+        tone: Tone,
+    },
+    /// Decoration only, so it is never acknowledged.
+    Mark(Mark),
+    Ping {
+        sequence: u64,
+    },
+    Hide {
+        sequence: u64,
+        shutdown: bool,
+    },
 }
 
 fn parse_command(line: &str, expected_generation: u64) -> io::Result<Option<ProtocolCommand>> {
@@ -335,8 +374,12 @@ fn parse_command(line: &str, expected_generation: u64) -> io::Result<Option<Prot
         "TONE" if fields.len() == 5 => ProtocolCommand::Tone {
             sequence,
             tone: Tone::parse(fields[4])
-                .ok_or_else(|| protocol_error("TONE requires NORMAL or WARNING"))?,
+                .ok_or_else(|| protocol_error("TONE requires NORMAL, CUT or WARNING"))?,
         },
+        "MARK" => ProtocolCommand::Mark(
+            Mark::parse(&fields[4..])
+                .ok_or_else(|| protocol_error("MARK requires a known mark and its places"))?,
+        ),
         "PING" if fields.len() == 4 => ProtocolCommand::Ping { sequence },
         "HIDE" if fields.len() == 4 => ProtocolCommand::Hide {
             sequence,
@@ -369,20 +412,29 @@ fn handle_command(
     match command {
         ProtocolCommand::Level { sequence, level } => {
             let now = Instant::now();
+            // A new session starts whole; a warning lasts as long as the helper.
+            if !visual.visible && renderer.tone == Tone::Cut {
+                renderer.tone = Tone::Normal;
+            }
             visual.set_level(level, now);
-            renderer.present_level(level, visual.opacity(now, renderer.animated))?;
+            renderer.present_level(visual.stage(now, renderer.animated), now)?;
             write_state(output, generation, sequence, level.state())?;
             Ok(false)
         }
         ProtocolCommand::Tone { sequence, tone } => {
-            renderer.tone = tone;
+            // Nothing replaces the warning that a key may still be held.
+            if renderer.tone != Tone::Warning {
+                renderer.tone = tone;
+            }
             if visual.visible {
-                renderer.render(
-                    visual.level,
-                    visual.opacity(Instant::now(), renderer.animated),
-                )?;
+                let now = Instant::now();
+                renderer.render(visual.stage(now, renderer.animated), now)?;
             }
             write_state(output, generation, sequence, tone.state())?;
+            Ok(false)
+        }
+        ProtocolCommand::Mark(mark) => {
+            renderer.mark(mark, Instant::now());
             Ok(false)
         }
         ProtocolCommand::Ping { sequence } => {
@@ -421,6 +473,7 @@ struct VisualState {
     visible: bool,
     visible_since: Instant,
     transition: Transition,
+    growth: Transition,
     pending_hide: Option<PendingHide>,
 }
 
@@ -432,17 +485,25 @@ impl VisualState {
             visible: false,
             visible_since: now,
             transition: Transition::constant(0.0, now),
+            growth: Transition::constant(0.0, now),
             pending_hide: None,
         }
     }
 
     fn set_level(&mut self, level: Level, now: Instant) {
-        // The lamp is equally strong while acting and while waiting; only the first level of a
-        // session fades it in.
+        // The line is equally strong while acting and while waiting; only the first level of a
+        // session fades it in and lets it grow.
         let current = self.transition.value(now).max(INITIAL_VISIBLE_OPACITY);
+        let growth = |from: f32| Transition {
+            started: now,
+            duration: GROW,
+            from: f64::from(from.max(FIRST_GROWTH)),
+            to: 1.0,
+        };
         if !self.visible {
             self.visible = true;
             self.visible_since = now;
+            self.growth = growth(FIRST_GROWTH);
             self.transition = Transition {
                 started: now,
                 duration: FADE_IN,
@@ -450,6 +511,7 @@ impl VisualState {
                 to: 1.0,
             };
         } else if self.pending_hide.is_some() {
+            self.growth = growth(self.grown(now, true));
             self.transition = Transition {
                 started: now,
                 duration: FADE_IN,
@@ -474,8 +536,47 @@ impl VisualState {
         });
     }
 
-    /// Lamp opacity. With Windows animations off, fades are skipped: the lamp is either fully on
-    /// or, once a hide has begun, off.
+    /// How much of the line is drawn, 0 to 1. It runs back into the words while it fades. With
+    /// Windows animations off it is always whole.
+    #[allow(clippy::cast_possible_truncation)]
+    fn grown(&self, now: Instant, animated: bool) -> f32 {
+        if !animated {
+            return 1.0;
+        }
+        // Both are shares between 0 and 1.
+        let grown = self.growth.value(now) as f32;
+        match &self.pending_hide {
+            Some(hide) if now >= hide.fade_start => {
+                let progress = duration_fraction(now - hide.fade_start, FADE_OUT) as f32;
+                grown * (1.0 - smooth(progress))
+            }
+            _ => grown,
+        }
+    }
+
+    /// Everything about this moment that the renderer needs.
+    fn stage(&self, now: Instant, animated: bool) -> Stage {
+        let age = now
+            .saturating_duration_since(self.visible_since)
+            .as_secs_f32();
+        let hiding = self
+            .pending_hide
+            .as_ref()
+            .is_some_and(|hide| now >= hide.fade_start);
+        Stage {
+            level: self.level,
+            opacity: self.opacity(now, animated),
+            grown: self.grown(now, animated),
+            risen: if hiding {
+                0.0
+            } else {
+                smooth((age - RISE.0) / RISE.1)
+            },
+        }
+    }
+
+    /// Opacity of the line. With Windows animations off, fades are skipped: the line is either
+    /// fully on or, once a hide has begun, off.
     fn opacity(&self, now: Instant, animated: bool) -> f64 {
         if let Some(hide) = self.pending_hide.as_ref()
             && now >= hide.fade_start
@@ -484,7 +585,7 @@ impl VisualState {
                 return 0.0;
             }
             let progress = duration_fraction(now - hide.fade_start, FADE_OUT);
-            return hide.from * (1.0 - smooth(progress));
+            return hide.from * (1.0 - ease(progress));
         }
         if animated {
             self.transition.value(now)
@@ -548,7 +649,7 @@ impl Transition {
         }
         let progress =
             duration_fraction(now.saturating_duration_since(self.started), self.duration);
-        self.from + (self.to - self.from) * smooth(progress)
+        self.from + (self.to - self.from) * ease(progress)
     }
 }
 
@@ -556,14 +657,14 @@ fn duration_fraction(elapsed: Duration, duration: Duration) -> f64 {
     (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0)
 }
 
-fn smooth(value: f64) -> f64 {
+fn ease(value: f64) -> f64 {
     value * value * (3.0 - 2.0 * value)
 }
 
 /// What to do about the desktop the foreground window is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DesktopFollow {
-    /// Leave the lamp where it is.
+    /// Leave the line where it is.
     Stay,
     Move(GUID),
 }
@@ -586,33 +687,48 @@ fn desktop_follow(current: Option<GUID>, foreground: Option<GUID>) -> DesktopFol
 #[derive(Debug, PartialEq, Eq)]
 enum Topology {
     Monitors(Vec<Monitor>),
-    /// Windows reported no usable display while nothing needs the lamp: it stays hidden and the
+    /// Windows reported no usable display while nothing needs the line: it stays hidden and the
     /// next poll reads again.
     RetryLater(TopologyGap),
 }
 
-/// A hidden lamp tells the server nothing, so a gap in the reading waits for the next poll
-/// instead of ending the helper. A shown lamp, and a LEVEL acknowledgement, which tells the
-/// server the lamp is visible, need a display, so for them a gap is an error.
-fn lamp_topology(reading: Vec<Monitor>, lamp_needed: bool) -> io::Result<Topology> {
+/// A hidden line tells the server nothing, so a gap in the reading waits for the next poll
+/// instead of ending the helper. A shown line, and a LEVEL acknowledgement, which tells the
+/// server the line is visible, need a display, so for them a gap is an error.
+fn line_topology(reading: Vec<Monitor>, line_needed: bool) -> io::Result<Topology> {
     match usable_monitors(reading) {
         Ok(monitors) => Ok(Topology::Monitors(monitors)),
-        Err(gap) if !lamp_needed => Ok(Topology::RetryLater(gap)),
+        Err(gap) if !line_needed => Ok(Topology::RetryLater(gap)),
         Err(gap) => Err(gap.into()),
     }
+}
+
+/// How the line looks and how far it has grown, for one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stage {
+    level: Level,
+    /// 0 to 1, for the whole line.
+    opacity: f64,
+    /// 0 to 1, out of the words both ways.
+    grown: f32,
+    /// How far the loops have risen out of the line, 0 to 1.
+    risen: f32,
 }
 
 struct Renderer {
     manager: IVirtualDesktopManager,
     desktop_id: Option<GUID>,
     monitors: Vec<Monitor>,
-    windows: Vec<LampWindow>,
+    borders: Vec<Border>,
+    marks: Marks,
+    pointer: Follower,
     visible: bool,
     /// The last reading was a gap, already logged.
     gap: bool,
     /// Mirrors the Windows "Show animations" setting; re-read on every topology poll.
     animated: bool,
     palette: Palette,
+    text_scale: f32,
     tone: Tone,
 }
 
@@ -622,23 +738,27 @@ impl Renderer {
             manager,
             desktop_id: None,
             monitors: Vec::new(),
-            windows: Vec::new(),
+            borders: Vec::new(),
+            marks: Marks::default(),
+            pointer: Follower::new(Instant::now()),
             visible: false,
             gap: false,
             animated: animations_enabled(),
             palette: Palette::system(),
+            text_scale: text_scale(),
             tone: Tone::Normal,
         };
         renderer.sync_topology(false)?;
         Ok(renderer)
     }
 
-    /// Re-reads displays, colours and animation settings. `lamp_needed` is set for a LEVEL
-    /// acknowledgement; a lamp already shown needs its displays too.
-    fn sync_topology(&mut self, lamp_needed: bool) -> io::Result<()> {
+    /// Re-reads displays, colours and animation settings. `line_needed` is set for a LEVEL
+    /// acknowledgement; a line already shown needs its displays too.
+    fn sync_topology(&mut self, line_needed: bool) -> io::Result<()> {
         self.animated = animations_enabled();
         self.palette = Palette::system();
-        let monitors = match lamp_topology(read_monitors()?, lamp_needed || self.visible)? {
+        self.text_scale = text_scale();
+        let monitors = match line_topology(read_monitors()?, line_needed || self.visible)? {
             Topology::Monitors(monitors) => monitors,
             Topology::RetryLater(gap) => {
                 // Logged when the gap starts, not at every poll while it lasts.
@@ -656,26 +776,32 @@ impl Renderer {
         if monitors != self.monitors {
             let mut replacement = Vec::with_capacity(monitors.len());
             for monitor in monitors.iter().copied() {
-                replacement.push(LampWindow::create(monitor)?);
+                replacement.push(Border::create(monitor)?);
             }
-            self.windows = replacement;
+            self.borders = replacement;
             self.monitors = monitors;
             self.desktop_id = None;
         }
         self.follow_foreground_desktop();
-        // Keep a visible lamp above windows that became topmost after it.
+        // Keep a visible line above windows that became topmost after it.
         if self.visible {
-            for window in &self.windows {
+            for window in self.windows() {
                 window.position(true)?;
             }
         }
         Ok(())
     }
 
-    /// Moves the lamp to the virtual desktop of the foreground window. The shell cannot map every
+    fn windows(&self) -> impl Iterator<Item = &InkWindow> {
+        self.borders
+            .iter()
+            .flat_map(|border| border.strips.iter().map(|strip| &strip.window))
+    }
+
+    /// Moves the line to the virtual desktop of the foreground window. The shell cannot map every
     /// window to a desktop (the taskbar, the desktop and Start have none), and a window can close
     /// between the two calls; none of that may end the helper, which would cancel the agent's
-    /// input. The lamp then stays where it is, as the session tab does.
+    /// input. The line then stays where it is, as the session tab does.
     fn follow_foreground_desktop(&mut self) {
         // SAFETY: This has no pointer parameters and returns a Windows-owned handle or null.
         let foreground = unsafe { GetForegroundWindow() };
@@ -690,17 +816,17 @@ impl Renderer {
             return;
         };
         let mut moved = true;
-        for window in &self.windows {
+        for window in self.windows() {
             // SAFETY: Both the COM interface and helper-owned HWND are live for this call.
             moved &= unsafe {
                 self.manager
                     .MoveWindowToDesktop(window.hwnd, &raw const desktop_id)
             }
             .is_ok();
-            // A lamp that cannot be repositioned is retried with the next poll.
+            // A line that cannot be repositioned is retried with the next poll.
             let _ = window.position(self.visible);
         }
-        // Remember the desktop only once every lamp is on it, so a failed move is retried.
+        // Remember the desktop only once every window is on it, so a failed move is retried.
         if moved {
             self.desktop_id = Some(desktop_id);
         }
@@ -708,48 +834,83 @@ impl Renderer {
 
     fn set_visible(&mut self, visible: bool) -> io::Result<()> {
         self.visible = visible;
-        for window in &mut self.windows {
-            if visible {
-                window.position(true)?;
-                // SAFETY: The helper owns this HWND and requests a non-activating visibility change.
-                let _ = unsafe { ShowWindow(window.hwnd, SW_SHOWNOACTIVATE) };
-            } else {
-                // SAFETY: The helper owns this HWND and hiding it retains no Rust references.
-                let _ = unsafe { ShowWindow(window.hwnd, SW_HIDE) };
-                window.shown = None;
+        if !visible {
+            self.marks.clear();
+        }
+        for border in &mut self.borders {
+            for strip in &mut border.strips {
+                strip.window.show(visible)?;
+            }
+            if !visible {
+                border.drawn = None;
             }
         }
         Ok(())
     }
 
-    fn present_level(&mut self, level: Level, opacity: f64) -> io::Result<()> {
-        // A LEVEL acknowledgement authorizes the parent to mutate input, so first move the lamp to
-        // the foreground desktop where the shell can tell, and give it a non-transparent frame.
-        // Without a usable display this refuses the acknowledgement.
+    fn present_level(&mut self, stage: Stage, now: Instant) -> io::Result<()> {
+        // A LEVEL acknowledgement authorizes the parent to mutate input, so first move the line to
+        // the foreground desktop where the shell can tell, and give it a visible frame. Without a
+        // usable display this refuses the acknowledgement.
         self.sync_topology(true)?;
-        self.render(level, opacity)?;
+        if !self.visible {
+            self.pointer = Follower::new(now);
+        }
+        self.render(stage, now)?;
         self.set_visible(true)
     }
 
-    fn render(&mut self, level: Level, opacity: f64) -> io::Result<()> {
-        let tone = match self.tone {
-            Tone::Warning => LampTone::Warning,
-            Tone::Normal => LampTone::Session {
-                admin: level.elevated(),
-            },
+    /// Draws a frame. Returns whether anything still moves, so the next frame should come soon.
+    fn render(&mut self, stage: Stage, now: Instant) -> io::Result<bool> {
+        let (tone, style) = match self.tone {
+            Tone::Warning => (PenTone::Warning, LineStyle::Double),
+            Tone::Cut | Tone::Normal => {
+                let admin = stage.level.elevated();
+                let style = if self.tone == Tone::Cut {
+                    LineStyle::Cut
+                } else {
+                    session_style(admin, &self.palette)
+                };
+                (PenTone::Session { admin }, style)
+            }
         };
-        let frame = LampFrame {
-            color: lamp_color(tone, &self.palette),
-            surface: self.palette.surface,
-            alpha: opacity_byte(opacity),
-            high_contrast: self.palette.high_contrast,
-            admin: level.elevated(),
-            warning: self.tone == Tone::Warning,
-        };
-        for window in &mut self.windows {
-            window.render(frame)?;
+        let inks = pen_inks(tone, &self.palette);
+        // The loops need Windows animations, and a session that is running normally.
+        let looping = self.animated && matches!(style, LineStyle::Plain | LineStyle::Bold);
+        let mut moving = stage.grown < 1.0 || stage.opacity < 1.0;
+        if looping {
+            self.pointer.advance(cursor(), stage.level.acting(), now);
+            moving |= self.pointer.moving(now);
         }
-        Ok(())
+        let alpha = opacity_byte(stage.opacity);
+        for border in &mut self.borders {
+            let motion = looping
+                .then(|| border.motion(&self.pointer, stage.risen, now))
+                .flatten();
+            moving |= border.easing();
+            border.render(
+                Picture {
+                    inks,
+                    style,
+                    grown: stage.grown,
+                    motion,
+                    gap: words_gap(border.monitor.width(), border.monitor.dpi, self.text_scale),
+                },
+                alpha,
+            )?;
+        }
+        moving |= self.marks.render(inks, self.animated, now);
+        Ok(moving)
+    }
+
+    fn mark(&mut self, mark: Mark, now: Instant) {
+        if !self.visible {
+            return;
+        }
+        if matches!(mark, Mark::Click { .. } | Mark::Press | Mark::Typed { .. }) {
+            self.pointer.push(now);
+        }
+        self.marks.add(mark, &self.monitors, now);
     }
 }
 
@@ -759,71 +920,621 @@ fn opacity_byte(opacity: f64) -> u8 {
     (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// Everything one lamp frame depends on; a window repaints only when this changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LampFrame {
-    color: Rgb,
-    surface: Rgb,
-    alpha: u8,
-    high_contrast: bool,
-    admin: bool,
-    warning: bool,
+/// The pointer in signed virtual-desktop pixels, or `None` while another desktop has it.
+fn cursor() -> Option<(f32, f32)> {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a writable local for this synchronous call.
+    unsafe { GetCursorPos(&raw mut point) }.ok()?;
+    Some((pixels(point.x), pixels(point.y)))
 }
 
-impl LampFrame {
-    /// The shared geometry for this frame: the double warning rule, or the session lamp.
-    fn geometry(self, dpi: u32) -> LampGeometry {
-        if self.warning {
-            warning_geometry(dpi)
-        } else {
-            lamp_geometry(dpi, self.high_contrast, self.admin)
+#[allow(clippy::cast_precision_loss)]
+fn pixels(value: i32) -> f32 {
+    // Desktop coordinates are far inside the exactly representable range.
+    value as f32
+}
+
+/// The loops have a little weight: they trail the pointer on a spring and settle, instead of being
+/// glued to it. In virtual-desktop pixels.
+struct Follower {
+    at: Option<(f32, f32)>,
+    speed: (f32, f32),
+    target: (f32, f32),
+    last: Instant,
+    /// When the pointer last moved or an action last ran.
+    busy: Instant,
+    pushed: Option<Instant>,
+}
+
+impl Follower {
+    /// Stiffness and damping of the spring, per second.
+    const PULL: f32 = 190.0;
+    const DRAG: f32 = 19.0;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            at: None,
+            speed: (0.0, 0.0),
+            target: (0.0, 0.0),
+            last: now,
+            busy: now,
+            pushed: None,
         }
     }
-}
 
-/// Bounds of a monitor's lamp: the full width of its top edge, as tall as the shared geometry.
-fn lamp_bounds(monitor: Monitor, geometry: LampGeometry) -> (POINT, i32, i32) {
-    let height = geometry.height().min(monitor.height());
-    (
-        POINT {
-            x: monitor.left,
-            y: monitor.top,
-        },
-        monitor.width(),
-        height,
-    )
-}
+    fn push(&mut self, now: Instant) {
+        self.pushed = Some(now);
+        self.busy = now;
+    }
 
-/// Fills a lamp raster: lit lamp rows in the lamp colour, unlit rows and the keyline below in the
-/// opaque surface colour, all scaled by `alpha` and premultiplied.
-fn render_lamp(pixels: &mut [u32], width: usize, geometry: LampGeometry, frame: LampFrame) {
-    for (row, line) in pixels.chunks_exact_mut(width).enumerate() {
-        let color = if geometry.lit(i32::try_from(row).unwrap_or(i32::MAX)) {
-            frame.color
-        } else {
-            frame.surface
-        };
-        line.fill(premultiplied(color, frame.alpha));
+    fn advance(&mut self, pointer: Option<(f32, f32)>, acting: bool, now: Instant) {
+        if let Some(pointer) = pointer {
+            if pointer != self.target {
+                self.busy = now;
+            }
+            self.target = pointer;
+        }
+        if acting {
+            self.busy = now;
+        }
+        let (mut x, mut y) = *self.at.get_or_insert(self.target);
+        // Fixed steps keep the spring stable whatever the frame rate; after a long pause it only
+        // needs to have arrived.
+        let mut left = (now.saturating_duration_since(self.last).as_secs_f32()).min(0.5);
+        self.last = now;
+        while left > 0.0 {
+            let step = left.min(0.008);
+            left -= step;
+            let pull = |at: f32, target: f32, speed: f32| {
+                speed + ((target - at) * Self::PULL - speed * Self::DRAG) * step
+            };
+            self.speed = (
+                pull(x, self.target.0, self.speed.0),
+                pull(y, self.target.1, self.speed.1),
+            );
+            x += self.speed.0 * step;
+            y += self.speed.1 * step;
+        }
+        let still = (self.target.0 - x).hypot(self.target.1 - y) < 0.3
+            && self.speed.0.hypot(self.speed.1) < 4.0;
+        if still {
+            self.speed = (0.0, 0.0);
+            (x, y) = self.target;
+        }
+        self.at = Some((x, y));
+    }
+
+    /// 0 while the agent works, 1 once nothing has happened for a moment.
+    fn rest(&self, now: Instant) -> f32 {
+        smooth((now.saturating_duration_since(self.busy).as_secs_f32() - 0.6) / 0.9)
+    }
+
+    /// 0 to 1: in at once, then easing back out.
+    fn pressed(&self, now: Instant) -> f32 {
+        self.pushed.map_or(0.0, |pushed| {
+            let age = now.saturating_duration_since(pushed).as_secs_f32();
+            let push = (age / 0.04).min(1.0) * (-age * 8.0).exp();
+            if push < 0.02 && age > 0.1 { 0.0 } else { push }
+        })
+    }
+
+    fn moving(&self, now: Instant) -> bool {
+        let rest = self.rest(now);
+        self.at != Some(self.target)
+            || (rest > 0.0 && rest < 1.0)
+            || self.pushed.is_some_and(|pushed| {
+                now.saturating_duration_since(pushed) < Duration::from_secs(1)
+            })
     }
 }
 
-fn premultiplied(color: Rgb, alpha: u8) -> u32 {
-    let scale = |channel: u8| (u32::from(channel) * u32::from(alpha) + 127) / 255;
-    (u32::from(alpha) << 24) | (scale(color.0) << 16) | (scale(color.1) << 8) | scale(color.2)
+/// Everything one frame of a border depends on; a strip repaints only where this changes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Picture {
+    inks: Inks,
+    style: LineStyle,
+    grown: f32,
+    motion: Option<Motion>,
+    /// The columns of the top side that belong to the session tab.
+    gap: (i32, i32),
 }
 
-struct LampWindow {
-    hwnd: HWND,
+/// The line around one display: a thin window along each edge, so the middle of the screen has no
+/// window of ours over it.
+struct Border {
     monitor: Monitor,
-    geometry: Option<LampGeometry>,
-    surface: Option<DibSurface>,
-    shown: Option<LampFrame>,
+    strips: Vec<Strip>,
+    /// How much of the loops this display shows, 0 to 1; they leave with the pointer.
+    presence: f32,
+    last: Option<Instant>,
+    drawn: Option<Drawn>,
 }
 
-impl LampWindow {
+struct Drawn {
+    picture: Picture,
+    alpha: u8,
+    touched: Touched,
+}
+
+/// One window of a border and the part of the display it covers, in pixels from the display's own
+/// corner.
+struct Strip {
+    window: InkWindow,
+    /// 0 top, 1 right, 2 bottom, 3 left.
+    side: usize,
+    left: i32,
+    top: i32,
+}
+
+/// The four strips of a display: left, top, width and height from the display's corner, in the
+/// order top, right, bottom, left. The corners belong to the top and the bottom.
+fn strip_bounds(monitor: Monitor) -> [(i32, i32, i32, i32); 4] {
+    let (width, height) = (monitor.width(), monitor.height());
+    #[allow(clippy::cast_possible_truncation)]
+    // A small DIP length at a bounded scale.
+    let reach = (REACH * monitor.sheet().s).ceil() as i32;
+    let top = reach.min((height + 1) / 2);
+    let bottom = reach.min(height - top);
+    let side = reach.min((width + 1) / 2);
+    let between = height - top - bottom;
+    [
+        (0, 0, width, top),
+        (
+            width - side.min(width - side),
+            top,
+            side.min(width - side),
+            between,
+        ),
+        (0, height - bottom, width, bottom),
+        (0, top, side, between),
+    ]
+}
+
+impl Border {
     fn create(monitor: Monitor) -> io::Result<Self> {
-        let geometry = lamp_geometry(monitor.dpi, false, false);
-        let (origin, width, height) = lamp_bounds(monitor, geometry);
+        let mut strips = Vec::with_capacity(4);
+        for (side, (left, top, width, height)) in strip_bounds(monitor).into_iter().enumerate() {
+            // A display smaller than its own border has nothing left between top and bottom.
+            if width <= 0 || height <= 0 {
+                continue;
+            }
+            strips.push(Strip {
+                window: InkWindow::create(Area {
+                    left: monitor.left + left,
+                    top: monitor.top + top,
+                    width,
+                    height,
+                })?,
+                side,
+                left,
+                top,
+            });
+        }
+        Ok(Self {
+            monitor,
+            strips,
+            presence: 0.0,
+            last: None,
+            drawn: None,
+        })
+    }
+
+    /// What the loops of this display do, or `None` while it shows none.
+    fn motion(&mut self, pointer: &Follower, risen: f32, now: Instant) -> Option<Motion> {
+        let (x, y) = pointer.at?;
+        let (x, y) = (x - pixels(self.monitor.left), y - pixels(self.monitor.top));
+        let (width, height) = (pixels(self.monitor.width()), pixels(self.monitor.height()));
+        // The taskbar is outside the area but still belongs to this display.
+        let here = x >= 0.0 && x < width && y >= 0.0 && y < height + 120.0 * self.monitor.sheet().s;
+        let passed = self.last.replace(now).map_or(0.0, |last| {
+            now.saturating_duration_since(last).as_secs_f32()
+        });
+        let step = passed / 0.25;
+        self.presence = if here {
+            (self.presence + step).min(1.0)
+        } else {
+            (self.presence - step).max(0.0)
+        };
+        let up = risen * smooth(self.presence);
+        // Steps too small to see are dropped, so a still pointer needs no repaint.
+        let quarter = |value: f32| (value * 4.0).round() / 4.0;
+        let fine = |value: f32| (value * 100.0).round() / 100.0;
+        (up > 0.01).then(|| Motion {
+            x: quarter(x.clamp(0.0, width)),
+            y: quarter(y.clamp(0.0, height)),
+            vx: pointer.speed.0.round(),
+            vy: pointer.speed.1.round(),
+            up: fine(up),
+            rest: fine(pointer.rest(now)),
+            push: fine(pointer.pressed(now)),
+        })
+    }
+
+    fn easing(&self) -> bool {
+        self.presence > 0.0 && self.presence < 1.0
+    }
+
+    fn render(&mut self, picture: Picture, alpha: u8) -> io::Result<()> {
+        if let Some(drawn) = &mut self.drawn
+            && drawn.picture == picture
+        {
+            if drawn.alpha != alpha {
+                drawn.alpha = alpha;
+                for strip in &self.strips {
+                    strip.window.present(alpha, None)?;
+                }
+            }
+            return Ok(());
+        }
+        let sheet = self.monitor.sheet();
+        let gap = pixels(picture.gap.1 - picture.gap.0);
+        let loops = picture
+            .motion
+            .map_or([None; 4], |motion| bumps(sheet, motion));
+        let line = Line::new(sheet, gap, loops);
+        let strokes = line.strokes(picture.style, gap, picture.grown);
+        let touched = line.touched();
+        // Only the loops moved: only the stretch each one was on and is on now changes.
+        let before = self
+            .drawn
+            .as_ref()
+            .filter(|drawn| {
+                drawn.alpha == alpha
+                    && Picture {
+                        motion: picture.motion,
+                        ..drawn.picture
+                    } == picture
+            })
+            .map(|drawn| drawn.touched);
+        for strip in &mut self.strips {
+            let part = before.map(|before| strip.changed(sheet, before, touched));
+            if part != Some(None) {
+                strip.draw(&strokes, picture, sheet.s, part.flatten(), alpha)?;
+            }
+        }
+        self.drawn = Some(Drawn {
+            picture,
+            alpha,
+            touched,
+        });
+        Ok(())
+    }
+}
+
+/// The stretch of each side that its loop changes, as [`Line::touched`] gives it.
+type Touched = [Option<(f32, f32)>; 4];
+
+impl Strip {
+    /// The stretch along this strip that differs between two frames whose loops touched these
+    /// parts, or `None` when nothing in it changed. The top and the bottom hold the corners, so a
+    /// loop near the end of a side reaches into them.
+    fn changed(&self, sheet: Sheet, before: Touched, now: Touched) -> Option<(f32, f32)> {
+        let Area { width, height, .. } = self.window.area;
+        let own = [before[self.side], now[self.side]];
+        let reach = REACH * sheet.s;
+        let (top, bottom) = (pixels(self.top), pixels(self.top + height));
+        let corner = |side: usize, columns: (f32, f32)| {
+            [before[side], now[side]]
+                .into_iter()
+                .flatten()
+                .any(|(from, to)| self.side.is_multiple_of(2) && from < bottom && to > top)
+                .then_some(columns)
+        };
+        let ends = [
+            corner(3, (0.0, reach)),
+            corner(1, (pixels(width) - reach, pixels(width))),
+        ];
+        own.into_iter()
+            .chain(ends)
+            .flatten()
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
+    /// Draws the strip, or only the stretch `part` along its side, and shows it.
+    fn draw(
+        &mut self,
+        strokes: &[Vec<Dab>],
+        picture: Picture,
+        s: f32,
+        part: Option<(f32, f32)>,
+        alpha: u8,
+    ) -> io::Result<()> {
+        let Area { width, height, .. } = self.window.area;
+        let mut dirty = (0, 0, width, height);
+        if let Some((from, to)) = part {
+            #[allow(clippy::cast_possible_truncation)]
+            // Places on a display, widened outwards to whole pixels.
+            let (from, to) = (from.floor() as i32, to.ceil() as i32);
+            if self.side.is_multiple_of(2) {
+                dirty.0 = (from - self.left).clamp(0, width);
+                dirty.2 = (to - self.left).clamp(0, width);
+            } else {
+                dirty.1 = (from - self.top).clamp(0, height);
+                dirty.3 = (to - self.top).clamp(0, height);
+            }
+        }
+        let size = |from: i32, to: i32| usize::try_from(to - from).unwrap_or(0);
+        let (columns, rows) = (size(dirty.0, dirty.2), size(dirty.1, dirty.3));
+        if columns == 0 || rows == 0 {
+            return Ok(());
+        }
+        let mut canvas = Canvas::new(self.left + dirty.0, self.top + dirty.1, columns, rows);
+        for stroke in strokes {
+            canvas.stroke(stroke, s);
+        }
+        let surface = &mut self.window.surface;
+        let stride = surface.width;
+        let (x, y) = (size(0, dirty.0), size(0, dirty.1));
+        let pixels = surface.pixels();
+        for row in 0..rows {
+            pixels[(y + row) * stride + x..][..columns].fill(0);
+        }
+        canvas.blend(picture.inks, pixels, stride, (x, y));
+        if self.side == 0 {
+            // The session tab draws these columns.
+            let from = size(0, picture.gap.0.clamp(0, width));
+            let to = size(0, picture.gap.1.clamp(0, width));
+            for row in pixels.chunks_exact_mut(stride) {
+                row[from..to].fill(0);
+            }
+        }
+        self.window.present(
+            alpha,
+            part.map(|_| RECT {
+                left: dirty.0,
+                top: dirty.1,
+                right: dirty.2,
+                bottom: dirty.3,
+            }),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Marks
+// ---------------------------------------------------------------------------------------------
+
+/// The marks on screen, oldest first. They are decoration: one that cannot be drawn is dropped and
+/// never ends the helper, which would cancel the agent's input.
+#[derive(Default)]
+struct Marks {
+    shown: Vec<ShownMark>,
+}
+
+struct ShownMark {
+    mark: Mark,
+    born: Instant,
+    /// When the server said that the click changed nothing.
+    unchanged: Option<Instant>,
+    s: f32,
+    window: Option<InkWindow>,
+}
+
+/// More marks than this at once would be noise; the oldest makes room.
+const MOST_MARKS: usize = 6;
+
+impl ShownMark {
+    /// How long the mark stays, in seconds.
+    const fn stay(&self) -> f32 {
+        match self.mark {
+            Mark::Typed { .. } => 1.0,
+            _ => 1.55,
+        }
+    }
+
+    /// The strokes of the mark `age` seconds after it was made. `None` once it is over.
+    fn strokes(&self, age: f32, unchanged: Option<f32>, animated: bool) -> Option<Vec<Vec<Dab>>> {
+        if age >= self.stay() {
+            return None;
+        }
+        let s = self.s;
+        let place = |(x, y): (i32, i32)| (pixels(x), pixels(y));
+        // Quick at first and slow at the end, as a hand draws.
+        let drawn = |seconds: f32| {
+            if animated && age < seconds {
+                1.0 - (-10.0 * age / seconds).exp2()
+            } else {
+                1.0
+            }
+        };
+        Some(match self.mark {
+            Mark::Click { at, half, presses } => {
+                // Words have a known box; a bare point gets one standard ring.
+                let radii = if half == (0, 0) {
+                    (52.0 * s, 27.0 * s)
+                } else {
+                    (pixels(half.0) + 13.0 * s, pixels(half.1) + 8.0 * s)
+                };
+                let (turns, seconds) = if presses > 1 {
+                    (2.1, 0.62)
+                } else {
+                    (1.12, 0.4)
+                };
+                let centre = place(at);
+                let mut strokes = vec![circle(centre, radii, turns, drawn(seconds), s)];
+                if unchanged.is_some() {
+                    let beside = (
+                        centre.0 + radii.0 * 0.86 + 8.0 * s,
+                        centre.1 - radii.1 * 0.95 - 12.0 * s,
+                    );
+                    strokes.extend(question(beside, s));
+                }
+                strokes
+            }
+            Mark::Typed { left, right, foot } => {
+                vec![wave(pixels(left), pixels(right), pixels(foot) + 6.0 * s, s)]
+            }
+            Mark::Scroll { at, way } => arrow(place(at), place(way), drawn(0.5), s).to_vec(),
+            Mark::Drag { from, to } => {
+                let mut strokes = dashes(place(from), place(to), s);
+                strokes.push(circle(place(to), (44.0 * s, 35.0 * s), 1.12, drawn(0.4), s));
+                strokes
+            }
+            Mark::Unchanged | Mark::Press => return None,
+        })
+    }
+
+    /// The smallest whole-pixel area that holds the finished mark, on the virtual desktop.
+    fn area(&self) -> Option<Area> {
+        let strokes = self.strokes(0.0, Some(0.0), false)?;
+        let mut dabs = strokes.iter().flatten();
+        let first = dabs.next()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
+        for dab in dabs {
+            (x0, y0) = (x0.min(dab.x), y0.min(dab.y));
+            (x1, y1) = (x1.max(dab.x), y1.max(dab.y));
+        }
+        let room = 6.0 * self.s;
+        #[allow(clippy::cast_possible_truncation)]
+        // Desktop places, which `Mark::parse` bounds.
+        let whole = |value: f32| value as i32;
+        let (left, top) = (whole((x0 - room).floor()), whole((y0 - room).floor()));
+        Some(Area {
+            left,
+            top,
+            width: whole((x1 + room).ceil()) - left,
+            height: whole((y1 + room).ceil()) - top,
+        })
+    }
+
+    fn draw(&mut self, inks: Inks, animated: bool, now: Instant) -> io::Result<bool> {
+        let since = |then: Instant| now.saturating_duration_since(then).as_secs_f32();
+        let age = since(self.born);
+        let Some(strokes) = self.strokes(age, self.unchanged.map(since), animated) else {
+            return Ok(false);
+        };
+        let Some(area) = self.area() else {
+            return Ok(false);
+        };
+        let fade = if animated {
+            ((self.stay() - age) / 0.3).min(1.0)
+        } else {
+            1.0
+        };
+        let window = match &mut self.window {
+            Some(window) => {
+                window.resize(area)?;
+                window
+            }
+            empty => empty.insert(InkWindow::create(area)?),
+        };
+        let mut canvas = Canvas::new(
+            area.left,
+            area.top,
+            window.surface.width,
+            window.surface.height,
+        );
+        for stroke in &strokes {
+            canvas.stroke(stroke, self.s);
+        }
+        let stride = window.surface.width;
+        let pixels = window.surface.pixels();
+        pixels.fill(0);
+        canvas.blend(inks, pixels, stride, (0, 0));
+        window.present(opacity_byte(f64::from(fade)), None)?;
+        if !window.visible {
+            window.show(true)?;
+        }
+        Ok(true)
+    }
+}
+
+impl Marks {
+    fn clear(&mut self) {
+        self.shown.clear();
+    }
+
+    fn add(&mut self, mark: Mark, monitors: &[Monitor], now: Instant) {
+        let at = match mark {
+            Mark::Press => return,
+            Mark::Unchanged => {
+                if let Some(click) = self
+                    .shown
+                    .iter_mut()
+                    .rev()
+                    .find(|shown| matches!(shown.mark, Mark::Click { .. }))
+                {
+                    click.unchanged = Some(now);
+                    // The question stays as long as any mark, however late the answer came.
+                    click.born = click.born.max(
+                        now.checked_sub(Duration::from_millis(450))
+                            .unwrap_or(click.born),
+                    );
+                }
+                return;
+            }
+            Mark::Click { at, .. } | Mark::Scroll { at, .. } | Mark::Drag { from: at, .. } => at,
+            Mark::Typed { left, foot, .. } => {
+                // More of the same line lengthens it.
+                if let Some(typed) = self.shown.last_mut()
+                    && matches!(typed.mark, Mark::Typed { left: l, foot: f, .. } if (l, f) == (left, foot))
+                {
+                    typed.mark = mark;
+                    typed.born = now;
+                    return;
+                }
+                (left, foot)
+            }
+        };
+        let s = monitors
+            .iter()
+            .find(|monitor| {
+                (monitor.left..monitor.right).contains(&at.0)
+                    && (monitor.top..monitor.bottom).contains(&at.1)
+            })
+            .or(monitors.first())
+            .map_or(1.0, |monitor| monitor.sheet().s);
+        if self.shown.len() >= MOST_MARKS {
+            self.shown.remove(0);
+        }
+        self.shown.push(ShownMark {
+            mark,
+            born: now,
+            unchanged: None,
+            s,
+            window: None,
+        });
+    }
+
+    /// Draws every mark and drops those that are over. Returns whether any is left.
+    fn render(&mut self, inks: Inks, animated: bool, now: Instant) -> bool {
+        self.shown.retain_mut(|shown| {
+            shown.draw(inks, animated, now).unwrap_or_else(|error| {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event": "desktop_mark_failed", "reason": error.to_string()})
+                );
+                false
+            })
+        });
+        !self.shown.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows
+// ---------------------------------------------------------------------------------------------
+
+/// Where a window goes, in signed virtual-desktop pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Area {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+
+/// A click-through, capture-excluded layered window that only shows ink.
+struct InkWindow {
+    hwnd: HWND,
+    area: Area,
+    surface: DibSurface,
+    visible: bool,
+}
+
+impl InkWindow {
+    fn create(area: Area) -> io::Result<Self> {
+        let surface = DibSurface::create(area.width, area.height)?;
         // SAFETY: A null module name requests the current process module without borrowed pointers.
         let module = unsafe { GetModuleHandleW(None) }
             .map_err(|error| windows_error("GetModuleHandleW", &error))?;
@@ -842,10 +1553,10 @@ impl LampWindow {
                 // overlay disabled ensures point-integrity checks resolve the application beneath
                 // it instead of this same-integrity helper process.
                 WS_POPUP | WS_DISABLED,
-                origin.x,
-                origin.y,
-                width,
-                height,
+                area.left,
+                area.top,
+                area.width,
+                area.height,
                 None,
                 None,
                 Some(HINSTANCE(module.0)),
@@ -861,21 +1572,21 @@ impl LampWindow {
         }
         let window = Self {
             hwnd,
-            monitor,
-            geometry: None,
-            surface: None,
-            shown: None,
+            area,
+            surface,
+            visible: false,
         };
         window.position(false)?;
         Ok(window)
     }
 
-    fn bounds(&self) -> (POINT, i32, i32) {
-        lamp_bounds(
-            self.monitor,
-            self.geometry
-                .unwrap_or_else(|| lamp_geometry(self.monitor.dpi, false, false)),
-        )
+    /// Gives the window another place. A new size starts with an empty picture.
+    fn resize(&mut self, area: Area) -> io::Result<()> {
+        if (area.width, area.height) != (self.area.width, self.area.height) {
+            self.surface = DibSurface::create(area.width, area.height)?;
+        }
+        self.area = area;
+        Ok(())
     }
 
     fn position(&self, show: bool) -> io::Result<()> {
@@ -884,53 +1595,56 @@ impl LampWindow {
         } else {
             SWP_NOACTIVATE
         };
-        let (origin, width, height) = self.bounds();
         // SAFETY: This helper owns `hwnd`; all dimensions are validated monitor bounds.
         unsafe {
             SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                origin.x,
-                origin.y,
-                width,
-                height,
+                self.area.left,
+                self.area.top,
+                self.area.width,
+                self.area.height,
                 flags,
             )
         }
         .map_err(|error| windows_error("SetWindowPos", &error))
     }
 
-    fn render(&mut self, frame: LampFrame) -> io::Result<()> {
-        if self.shown == Some(frame) {
-            return Ok(());
+    fn show(&mut self, visible: bool) -> io::Result<()> {
+        self.visible = visible;
+        if visible {
+            self.position(true)?;
+            // SAFETY: The helper owns this HWND and requests a non-activating visibility change.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        } else {
+            // SAFETY: The helper owns this HWND and hiding it retains no Rust references.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
-        let geometry = frame.geometry(self.monitor.dpi);
-        if self.geometry != Some(geometry) || self.surface.is_none() {
-            let (_, width, height) = lamp_bounds(self.monitor, geometry);
-            self.surface = Some(DibSurface::create(width, height)?);
-            self.geometry = Some(geometry);
-        }
-        let surface = self
-            .surface
-            .as_mut()
-            .ok_or_else(|| io::Error::other("lamp surface was not created"))?;
-        let width = surface.width;
-        render_lamp(surface.pixels(), width, geometry, frame);
-        let (origin, _, _) = lamp_bounds(self.monitor, geometry);
-        surface.present(self.hwnd, origin, 255)?;
-        self.shown = Some(frame);
         Ok(())
+    }
+
+    /// Shows the picture at `alpha`; `dirty` names the only part that changed.
+    fn present(&self, alpha: u8, dirty: Option<RECT>) -> io::Result<()> {
+        self.surface.present_part(
+            self.hwnd,
+            POINT {
+                x: self.area.left,
+                y: self.area.top,
+            },
+            alpha,
+            dirty,
+        )
     }
 }
 
-impl Drop for LampWindow {
+impl Drop for InkWindow {
     fn drop(&mut self) {
         // SAFETY: `hwnd` is owned by this value and is destroyed exactly once during Drop.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 }
 
-/// The lamp draws at physical-pixel monitor bounds, so it refuses to start without per-monitor
+/// The line is drawn at physical-pixel monitor bounds, so it refuses to start without per-monitor
 /// awareness rather than draw in the wrong place.
 fn ensure_dpi_awareness() -> io::Result<()> {
     set_per_monitor_dpi_awareness()
@@ -996,22 +1710,12 @@ fn pump_messages() -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::indicator::{
-        ADMIN_RED, AMBER, Painter, TURQUOISE, TabKind, TabView, enumerate_monitors,
+        ButtonState, Doing, Painter, Rgb, TabKind, TabView, enumerate_monitors,
     };
+    use super::super::pen::INK_BLUE;
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WindowFromPoint};
     use windows::core::Error as WindowsError;
-
-    fn frame(color: Rgb, alpha: u8, admin: bool) -> LampFrame {
-        LampFrame {
-            color,
-            surface: Palette::STANDARD.surface,
-            alpha,
-            high_contrast: false,
-            admin,
-            warning: false,
-        }
-    }
 
     #[test]
     fn private_helper_arguments_are_correlated() {
@@ -1044,83 +1748,549 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            parse_command("CFP/1 42 0 MARK CLICK -20 30 0 0 1", 42).unwrap(),
+            Some(ProtocolCommand::Mark(Mark::Click { at: (-20, 30), .. }))
+        ));
+        assert!(parse_command("CFP/1 42 0 MARK CLICK", 42).is_err());
         assert!(parse_command("CFP/1 42 3 TONE LOUD", 42).is_err());
         assert!(parse_command("CFP/1 42 1 EXPLODE", 42).is_err());
     }
 
-    #[test]
-    fn lamp_raster_is_opaque_lamp_rows_over_a_surface_keyline() {
-        let geometry = lamp_geometry(144, false, false);
-        let width = 7;
-        let mut pixels = vec![0_u32; width * usize::try_from(geometry.height()).unwrap()];
-        render_lamp(&mut pixels, width, geometry, frame(TURQUOISE, 255, false));
-        let rows: Vec<&[u32]> = pixels.chunks_exact(width).collect();
-        assert_eq!(rows.len(), 8, "6 lamp rows and a 2 pixel keyline at 150%");
-        for (index, row) in rows.iter().enumerate() {
-            assert!(row.iter().all(|pixel| *pixel == row[0]), "uniform row");
-            let expected = if index < 6 { 0xff38_d6c4 } else { 0xff20_2123 };
-            assert_eq!(row[0], expected, "row {index}");
-        }
+    const INKS: Inks = Inks {
+        ink: INK_BLUE,
+        halo: Rgb(255, 255, 255),
+        halo_alpha: 204,
+    };
+
+    /// Registers the helper's window class once; a process can hold it only once.
+    fn window_class() {
+        static CLASS: std::sync::Once = std::sync::Once::new();
+        CLASS.call_once(|| register_window_class().unwrap());
     }
 
     #[test]
-    fn the_warning_lamp_is_a_double_rule_at_every_scale() {
-        for (dpi, expected) in [
-            (96, "###..###"),
-            (120, "####..####"),
-            (144, "#####..#####"),
-            (192, "######....######"),
+    fn strips_cover_the_edges_without_overlapping_at_every_size() {
+        for (width, height, dpi) in [
+            (1920, 1032, 96),
+            (3840, 2064, 192),
+            (1081, 1873, 120),
+            (90, 70, 96),
+            (81, 5, 96),
+            (1, 1, 96),
         ] {
-            let geometry = warning_geometry(dpi);
-            let pattern: String = (0..geometry.lamp)
-                .map(|row| if geometry.lit(row) { '#' } else { '.' })
-                .collect();
-            assert_eq!(pattern, expected, "{dpi} DPI");
-            assert!(!geometry.lit(geometry.lamp), "the keyline is never lit");
-        }
-        let solid = lamp_geometry(96, false, false);
-        assert!((0..solid.lamp).all(|row| solid.lit(row)));
-    }
-
-    #[test]
-    fn faded_lamp_stays_premultiplied_and_clears_completely() {
-        for color in [TURQUOISE, ADMIN_RED, AMBER] {
-            let pixel = premultiplied(color, 128);
-            assert_eq!(pixel >> 24, 128);
-            for shift in [16, 8, 0] {
-                assert!((pixel >> shift) & 0xff <= 128);
+            let monitor = Monitor {
+                left: -1920,
+                top: -300,
+                right: -1920 + width,
+                bottom: -300 + height,
+                dpi,
+            };
+            let bounds = strip_bounds(monitor);
+            let mut covered = 0;
+            for (index, a) in bounds.iter().enumerate() {
+                assert!(a.0 >= 0 && a.1 >= 0 && a.2 >= 0 && a.3 >= 0, "{bounds:?}");
+                assert!(a.0 + a.2 <= width && a.1 + a.3 <= height, "{bounds:?}");
+                covered += a.2 * a.3;
+                for b in &bounds[..index] {
+                    let apart = a.0 + a.2 <= b.0
+                        || b.0 + b.2 <= a.0
+                        || a.1 + a.3 <= b.1
+                        || b.1 + b.3 <= a.1;
+                    assert!(apart || a.2 * a.3 == 0 || b.2 * b.3 == 0, "{bounds:?}");
+                }
             }
-            assert_eq!(premultiplied(color, 0), 0);
+            assert!(covered > 0 && covered <= width * height);
+            if width > 400 {
+                assert!(
+                    covered < width * height / 3,
+                    "the middle of the screen stays free: {covered}"
+                );
+            }
         }
     }
 
     #[test]
-    fn lamps_cover_each_top_edge_at_negative_origins_and_small_displays() {
-        let monitor = Monitor {
-            left: -1920,
-            top: -300,
-            right: 0,
-            bottom: 780,
-            dpi: 120,
+    fn a_frame_that_only_moves_the_loops_matches_a_full_repaint() {
+        ensure_dpi_awareness().unwrap();
+        window_class();
+        let monitor = Monitor::synthetic(1400, 900, 96);
+        let picture = |x: f32, y: f32| Picture {
+            inks: INKS,
+            style: LineStyle::Plain,
+            grown: 1.0,
+            motion: Some(Motion {
+                x,
+                y,
+                vx: 300.0,
+                vy: -200.0,
+                up: 1.0,
+                rest: 0.0,
+                push: 0.5,
+            }),
+            gap: words_gap(1400, 96, 1.0),
         };
-        let (origin, width, height) = lamp_bounds(monitor, lamp_geometry(120, false, false));
-        assert_eq!((origin.x, origin.y, width, height), (-1920, -300, 1920, 6));
-        let tiny = Monitor {
-            left: -30,
-            top: -10,
-            right: 50,
-            bottom: -6,
-            dpi: 96,
+        let mut moved = Border::create(monitor).unwrap();
+        for (x, y) in [
+            (100.0, 100.0),
+            (130.0, 420.0),
+            (1300.0, 890.0),
+            (420.0, 300.0),
+        ] {
+            moved.render(picture(x, y), 255).unwrap();
+        }
+        let mut fresh = Border::create(monitor).unwrap();
+        fresh.render(picture(420.0, 300.0), 255).unwrap();
+        for (a, b) in moved.strips.iter_mut().zip(&mut fresh.strips) {
+            assert!(
+                a.window.surface.pixels() == b.window.surface.pixels(),
+                "side {} kept a trace of an earlier frame",
+                a.side
+            );
+        }
+        // The columns of the session tab stay clear.
+        let (from, to) = words_gap(1400, 96, 1.0);
+        let top = &mut fresh.strips[0].window.surface;
+        let (from, to) = (usize::try_from(from).unwrap(), usize::try_from(to).unwrap());
+        for row in top.pixels().chunks_exact(1400) {
+            assert!(row[from..to].iter().all(|pixel| *pixel == 0));
+        }
+    }
+
+    #[test]
+    fn the_first_frame_of_a_session_is_already_visible_on_every_display_shape() {
+        ensure_dpi_awareness().unwrap();
+        window_class();
+        for (width, height, dpi) in [(1920, 1032, 96), (1080, 1872, 144), (560, 320, 96)] {
+            let mut border = Border::create(Monitor::synthetic(width, height, dpi)).unwrap();
+            let picture = Picture {
+                inks: INKS,
+                style: LineStyle::Plain,
+                grown: FIRST_GROWTH,
+                motion: None,
+                gap: words_gap(width, dpi, 1.0),
+            };
+            border.render(picture, 255).unwrap();
+            let ink: usize = border
+                .strips
+                .iter_mut()
+                .map(|strip| {
+                    let pixels = strip.window.surface.pixels();
+                    pixels.iter().filter(|pixel| *pixel >> 24 == 255).count()
+                })
+                .sum();
+            assert!(ink > 60, "{width}x{height}: {ink} pixels");
+        }
+    }
+
+    #[test]
+    fn the_line_grows_from_a_visible_start_and_runs_back_at_the_end() {
+        let mut visual = VisualState::new();
+        let started = Instant::now();
+        visual.set_level(Level::Acting, started);
+        let grown = |visual: &VisualState, millis| {
+            visual.grown(started + Duration::from_millis(millis), true)
         };
-        let (_, width, height) = lamp_bounds(tiny, lamp_geometry(96, false, false));
-        assert_eq!((width, height), (80, 4), "never taller than the display");
+        assert!((grown(&visual, 0) - FIRST_GROWTH).abs() < 1e-3);
+        assert!(grown(&visual, 400) > grown(&visual, 100));
+        assert!((grown(&visual, 900) - 1.0).abs() < 1e-6);
+        assert!(
+            (visual.grown(started, false) - 1.0).abs() < 1e-6,
+            "whole at once with animations off"
+        );
+        visual.set_level(Level::Armed, started + Duration::from_secs(1));
+        assert!(
+            (grown(&visual, 1_010) - 1.0).abs() < 1e-6,
+            "one growth a session"
+        );
+        visual.begin_hide(1, false, started + Duration::from_secs(2));
+        assert!(grown(&visual, 2_200) < 0.5, "it runs back while it fades");
+        // A session that starts before the line is gone grows on from where it is.
+        let again = started + Duration::from_millis(2_100);
+        let left = visual.grown(again, true);
+        visual.set_level(Level::Acting, again);
+        assert!((visual.grown(again, true) - left.max(FIRST_GROWTH)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn loops_trail_the_pointer_settle_and_then_need_no_frames() {
+        let start = Instant::now();
+        let mut follower = Follower::new(start);
+        follower.advance(Some((100.0, 100.0)), true, start);
+        assert_eq!(
+            follower.at,
+            Some((100.0, 100.0)),
+            "no flight on the first frame"
+        );
+        let mut now = start;
+        let mut step = |follower: &mut Follower, pointer, acting| {
+            now += Duration::from_millis(16);
+            follower.advance(Some(pointer), acting, now);
+            now
+        };
+        let at = step(&mut follower, (500.0, 100.0), false);
+        let (x, _) = follower.at.unwrap();
+        assert!(x > 100.0 && x < 300.0, "it trails: {x}");
+        assert!(follower.moving(at));
+        let mut at = at;
+        for _ in 0..120 {
+            at = step(&mut follower, (500.0, 100.0), false);
+        }
+        assert_eq!(follower.at, Some((500.0, 100.0)));
+        assert!(
+            (follower.rest(at) - 1.0).abs() < 1e-6,
+            "asleep after two seconds"
+        );
+        assert!(!follower.moving(at), "a still pointer needs no more frames");
+        follower.push(at);
+        let pushed = at + Duration::from_millis(40);
+        assert!(follower.pressed(pushed) > 0.6);
+        assert!(follower.pressed(at + Duration::from_secs(1)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_loop_leaves_with_the_pointer_when_it_goes_to_another_display() {
+        ensure_dpi_awareness().unwrap();
+        window_class();
+        let mut border = Border::create(Monitor::synthetic(1400, 900, 96)).unwrap();
+        let start = Instant::now();
+        let mut follower = Follower::new(start);
+        follower.advance(Some((300.0, 300.0)), true, start);
+        assert!(
+            border.motion(&follower, 1.0, start).is_none(),
+            "it rises first"
+        );
+        let risen = start + Duration::from_millis(300);
+        assert!(border.motion(&follower, 1.0, risen).is_some());
+        follower.at = Some((1500.0, 300.0));
+        let gone = risen + Duration::from_millis(300);
+        assert!(border.motion(&follower, 1.0, gone).is_none());
+        assert!(!border.easing());
+    }
+
+    #[test]
+    fn marks_stay_a_moment_and_a_question_joins_the_last_click() {
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let monitors = [Monitor::synthetic(1920, 1032, 144)];
+        let click = |x| Mark::Click {
+            at: (x, 400),
+            half: (0, 0),
+            presses: 1,
+        };
+        let mut marks = Marks::default();
+        marks.add(Mark::Press, &monitors, start);
+        marks.add(Mark::Unchanged, &monitors, start);
+        assert!(marks.shown.is_empty(), "neither has a place of its own");
+        marks.add(click(300), &monitors, start);
+        marks.add(Mark::Unchanged, &monitors, after(900));
+        let shown = &marks.shown[0];
+        assert!(
+            (shown.s - 1.5).abs() < f32::EPSILON,
+            "at its display's scale"
+        );
+        assert!(shown.unchanged.is_some());
+        let plain = shown.strokes(0.5, None, true).unwrap().len();
+        assert_eq!(
+            shown.strokes(0.5, Some(0.0), true).unwrap().len(),
+            plain + 2
+        );
+        assert!(shown.strokes(2.0, None, true).is_none(), "then it is over");
+        assert!(
+            shown.born > start,
+            "the question is seen even when the answer took a while"
+        );
+        for x in 0..10 {
+            marks.add(click(x * 10), &monitors, after(1_000));
+        }
+        assert_eq!(marks.shown.len(), MOST_MARKS);
+
+        // Typing on one line lengthens one mark; another line starts its own.
+        let mut marks = Marks::default();
+        let typed = |right, foot| Mark::Typed {
+            left: 100,
+            right,
+            foot,
+        };
+        for (right, foot) in [(110, 50), (180, 50), (240, 50), (120, 80)] {
+            marks.add(typed(right, foot), &monitors, start);
+        }
+        assert_eq!(marks.shown.len(), 2);
+        assert_eq!(marks.shown[0].mark, typed(240, 50));
+    }
+
+    #[test]
+    fn a_mark_fits_its_window_with_room_for_the_ink() {
+        let monitors = [Monitor::synthetic(1920, 1032, 96)];
+        for mark in [
+            Mark::Click {
+                at: (300, 300),
+                half: (90, 12),
+                presses: 2,
+            },
+            Mark::Typed {
+                left: 100,
+                right: 300,
+                foot: 90,
+            },
+            Mark::Scroll {
+                at: (500, 500),
+                way: (0, 1),
+            },
+            Mark::Drag {
+                from: (40, 40),
+                to: (700, 300),
+            },
+        ] {
+            let mut marks = Marks::default();
+            marks.add(mark, &monitors, Instant::now());
+            let shown = &marks.shown[0];
+            let area = shown.area().unwrap();
+            for age in [0.0, 0.1, 0.3, 0.9] {
+                for animated in [true, false] {
+                    let Some(strokes) = shown.strokes(age, None, animated) else {
+                        continue;
+                    };
+                    for dab in strokes.iter().flatten() {
+                        let ink = dab.half + 2.6;
+                        assert!(dab.x - ink >= pixels(area.left), "{mark:?} {dab:?}");
+                        assert!(dab.y - ink >= pixels(area.top), "{mark:?} {dab:?}");
+                        assert!(dab.x + ink <= pixels(area.left + area.width));
+                        assert!(dab.y + ink <= pixels(area.top + area.height));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn point_targeting_and_capture_skip_the_line_and_the_marks() {
+        ensure_dpi_awareness().unwrap();
+        window_class();
+        let monitor = enumerate_monitors().unwrap().remove(0);
+        let mut border = Border::create(monitor).unwrap();
+        border
+            .render(
+                Picture {
+                    inks: INKS,
+                    style: LineStyle::Plain,
+                    grown: 1.0,
+                    motion: None,
+                    gap: words_gap(monitor.width(), monitor.dpi, 1.0),
+                },
+                255,
+            )
+            .unwrap();
+        let mut mark = InkWindow::create(Area {
+            left: monitor.left + 100,
+            top: monitor.top + 100,
+            width: 40,
+            height: 40,
+        })
+        .unwrap();
+        mark.surface.pixels().fill(0xff00_00ff);
+        mark.present(255, None).unwrap();
+        let strips = border.strips.iter_mut().map(|strip| &mut strip.window);
+        for window in strips.chain([&mut mark]) {
+            window.show(true).unwrap();
+            let Area {
+                left,
+                top,
+                width,
+                height,
+            } = window.area;
+            for point in [(16, 16), (width / 2, height / 2)] {
+                let point = POINT {
+                    x: left + point.0,
+                    y: top + point.1,
+                };
+                // SAFETY: `point` is a value inside the visible window and the returned HWND is
+                // only compared.
+                assert_ne!(unsafe { WindowFromPoint(point) }, window.hwnd);
+            }
+            let mut affinity = 0_u32;
+            // SAFETY: `affinity` is writable for the synchronous call and the window is live.
+            unsafe { GetWindowDisplayAffinity(window.hwnd, &raw mut affinity) }.unwrap();
+            assert_eq!(
+                affinity, WDA_EXCLUDEFROMCAPTURE.0,
+                "screenshots never show it"
+            );
+            window.show(false).unwrap();
+        }
+    }
+
+    /// A dark application on a light desktop, so both grounds are under the line.
+    fn synthetic_desktop(width: usize, height: usize) -> Vec<u32> {
+        (0..width * height)
+            .map(|index| {
+                let (x, y) = (index % width, index / width);
+                if x > 900 {
+                    0xff1e_2026
+                } else if y > 500 {
+                    0xffe9_ecf2
+                } else {
+                    0xffc9_cdd9
+                }
+            })
+            .collect()
+    }
+
+    /// One of each mark, over the synthetic desktop.
+    fn draw_sample_marks(
+        scene: &mut [u32],
+        width: usize,
+        monitor: Monitor,
+        inks: super::super::pen::Inks,
+    ) {
+        let mut canvas = Canvas::new(0, 0, width, scene.len() / width);
+        let mut marks = Marks::default();
+        for mark in [
+            Mark::Click {
+                at: (420, 330),
+                half: (0, 0),
+                presses: 1,
+            },
+            Mark::Typed {
+                left: 200,
+                right: 420,
+                foot: 480,
+            },
+            Mark::Scroll {
+                at: (1000, 400),
+                way: (0, 1),
+            },
+            Mark::Drag {
+                from: (700, 700),
+                to: (1200, 620),
+            },
+        ] {
+            marks.add(mark, &[monitor], Instant::now());
+        }
+        for shown in &marks.shown {
+            for stroke in shown.strokes(0.9, Some(0.2), true).unwrap() {
+                canvas.stroke(&stroke, monitor.sheet().s);
+            }
+        }
+        canvas.blend(inks, scene, width, (0, 0));
+    }
+
+    fn write_png(path: &std::path::Path, scene: &[u32], width: u32, height: u32) {
+        let rgb: Vec<u8> = scene
+            .iter()
+            .flat_map(|pixel| {
+                let [blue, green, red, _] = pixel.to_le_bytes();
+                [red, green, blue]
+            })
+            .collect();
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgb)
+            .unwrap();
+    }
+
+    /// Composites the helper's line and the server's words over a synthetic desktop, the way they
+    /// meet on screen. Set `CONTROLFREAK_INDICATOR_RENDERS` to a folder.
+    #[test]
+    #[ignore = "writes PNG composites for design review"]
+    fn render_review_composites() {
+        let Some(folder) = std::env::var_os("CONTROLFREAK_INDICATOR_RENDERS") else {
+            return;
+        };
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        ensure_dpi_awareness().unwrap();
+        window_class();
+        let painter = Painter::new().unwrap();
+        painter.set_doing(Doing::Clicking);
+        let scenes = [
+            ("working", TabKind::Working, false, LineStyle::Plain, 96),
+            ("admin", TabKind::Working, true, LineStyle::Plain, 144),
+            ("held", TabKind::InputHeld, false, LineStyle::Double, 96),
+            ("cut", TabKind::Stopping, false, LineStyle::Cut, 96),
+            ("waiting", TabKind::Waiting, false, LineStyle::Plain, 120),
+        ];
+        for (name, kind, admin, style, dpi) in scenes {
+            let (width, height) = (1600, 900);
+            let monitor = Monitor::synthetic(width, height, dpi);
+            let (w, h) = (1600_usize, 900_usize);
+            let mut scene = synthetic_desktop(w, h);
+            let tone = if kind == TabKind::InputHeld {
+                PenTone::Warning
+            } else {
+                PenTone::Session { admin }
+            };
+            let inks = pen_inks(tone, &Palette::STANDARD);
+            let mut border = Border::create(monitor).unwrap();
+            border
+                .render(
+                    Picture {
+                        inks,
+                        style,
+                        grown: 1.0,
+                        motion: matches!(style, LineStyle::Plain).then_some(Motion {
+                            x: 420.0,
+                            y: 330.0,
+                            vx: 0.0,
+                            vy: 0.0,
+                            up: 1.0,
+                            rest: if kind == TabKind::Waiting { 1.0 } else { 0.0 },
+                            push: 0.0,
+                        }),
+                        gap: words_gap(width, dpi, 1.0),
+                    },
+                    255,
+                )
+                .unwrap();
+            let mut lay = |surface: &mut DibSurface, left: i32, top: i32| {
+                let stride = surface.width;
+                for (row, line) in surface.pixels().chunks_exact(stride).enumerate() {
+                    for (x, pixel) in line.iter().enumerate() {
+                        let x = usize::try_from(left).unwrap() + x;
+                        let y = usize::try_from(top).unwrap() + row;
+                        if x < w && y < h {
+                            blend(&mut scene[y * w + x], *pixel);
+                        }
+                    }
+                }
+            };
+            for strip in &mut border.strips {
+                let (left, top) = (strip.left, strip.top);
+                lay(&mut strip.window.surface, left, top);
+            }
+            let view = TabView {
+                kind,
+                admin,
+                expanded: false,
+            };
+            let mut tab = painter
+                .paint(view, &Palette::STANDARD, monitor, 1.0)
+                .unwrap();
+            let left = (width - tab.width) / 2;
+            lay(&mut tab.surface, left, 0);
+            if let Some(control) = tab.control {
+                let mut face = painter
+                    .paint_button(control.look, ButtonState::Rest, &Palette::STANDARD)
+                    .unwrap();
+                lay(&mut face, left + control.left, control.top);
+            }
+            if kind == TabKind::Working {
+                draw_sample_marks(&mut scene, w, monitor, inks);
+            }
+            let file = folder.join(format!("composite-{name}-{dpi}.png"));
+            write_png(&file, &scene, 1600, 900);
+        }
     }
 
     /// `TYPE_E_ELEMENTNOTFOUND`, which the shell returns for the taskbar, the desktop and Start.
     const SHELL_WINDOW_HAS_NO_DESKTOP: i32 = 0x8002_802B_u32.cast_signed();
 
     #[test]
-    fn shell_windows_without_a_desktop_id_leave_the_lamp_where_it_is() {
+    fn shell_windows_without_a_desktop_id_leave_the_line_where_it_is() {
         let shell: Result<GUID, WindowsError> = Err(WindowsError::from_hresult(
             windows::core::HRESULT(SHELL_WINDOW_HAS_NO_DESKTOP),
         ));
@@ -1130,13 +2300,13 @@ mod tests {
         assert_eq!(
             desktop_follow(Some(current), None),
             DesktopFollow::Stay,
-            "the lamp stays on its desktop"
+            "the line stays on its desktop"
         );
         assert_eq!(desktop_follow(None, None), DesktopFollow::Stay);
     }
 
     #[test]
-    fn the_lamp_follows_a_real_desktop_change_once() {
+    fn the_line_follows_a_real_desktop_change_once() {
         let first = GUID::from_u128(1);
         let second = GUID::from_u128(2);
         assert_eq!(
@@ -1155,7 +2325,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_lamp_waits_out_a_display_gap_but_level_still_needs_a_display() {
+    fn a_hidden_line_waits_out_a_display_gap_but_level_still_needs_a_display() {
         let display = Monitor {
             left: -1920,
             top: -200,
@@ -1164,37 +2334,37 @@ mod tests {
             dpi: 120,
         };
         assert_eq!(
-            lamp_topology(Vec::new(), false).unwrap(),
+            line_topology(Vec::new(), false).unwrap(),
             Topology::RetryLater(TopologyGap::NoMonitors),
-            "a hidden lamp keeps the helper running"
+            "a hidden line keeps the helper running"
         );
         let flat = Monitor {
             right: display.left,
             ..display
         };
         assert_eq!(
-            lamp_topology(vec![display, flat], false).unwrap(),
+            line_topology(vec![display, flat], false).unwrap(),
             Topology::RetryLater(TopologyGap::InvalidBounds)
         );
         assert_eq!(
-            lamp_topology(vec![display], false).unwrap(),
+            line_topology(vec![display], false).unwrap(),
             Topology::Monitors(vec![display]),
             "the next poll recovers"
         );
-        let refused = lamp_topology(Vec::new(), true).unwrap_err();
+        let refused = line_topology(Vec::new(), true).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::NotFound);
         assert!(
             refused.to_string().contains("no active monitors"),
             "{refused}"
         );
         assert!(
-            lamp_topology(vec![flat], true).is_err(),
-            "LEVEL and a shown lamp refuse invalid bounds as well"
+            line_topology(vec![flat], true).is_err(),
+            "LEVEL and a shown line refuse invalid bounds as well"
         );
     }
 
     #[test]
-    fn the_idle_helper_sleeps_long_and_a_shown_lamp_polls_the_shell() {
+    fn the_idle_helper_sleeps_long_and_a_shown_line_polls_the_shell() {
         assert!(topology_interval(false) >= Duration::from_secs(1));
         assert_eq!(topology_interval(true), TOPOLOGY_INTERVAL);
     }
@@ -1220,7 +2390,7 @@ mod tests {
     }
 
     #[test]
-    fn lamp_is_equally_strong_while_acting_and_waiting() {
+    fn the_line_is_equally_strong_while_acting_and_waiting() {
         let mut visual = VisualState::new();
         let started = Instant::now();
         visual.set_level(Level::Acting, started);
@@ -1269,186 +2439,6 @@ mod tests {
         visual.set_level(Level::ElevatedActing, nearly_hidden);
         assert!(visual.opacity(nearly_hidden, true) >= INITIAL_VISIBLE_OPACITY);
         assert!(visual.pending_hide.is_none());
-    }
-
-    #[test]
-    fn point_targeting_skips_the_disabled_lamp() {
-        ensure_dpi_awareness().unwrap();
-        register_window_class().unwrap();
-        let monitor = enumerate_monitors().unwrap().remove(0);
-        let mut window = LampWindow::create(monitor).unwrap();
-        window.render(frame(TURQUOISE, 255, false)).unwrap();
-        window.position(true).unwrap();
-        let point = POINT {
-            x: monitor.left + monitor.width() / 2,
-            y: monitor.top + 1,
-        };
-
-        // SAFETY: `point` is a value inside the visible lamp bounds and the returned HWND is
-        // borrowed only for this equality check.
-        let target = unsafe { WindowFromPoint(point) };
-
-        assert_ne!(target, window.hwnd);
-        let mut affinity = 0_u32;
-        // SAFETY: `affinity` is writable for the synchronous call and the window is live.
-        unsafe { GetWindowDisplayAffinity(window.hwnd, &raw mut affinity) }.unwrap();
-        assert_eq!(
-            affinity, WDA_EXCLUDEFROMCAPTURE.0,
-            "screenshots never show the lamp"
-        );
-    }
-
-    fn lamp_rows(dpi: u32, admin: bool, tone: LampTone) -> (LampGeometry, Vec<u32>) {
-        let geometry = if tone == LampTone::Warning {
-            warning_geometry(dpi)
-        } else {
-            lamp_geometry(dpi, false, admin)
-        };
-        let color = lamp_color(tone, &Palette::STANDARD);
-        let rows = usize::try_from(geometry.height()).unwrap();
-        let mut pixels = vec![0_u32; rows];
-        render_lamp(&mut pixels, 1, geometry, frame(color, 255, admin));
-        (geometry, pixels)
-    }
-
-    #[test]
-    fn the_tab_lamp_segment_matches_the_helper_lamp_at_every_scale() {
-        let painter = Painter::new().unwrap();
-        for dpi in [96, 120, 144, 168, 192] {
-            for (kind, admin, tone) in [
-                (TabKind::Working, false, LampTone::Session { admin: false }),
-                (TabKind::Waiting, true, LampTone::Session { admin: true }),
-                (TabKind::Stopping, true, LampTone::Session { admin: true }),
-                (TabKind::InputHeld, false, LampTone::Warning),
-            ] {
-                let (geometry, lamp) = lamp_rows(dpi, admin, tone);
-                let view = TabView {
-                    kind,
-                    admin,
-                    expanded: true,
-                };
-                let mut tab = painter
-                    .paint(view, &Palette::STANDARD, dpi, 3840, 1.0)
-                    .unwrap();
-                let width = tab.surface.width;
-                let pixels = tab.surface.pixels();
-                for (row, expected) in lamp.iter().enumerate() {
-                    assert!(
-                        pixels[row * width..(row + 1) * width]
-                            .iter()
-                            .all(|pixel| pixel == expected),
-                        "{view:?} at {dpi} DPI, row {row} differs from the helper's lamp"
-                    );
-                }
-                let below = usize::try_from(geometry.height()).unwrap() * width;
-                assert_eq!(
-                    pixels[below] >> 24,
-                    0,
-                    "outside the shoulders the tab is transparent below the lamp"
-                );
-            }
-        }
-    }
-
-    /// Composites the helper's lamp and the server's tab over synthetic applications, the way
-    /// they meet on screen. Set `CONTROLFREAK_INDICATOR_RENDERS` to a folder.
-    #[test]
-    #[ignore = "writes PNG composites for design review"]
-    fn render_review_composites() {
-        let Some(folder) = std::env::var_os("CONTROLFREAK_INDICATOR_RENDERS") else {
-            return;
-        };
-        let folder = std::path::PathBuf::from(folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        let painter = Painter::new().unwrap();
-        for dpi in [96, 120, 144, 168] {
-            for (scene, kind, admin) in [
-                ("light-working", TabKind::Working, false),
-                ("dark-waiting-admin", TabKind::Waiting, true),
-                ("light-compact", TabKind::Working, false),
-                ("dark-held", TabKind::InputHeld, false),
-            ] {
-                let s = f64::from(dpi) / 96.0;
-                let px = |dip: f64| -> usize {
-                    // Scene sizes are small positive DIP values.
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let value = (dip * s).round() as usize;
-                    value
-                };
-                // Tall enough for the whole input-held warning and its shadow.
-                let tall = kind == TabKind::InputHeld;
-                let (width, height) = (px(960.0), px(if tall { 200.0 } else { 150.0 }));
-                let dark = scene.starts_with("dark");
-                let mut scene_pixels = vec![0_u32; width * height];
-                for (row, line) in scene_pixels.chunks_exact_mut(width).enumerate() {
-                    let color = match (dark, row) {
-                        (false, row) if row < px(34.0) => 0x00f3_f3f3,
-                        (false, row) if row < px(76.0) => 0x00fa_fafa,
-                        (false, _) => 0x00ff_ffff,
-                        (true, row) if row < px(34.0) => 0x0025_2526,
-                        (true, _) => 0x001e_1e1e,
-                    };
-                    line.fill(color);
-                }
-                let tone = if kind == TabKind::InputHeld {
-                    LampTone::Warning
-                } else {
-                    LampTone::Session { admin }
-                };
-                let (_, lamp) = lamp_rows(dpi, admin, tone);
-                for (row, pixel) in lamp.iter().enumerate() {
-                    for x in 0..width {
-                        blend(&mut scene_pixels[row * width + x], *pixel);
-                    }
-                }
-                let view = TabView {
-                    kind,
-                    admin,
-                    expanded: scene != "light-compact",
-                };
-                let mut tab = painter
-                    .paint(
-                        view,
-                        &Palette::STANDARD,
-                        dpi,
-                        i32::try_from(width).unwrap(),
-                        1.0,
-                    )
-                    .unwrap();
-                let tab_width = tab.surface.width;
-                let left = (width - tab_width) / 2;
-                for (row, line) in tab.surface.pixels().chunks_exact(tab_width).enumerate() {
-                    if row >= height {
-                        break;
-                    }
-                    for (x, pixel) in line.iter().enumerate() {
-                        blend(&mut scene_pixels[row * width + left + x], *pixel);
-                    }
-                }
-                let rgb: Vec<u8> = scene_pixels
-                    .iter()
-                    .flat_map(|pixel| {
-                        let [blue, green, red, _] = pixel.to_le_bytes();
-                        [red, green, blue]
-                    })
-                    .collect();
-                let file =
-                    std::fs::File::create(folder.join(format!("composite-{scene}-{dpi}.png")))
-                        .unwrap();
-                let mut encoder = png::Encoder::new(
-                    std::io::BufWriter::new(file),
-                    u32::try_from(width).unwrap(),
-                    u32::try_from(height).unwrap(),
-                );
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder
-                    .write_header()
-                    .unwrap()
-                    .write_image_data(&rgb)
-                    .unwrap();
-            }
-        }
     }
 
     /// Premultiplied source-over onto an opaque pixel.

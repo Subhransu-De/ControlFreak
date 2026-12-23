@@ -12,6 +12,43 @@ use super::{
     current_cursor_position, size_of, thread, win32_error,
 };
 
+/// The foot of the text caret in the foreground window, in signed virtual-desktop pixels. `None`
+/// when the application draws its own caret and reports none, or when Windows scales the window, so
+/// its caret coordinates are not physical pixels. Reads places only, never text.
+pub(super) fn caret() -> Option<POINT> {
+    use windows::Win32::{
+        Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+        UI::{
+            HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+            WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo},
+        },
+    };
+    let mut gui = GUITHREADINFO {
+        cbSize: u32::try_from(size_of::<GUITHREADINFO>()).ok()?,
+        ..Default::default()
+    };
+    // SAFETY: `gui` is correctly sized writable storage; thread 0 asks for the foreground thread.
+    unsafe { GetGUIThreadInfo(0, &raw mut gui) }.ok()?;
+    let window = gui.hwndCaret;
+    if window.is_invalid() || gui.rcCaret.bottom <= gui.rcCaret.top {
+        return None;
+    }
+    let (mut across, mut down) = (0_u32, 0_u32);
+    // SAFETY: `window` is only looked up, and both outputs are writable locals. A window that
+    // closed in between makes the calls fail or return zero.
+    let scaled = unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut across, &raw mut down).is_err()
+            || GetDpiForWindow(window) != across
+    };
+    let mut foot = POINT {
+        x: gui.rcCaret.left,
+        y: gui.rcCaret.bottom,
+    };
+    // SAFETY: `foot` is a writable local for this synchronous call.
+    (!scaled && unsafe { ClientToScreen(window, &raw mut foot) }.as_bool()).then_some(foot)
+}
+
 /// Whether `move_cursor` checks that Windows put the pointer where it was sent.
 #[derive(Clone, Copy)]
 pub(super) enum Placement {
