@@ -68,6 +68,8 @@ const HIDDEN_TOPOLOGY_INTERVAL: Duration = Duration::from_secs(2);
 static TOPOLOGY_DIRTY: AtomicBool = AtomicBool::new(false);
 const MINIMUM_VISIBLE: Duration = Duration::from_millis(800);
 const FADE_OUT: Duration = Duration::from_millis(250);
+/// The share of [`FADE_OUT`] the line runs back at full strength before it starts to fade.
+const HOLD_INK: f64 = 0.4;
 const INITIAL_VISIBLE_OPACITY: f64 = FADE_IN_FROM as f64;
 /// The line grows out of the words over this time. It starts with a visible piece, because the
 /// first frame of a level authorizes input.
@@ -583,8 +585,10 @@ impl VisualState {
             if !animated {
                 return 0.0;
             }
+            // Full ink for the first part, so the line is seen running back into the words before
+            // it fades.
             let progress = duration_fraction(now - hide.fade_start, FADE_OUT);
-            return hide.from * (1.0 - ease(progress));
+            return hide.from * (1.0 - ease(((progress - HOLD_INK) / (1.0 - HOLD_INK)).max(0.0)));
         }
         if animated {
             self.transition.value(now)
@@ -1985,6 +1989,12 @@ mod tests {
             "one growth a session"
         );
         visual.begin_hide(1, false, started + Duration::from_secs(2));
+        let opacity = |millis| visual.opacity(started + Duration::from_millis(millis), true);
+        assert!(
+            grown(&visual, 2_090) < 0.8 && opacity(2_090) > 0.99,
+            "it is seen running back before it fades"
+        );
+        assert!(opacity(2_200) < 0.5);
         assert!(grown(&visual, 2_200) < 0.5, "it runs back while it fades");
         // A session that starts before the line is gone grows on from where it is.
         let again = started + Duration::from_millis(2_100);

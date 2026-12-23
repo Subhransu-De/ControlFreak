@@ -113,7 +113,13 @@ thread_local! {
     /// The look of every Stop button on this thread, by window handle. The tab loop paints the
     /// faces; the button's own messages (the pointer arriving, a press) pick which one shows.
     static BUTTON_LOOKS: RefCell<HashMap<isize, ButtonLook>> = RefCell::new(HashMap::new());
+    /// When each control on this thread appeared, by window handle (see [`ALLOW_AGAIN_ARMING`]).
+    static SHOWN_AT: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
 }
+
+/// Allow again appears where Stop was, so the second click of a double click on Stop would land on
+/// it. It ignores a press that begins this soon after it appears.
+const ALLOW_AGAIN_ARMING: Duration = Duration::from_secs(1);
 
 /// What one Stop button shows and where: its painted faces, in [`ButtonState::ALL`] order, and
 /// whether the pointer is over it or pressing it.
@@ -1000,6 +1006,13 @@ impl TabButton {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
         };
+        if self.shown.is_none() {
+            SHOWN_AT.with(|shown| {
+                shown
+                    .borrow_mut()
+                    .insert(button_key(self.hwnd), Instant::now())
+            });
+        }
         self.shown = Some(rect);
         Ok(())
     }
@@ -1011,6 +1024,7 @@ impl TabButton {
         }
         // SAFETY: Hiding a window owned by this thread retains no pointers.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        SHOWN_AT.with(|shown| shown.borrow_mut().remove(&button_key(self.hwnd)));
         BUTTON_LOOKS.with(|looks| {
             if let Some(look) = looks.borrow_mut().get_mut(&button_key(self.hwnd)) {
                 look.hot = false;
@@ -1230,6 +1244,8 @@ unsafe extern "system" fn button_subclass(
 /// ignored, so no other process can remove it. A mouse message counts only when its origin is
 /// input hardware and its device a pointing device (see [`pointer_is_from_a_person`]), which a
 /// mouse, touch screen or pen gives and injected input, a posted message and a sent one do not.
+/// A press that begins before the control has been on screen for [`ALLOW_AGAIN_ARMING`] does not
+/// count either.
 fn allow_again_message(
     window: HWND,
     message: u32,
@@ -1242,10 +1258,23 @@ fn allow_again_message(
             Some(LRESULT(0))
         }
         message if is_person_only_message(message) && !from_a_person() => Some(LRESULT(0)),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !shown_long_enough(window, Instant::now()) => {
+            Some(LRESULT(0))
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
         | WM_MOUSELEAVE => pointer_message(window, message, lparam, invoke_rearm),
         _ => None,
     }
+}
+
+/// Whether the control has been on screen for at least [`ALLOW_AGAIN_ARMING`].
+fn shown_long_enough(window: HWND, now: Instant) -> bool {
+    SHOWN_AT.with(|shown| {
+        shown
+            .borrow()
+            .get(&button_key(window))
+            .is_some_and(|at| now.saturating_duration_since(*at) >= ALLOW_AGAIN_ARMING)
+    })
 }
 
 unsafe extern "system" fn allow_again_proc(
@@ -3222,6 +3251,11 @@ mod tests {
                 assert!(allow_again_message(control, message, on, || from_a_person).is_some());
             }
         };
+        let shown_at = |at: Instant| {
+            SHOWN_AT.with(|shown| shown.borrow_mut().insert(button_key(control), at));
+        };
+        let armed = Instant::now().checked_sub(ALLOW_AGAIN_ARMING).unwrap();
+        shown_at(armed);
 
         // BM_CLICK is how UI Automation invokes a button, and any process can send it: never a
         // press, whatever the origin. Keys never press it either, and nothing can close it.
@@ -3255,7 +3289,17 @@ mod tests {
         );
         assert_eq!(controller.stop_epoch(), 0);
 
+        // Allow again stands where Stop was: the second click of a double click on Stop finds it
+        // just shown, and does nothing.
+        shown_at(Instant::now());
+        press(true);
+        assert!(
+            controller.is_stopped(),
+            "a press as it appears is the end of a double click"
+        );
+
         // A press from input hardware, released on the control: input is allowed again.
+        shown_at(armed);
         press(true);
         assert!(!controller.is_stopped(), "a person's press re-arms");
         assert_eq!(controller.stop_epoch(), 1);

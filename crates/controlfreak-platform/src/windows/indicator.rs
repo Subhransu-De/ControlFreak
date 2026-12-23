@@ -819,7 +819,9 @@ const ESC_LABEL: &str = "esc to stop";
 /// The few words written on the line. The whole message is in [`content`], for the window name.
 const fn line_words(view: TabView, doing: Doing) -> &'static str {
     match view.kind {
-        TabKind::Working if view.expanded => INTRO_WORDS,
+        // A session usually begins waiting for the agent's first action, so the introduction
+        // covers both.
+        TabKind::Working | TabKind::Waiting if view.expanded => INTRO_WORDS,
         TabKind::Working => doing.words(),
         TabKind::Waiting => WAITING_WORDS,
         TabKind::Stopping => "stopping, letting go of every key",
@@ -2097,6 +2099,26 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_begins_waiting_still_introduces_itself() {
+        // begin_control_session arms a session before the agent's first action.
+        let start = Instant::now();
+        let mut model = TabModel::default();
+        let first = model
+            .view(start, input(true, StopStatus::Ready, Activity::Waiting))
+            .unwrap();
+        assert_eq!(first.kind, TabKind::Waiting);
+        assert!(first.expanded);
+        assert_eq!(line_words(first, Doing::Working), INTRO_WORDS);
+        let later = model
+            .view(
+                at(start, 3_100),
+                input(true, StopStatus::Ready, Activity::Waiting),
+            )
+            .unwrap();
+        assert_eq!(line_words(later, Doing::Working), WAITING_WORDS);
+    }
+
+    #[test]
     fn waiting_appears_only_after_a_second_without_an_action() {
         let start = Instant::now();
         let mut model = TabModel::default();
@@ -2406,6 +2428,7 @@ mod tests {
                 };
                 let first = place(TabKind::Working, true);
                 let case = format!("{width} wide, admin {admin}");
+                assert_eq!(place(TabKind::Waiting, true), first, "{case}");
                 assert_eq!(place(TabKind::Waiting, false), first, "{case}");
                 for doing in Doing::ALL {
                     painter.set_doing(doing);
