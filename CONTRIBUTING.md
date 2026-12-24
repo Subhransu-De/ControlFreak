@@ -80,7 +80,7 @@ The release workflow validates the version and changelog before building, runs r
 with `cargo-auditable`, and generates CycloneDX SBOMs. `cargo xtask package --require-sbom` requires a
 generated `controlfreak.cdx.json` for every product crate (excluding `xtask`). Development packages can omit SBOM generation and
 contain an explicitly labeled placeholder instead. Each public release contains the setup EXE,
-portable ZIP, and two SHA-256 files; package contents include SBOMs. Signing is not configured.
+portable EXE, portable ZIP, and three SHA-256 files; package contents include SBOMs. `cargo xtask verify` also runs the portable EXE alone in an empty folder. Signing is not configured.
 
 The automation uses `zip` for archives, `sha2` for checksums, and `clap` for typed command arguments.
 Its `packaging-tests` platform feature exposes native version-resource, registry and fixture-permission

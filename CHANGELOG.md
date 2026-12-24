@@ -11,6 +11,7 @@ versioned section and uses that section for the corresponding GitHub Release not
 
 ### Added
 
+- Releases include `ControlFreak-<version>-portable.exe`, the MCP server as a single file. Save it anywhere and point your MCP client at it, with nothing to install. The installer and the ZIP are unchanged. `controlfreak --licenses` prints the license and third-party notices.
 - Input actions can watch a small region for changes. `run_actions` accepts a final wait before capture, `scroll_mouse` can read text after scrolling, and `find_elements` can stop at the first match.
 - Interrupted input reports `next_step`. A stop during verification still tells the client to stop, with the cause in `warning_reason` when all input was sent. Desktop availability, worker queue time and helper reuse are easier to diagnose.
 
