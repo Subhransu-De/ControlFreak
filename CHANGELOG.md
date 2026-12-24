@@ -9,6 +9,8 @@ versioned section and uses that section for the corresponding GitHub Release not
 
 ## Unreleased
 
+## [0.4.0] - 2026-12-24
+
 ### Added
 
 - Releases include `ControlFreak-<version>-portable.exe`, the MCP server as a single file. Save it anywhere and point your MCP client at it, with nothing to install. The installer and the ZIP are unchanged. `controlfreak --licenses` prints the license and third-party notices.
