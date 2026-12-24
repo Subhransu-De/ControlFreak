@@ -63,7 +63,7 @@ ControlFreak-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLIENTS=cla
 2. Add its full path to your client as shown in [Configure a client by hand](#configure-a-client-by-hand), for example `claude mcp add --scope user controlfreak -- '<path>\controlfreak.exe'`.
 3. Restart the client.
 
-- It is the same file as `controlfreak.exe` in the installer and the ZIP. It needs no other file beside it.
+- It is the same file as `controlfreak.exe` in the installer and the ZIP. It needs no other file beside it. `controlfreak --licenses` prints its license and the third-party notices.
 - It writes no settings, files or registry entries and does not register clients. To remove it, remove the client entry and delete the file.
 - To update, quit the clients that run it, because Windows locks a running EXE, then replace the file under the same name.
 

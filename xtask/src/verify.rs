@@ -80,6 +80,10 @@ pub fn server(executable: &Path, version: &str, expected_revision: Option<&str>)
         return Err("Packaged executable version mismatch".into());
     }
     let version_text = result.stdout;
+    let result = invoke(&executable, &["--licenses"], "")?;
+    if !result.status.success() || !result.stdout.contains("SIL OPEN FONT LICENSE") {
+        return Err("Packaged executable does not print its license notices".into());
+    }
     let result = invoke(&executable, &["--print-capabilities"], "")?;
     if !result.status.success() {
         return Err("Packaged capabilities command failed".into());
@@ -104,7 +108,7 @@ pub fn server(executable: &Path, version: &str, expected_revision: Option<&str>)
     }
     validate_responses(&result.stdout, version, build)?;
     println!(
-        "Packaged executable: DPI manifest, version, build identity, capabilities, MCP discovery/status and disconnect passed."
+        "Packaged executable: DPI manifest, version, license notices, build identity, capabilities, MCP discovery/status and disconnect passed."
     );
     Ok(())
 }
