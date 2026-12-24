@@ -247,7 +247,7 @@ jobs:
       - name: Install pinned portable compiler
         run: cargo xtask compiler --output "$env:RUNNER_TEMP/inno"
 
-      - name: Build installer and portable archive
+      - name: Build installer, portable EXE and portable archive
         run: cargo xtask package --compiler "$env:RUNNER_TEMP/inno/compiler/ISCC.exe" --output dist --tag $env:RELEASE_TAG --require-sbom
 
       - name: Verify packaged executable and checksums
@@ -266,7 +266,7 @@ jobs:
       - name: Verify the production installer in a synthetic profile
         run: cargo xtask test-installer --package dist --output "$env:RUNNER_TEMP/installer-test" --production-installer
 
-      # The installer, the ZIP and the executables inside it, so an extracted
+      # The installer, the portable EXE, the ZIP and the executables inside it, so an extracted
       # controlfreak.exe can be verified on its own. The source is the tagged
       # release commit on main.
       - name: Attest build provenance

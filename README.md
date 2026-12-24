@@ -72,7 +72,7 @@ that say what the agent is doing. Press Esc while the agent is working, or click
 | Claude Code | `claude mcp add --scope user controlfreak -- '<install-dir>\controlfreak.exe'` |
 | Codex | `codex mcp add controlfreak -- '<install-dir>\controlfreak.exe'` |
 
-Setup never edits third-party configuration files directly. Needs Windows 10 (2004) or Windows 11 on x86-64. For Claude Desktop, OpenCode, Pi, the portable ZIP, silent install, manual setup and uninstall, see [Install and configure](https://github.com/Subhransu-De/ControlFreak/blob/main/docs/install.md).
+Setup never edits third-party configuration files directly. Needs Windows 10 (2004) or Windows 11 on x86-64. To skip installing, download `ControlFreak-<version>-portable.exe` instead and point your client at it. For Claude Desktop, OpenCode, Pi, the portable EXE and ZIP, silent install, manual setup and uninstall, see [Install and configure](https://github.com/Subhransu-De/ControlFreak/blob/main/docs/install.md).
 
 ## Privacy
 
