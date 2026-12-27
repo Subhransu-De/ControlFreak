@@ -2070,9 +2070,17 @@ mod tests {
     fn a_named_window_that_closed_costs_the_action_not_the_session() {
         let closed = || invalid("unknown, expired, or destroyed target reference");
         let named = for_named_window("target-a", "target-b", closed());
-        assert_eq!(named.reason_code(), Some("owned_window_closed"), "{named:?}");
+        assert_eq!(
+            named.reason_code(),
+            Some("owned_window_closed"),
+            "{named:?}"
+        );
         let approved = for_named_window("target-a", "target-a", closed());
-        assert_eq!(approved.reason_code(), Some("target_changed"), "{approved:?}");
+        assert_eq!(
+            approved.reason_code(),
+            Some("target_changed"),
+            "{approved:?}"
+        );
     }
 
     #[test]
