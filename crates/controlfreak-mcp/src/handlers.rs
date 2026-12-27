@@ -1390,8 +1390,16 @@ fn run_budgeted_step(
     }
     // When the batch's time is shorter than the step's own `timeout_ms`, a deadline the step
     // reaches is the batch's.
-    let batch_limits_step = matches!(step, ActionStep::TypeText { timeout_ms, .. }
-        if remaining_ms.is_some_and(|remaining| timeout_ms.is_none_or(|own| remaining < own)));
+    let batch_limits_step = match step {
+        ActionStep::TypeText { timeout_ms, .. } => {
+            remaining_ms.is_some_and(|remaining| timeout_ms.is_none_or(|own| remaining < own))
+        }
+        // An element step has no deadline of its own: one it reaches is the batch's.
+        ActionStep::Click { target, .. } | ActionStep::Move { target } => {
+            matches!(target, StepPoint::Element(_))
+        }
+        _ => false,
+    };
     run_step(backend, step, point, options, remaining_ms, control).map_err(|error| match error {
         PlatformError::Failed {
             cause: FailureCause::DeadlineReached,
@@ -1420,11 +1428,13 @@ fn step_position(
     backend: &dyn PlatformBackend,
     target: &StepPoint,
     point: Option<ResolvedPoint>,
+    budget_ms: Option<u32>,
     control: &MutationControl,
 ) -> Result<ResolvedPoint, PlatformError> {
     if let Some(point) = point {
         return Ok(point);
     }
+    let started = Instant::now();
     let StepPoint::Element(request) = target else {
         return Err(PlatformError::InvalidArgument {
             argument: "point".to_owned(),
@@ -1432,6 +1442,15 @@ fn step_position(
         });
     };
     let bounds = backend.locate_element_controlled(request, control)?;
+    // Finding the element can take its own bounded time. Input never starts after the batch's
+    // `timeout_ms` has run out while it was found.
+    if budget_ms.is_some_and(|budget| started.elapsed() >= Duration::from_millis(budget.into())) {
+        return Err(PlatformError::failed(
+            FailureCause::DeadlineReached,
+            "run_actions",
+            "the batch's timeout_ms ran out while the element was found, so nothing was sent",
+        ));
+    }
     let (x, y) = bounds
         .center()
         .ok_or_else(|| PlatformError::InvalidArgument {
@@ -1476,7 +1495,7 @@ fn run_step(
             click_count,
             modifiers,
         } => {
-            let (display_id, x, y) = step_position(backend, target, point, control)?;
+            let (display_id, x, y) = step_position(backend, target, point, budget_ms, control)?;
             backend
                 .click_mouse_controlled(
                     &MouseClickRequest {
@@ -1494,7 +1513,7 @@ fn run_step(
                 .map(|result| result.observation)
         }
         ActionStep::Move { target } => {
-            let (display_id, x, y) = step_position(backend, target, point, control)?;
+            let (display_id, x, y) = step_position(backend, target, point, budget_ms, control)?;
             backend
                 .move_mouse_controlled(
                     &MouseMoveRequest {

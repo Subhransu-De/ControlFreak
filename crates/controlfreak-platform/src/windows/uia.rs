@@ -36,7 +36,7 @@ use crate::OcrHelperCommand as HelperCommand;
 use controlfreak_core::{
     DisplayInfo, ElementAction, ElementActionRequest, ElementBounds, ElementInfo, ElementPattern,
     ElementQueryCounts, ElementQueryLimit, ElementRole, FailureCause, FindElementsRequest,
-    FindElementsResult, LocateElementRequest, MutationControl, PlatformError,
+    FindElementsResult, LocateElementRequest, MutationControl, PlatformError, RefusalCause,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -615,7 +615,7 @@ pub(super) fn perform<T: Tree>(
 ///
 /// `invalid_argument` for a stale, ambiguous or foreign element, `target_invalidated` when the
 /// window is gone, and `accessibility_unavailable` when the provider failed.
-pub(super) fn locate<T: Tree>(
+fn locate<T: Tree>(
     tree: &T,
     query: &LocateQuery,
     out: &Mutex<Snapshot>,
@@ -1195,6 +1195,27 @@ impl ActionEnvironment for ActionHelper<'_> {
     }
 }
 
+/// A window that the approved one owns may close without costing the session its approval, so a
+/// change of such a window is reported as `owned_window_closed`, and only a change of the
+/// approved window itself as `target_invalidated`.
+fn for_addressed(
+    control: &MutationControl,
+    target_ref: &str,
+    error: PlatformError,
+) -> PlatformError {
+    match error {
+        PlatformError::TargetInvalidated { .. }
+            if control.approved_target().as_deref() != Some(target_ref) =>
+        {
+            PlatformError::refused(
+                RefusalCause::OwnedWindowClosed,
+                "the window this action names closed or changed; the session keeps its approved window, so observe again",
+            )
+        }
+        other => other,
+    }
+}
+
 /// Runs one semantic action on the session's target, after the checks above. The caller holds
 /// the input lock. Delivery is recorded as unknown from the moment the request is written to the
 /// helper, rejected when the helper says it did not act, and accepted when the pattern call
@@ -1249,7 +1270,7 @@ pub(super) fn act_on_element(
             {
                 control.dispatch_rejected(previous);
             }
-            Err(failure.error)
+            Err(for_addressed(control, &request.target_ref, failure.error))
         }
     }
 }
@@ -1328,12 +1349,17 @@ pub(super) fn locate_element(
     control.check(LOCATE)?;
     // The rectangle is the window's only if the window is still the same one.
     if environment.scope(&request.target_ref).ok().as_ref() != Some(&scope) {
-        return Err(PlatformError::TargetInvalidated {
-            reason: "the window closed or changed while its element was found; observe again"
-                .to_owned(),
-        });
+        return Err(for_addressed(
+            control,
+            &request.target_ref,
+            PlatformError::TargetInvalidated {
+                reason: "the window closed or changed while its element was found; observe again"
+                    .to_owned(),
+            },
+        ));
     }
-    let element = located?
+    let element = located
+        .map_err(|error| for_addressed(control, &request.target_ref, error))?
         .elements
         .pop()
         .ok_or_else(|| locate_failed("the UI Automation helper returned no element".to_owned()))?;

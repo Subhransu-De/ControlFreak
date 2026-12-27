@@ -67,7 +67,7 @@ pub struct MutationProgress {
     /// The action named a window that the session's approved window owns, and was admitted to
     /// send its input there. The session's approved window is unchanged. Absent otherwise.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub owned_window: bool,
+    pub(crate) owned_window: bool,
 }
 
 #[allow(

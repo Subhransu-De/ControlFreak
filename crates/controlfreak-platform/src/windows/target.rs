@@ -922,6 +922,17 @@ fn check_standing(operation: &str, approved: u32, owned: u32) -> Result<(), Plat
 /// 4. The two processes run at the same integrity level, the addressed one without UI Access,
 ///    and the addressed window passes the server's own integrity check.
 ///
+/// How an identity records `GUID_NULL`, the desktop the shell reports for a window it does not
+/// track on its own.
+const UNTRACKED_DESKTOP: &str = "00000000-0000-0000-0000-000000000000";
+
+/// Whether an owned window is on its owner's virtual desktop. The shell keeps an owned window
+/// with its owner and may report `GUID_NULL` for it instead of a desktop of its own, so only a
+/// window that names another desktop is elsewhere.
+fn on_owner_desktop(window_desktop: &str, owner_desktop: &str) -> bool {
+    window_desktop == owner_desktop || window_desktop == UNTRACKED_DESKTOP
+}
+
 /// Ownership alone proves nothing: any process on the desktop can create a window owned by
 /// another process's window. What makes the window acceptable is that the agent named it, with
 /// these checks, which run again before every input batch.
@@ -967,7 +978,7 @@ fn check_owned(
         retire_reference(owned_id);
         return Err(owned_fatal(owned_window_closed()));
     }
-    if owned.identity.desktop != approved.identity.desktop {
+    if !on_owner_desktop(&owned.identity.desktop, &approved.identity.desktop) {
         return Err(owned_fatal(not_owned(
             "the named window is not on the approved window's virtual desktop",
         )));
@@ -2043,6 +2054,19 @@ mod tests {
         ] {
             assert_recoverable(check(&window, None), "not in the foreground");
         }
+    }
+
+    #[test]
+    fn an_owned_window_without_a_desktop_of_its_own_is_on_its_owners() {
+        // An identity records a desktop as the GUID's debug form.
+        assert_eq!(format!("{:?}", GUID::zeroed()), UNTRACKED_DESKTOP);
+        let owner = "6F2B1C3A-0000-0000-0000-000000000001";
+        assert!(on_owner_desktop(owner, owner));
+        assert!(on_owner_desktop(UNTRACKED_DESKTOP, owner));
+        assert!(!on_owner_desktop(
+            "6F2B1C3A-0000-0000-0000-000000000002",
+            owner
+        ));
     }
 
     #[test]

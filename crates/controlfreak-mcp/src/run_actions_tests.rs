@@ -37,6 +37,8 @@ struct Pace {
     failed_cleanup: CleanupStatus,
     /// Size of the synthetic PNG returned when a screenshot is asked for. Zero returns none.
     screenshot_bytes: usize,
+    /// Finding an element again takes this long.
+    locate_ms: u64,
 }
 
 impl Scripted {
@@ -275,6 +277,7 @@ impl controlfreak_core::AccessibilityBackend for Scripted {
             .lock()
             .unwrap()
             .push(format!("locate {}", request.element_ref));
+        std::thread::sleep(std::time::Duration::from_millis(self.pace.locate_ms));
         self.element.clone()
     }
 }
@@ -1304,6 +1307,30 @@ async fn an_element_click_goes_to_the_centre_the_element_has_when_the_step_runs(
     );
     assert_eq!(content["action"]["steps"][1]["action"], "click");
     assert_eq!(content["action"]["steps"][1]["sent_events"], 2);
+}
+
+/// Finding an element can outlast the batch's `timeout_ms`; the click then never starts.
+#[tokio::test]
+async fn an_element_found_after_the_batch_deadline_is_not_clicked() {
+    let backend = Scripted {
+        element: Ok(element_bounds()),
+        pace: Pace {
+            locate_ms: 300,
+            ..Pace::default()
+        },
+        ..Scripted::new(deadline_reached())
+    };
+    let (content, calls) = call(
+        backend,
+        RUN_ACTIONS,
+        json!({"target_ref": TARGET, "timeout_ms": 100, "steps": [
+            {"action": "click", "element_ref": "element-1"},
+        ]}),
+    )
+    .await;
+    assert_eq!(calls, ["locate element-1"], "{content}");
+    assert_eq!(content["status"], "not_started", "{content}");
+    assert_eq!(content["error"]["reason"], "deadline_reached", "{content}");
 }
 
 /// A reference that is unknown, expired or of another target is refused with the batch, before

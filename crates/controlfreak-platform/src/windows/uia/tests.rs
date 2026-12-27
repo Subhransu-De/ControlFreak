@@ -1591,6 +1591,22 @@ fn a_window_that_changes_during_a_lookup_gives_no_rectangle() {
 }
 
 #[test]
+fn an_addressed_owned_window_that_closes_during_a_lookup_keeps_the_session() {
+    let refs = ElementRefs::default();
+    let element = approve_ref(&refs);
+    // The session approved another window and this operation addresses `target-a`, which it owns.
+    let control = session("target-owner");
+    control.address("target-a");
+    let restarted = FakeEnvironment::new(vec![Ok(scope(7)), Ok(scope(8))]);
+    let error = locate_element(&locate_request(&element), &control, &restarted, &refs).unwrap_err();
+    assert_eq!(
+        error.reason_code(),
+        Some("owned_window_closed"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn the_helper_answers_a_lookup_with_its_one_element_and_keeps_serving() {
     let replies = serve_lines(
         &[
