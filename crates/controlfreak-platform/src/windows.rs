@@ -1278,8 +1278,10 @@ impl WindowBackend for Backend {
         let approved = control
             .approved_target()
             .ok_or_else(|| target::invalid("an approved target reference is required"))?;
-        let window = find_window(&request.window_id)?;
-        let (hwnd, process_id) = resolve_window_reference(&request.window_id)?;
+        // A named window other than the approved one that closed meanwhile costs only this action.
+        let named = |error| target::for_named_window(&approved, &request.window_id, error);
+        let window = find_window(&request.window_id).map_err(named)?;
+        let (hwnd, process_id) = resolve_window_reference(&request.window_id).map_err(named)?;
         // The approved window, or a window of its own process (one of its dialogs), by the same
         // rule as the foreground and pointer checks, or a window that the approved one owns,
         // which this action then addresses as any input tool can; anything else needs a new
