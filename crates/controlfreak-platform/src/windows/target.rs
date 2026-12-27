@@ -345,7 +345,8 @@ fn describe_foreground(
     let target_ref = issue(foreground).ok();
     let addressable = owned_by_target
         && target_ref.is_some()
-        && identity(foreground).is_ok_and(|owned| owned.desktop == approved.identity.desktop)
+        && identity(foreground)
+            .is_ok_and(|owned| on_owner_desktop(&owned.desktop, &approved.identity.desktop))
         && check_standing(operation, approved.identity.pid, holder.process_id).is_ok()
         && privilege::ensure_window_integrity(operation, foreground).is_ok();
     match foreground_refusal(holder.process_id, owned_by_target, addressable) {
