@@ -248,6 +248,17 @@ impl FakeDesktop {
         })
     }
 
+    /// Opens a titled dialog owned by `owner` but in process `process_id`, in the foreground, as a
+    /// browser shows its file dialog from a helper process.
+    pub(super) fn open_owned_in(&self, owner: u32, title: &str, process_id: u32) -> u32 {
+        let key = self.open_owned(owner, title);
+        let mut state = self.state();
+        if let Some(window) = state.windows.iter_mut().find(|window| window.key == key) {
+            window.process_id = process_id;
+        }
+        key
+    }
+
     /// Makes every window's UI Automation provider stop answering.
     pub(super) fn stop_accessibility(&self) {
         self.state().accessibility_unavailable = true;
@@ -357,17 +368,21 @@ impl FakeDesktop {
             ));
         }
         let target = target.clone();
-        state
-            .foreground
-            .and_then(|key| state.window(key))
-            .filter(|window| window.process_id == target.process_id)
-            .map(|window| window.key)
-            .ok_or_else(|| {
-                PlatformError::refused(
-                    controlfreak_core::RefusalCause::NotForeground,
-                    "another process holds the foreground",
-                )
-            })
+        let foreground = state.foreground.and_then(|key| state.window(key));
+        if let Some(window) = foreground.filter(|window| window.process_id == target.process_id) {
+            return Ok(window.key);
+        }
+        // As on Windows, the refusal names the window in front.
+        Err(PlatformError::TargetRefused {
+            cause: controlfreak_core::RefusalCause::NotForeground,
+            reason: "another process holds the foreground".into(),
+            foreground: foreground.map(|window| controlfreak_core::ForegroundHolder {
+                target_ref: listed(window).then(|| reference(window)),
+                title: (!window.title.is_empty()).then(|| window.title.clone()),
+                process_id: window.process_id,
+                owned_by_target: window.owner == Some(target.key),
+            }),
+        })
     }
 
     /// Records accepted input. Every delivery follows admission or a focus of a window that serves

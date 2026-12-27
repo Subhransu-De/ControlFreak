@@ -17,6 +17,10 @@ struct Scripted {
     /// between the halves does.
     splits_pair: bool,
     pace: Pace,
+    /// What finding `element-1` again returns; any other reference is unknown.
+    element: Result<controlfreak_core::ElementBounds, PlatformError>,
+    /// A trailing wait's observation succeeds instead of failing with `failure`.
+    observes_after_wait: bool,
     calls: Mutex<Vec<String>>,
 }
 
@@ -43,6 +47,8 @@ impl Scripted {
             observation_fails_at: None,
             splits_pair: false,
             pace: Pace::default(),
+            element: Err(unknown_element()),
+            observes_after_wait: false,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -174,10 +180,17 @@ impl BackendMetadata for Scripted {
 impl DisplayBackend for Scripted {
     fn observe_after_wait(
         &self,
-        _: &ObservationOptions,
+        options: &ObservationOptions,
         _: &MutationControl,
     ) -> Result<ActionObservation, PlatformError> {
-        Err(self.failure.clone())
+        if !self.observes_after_wait {
+            return Err(self.failure.clone());
+        }
+        let region = options.region.as_ref().map_or_else(String::new, |region| {
+            format!(" region={}x{}", region.width, region.height)
+        });
+        self.calls.lock().unwrap().push(format!("observe{region}"));
+        Ok(self.observation(options))
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
@@ -186,13 +199,34 @@ impl DisplayBackend for Scripted {
 }
 
 impl PointerBackend for Scripted {
+    fn move_mouse_controlled(
+        &self,
+        request: &MouseMoveRequest,
+        control: &MutationControl,
+    ) -> Result<PointerActionResult, PlatformError> {
+        self.step(
+            format!("move {} {} {}", request.display_id, request.x, request.y),
+            control,
+        )
+        .map(|()| self.pointer(&request.observation))
+    }
     fn click_mouse_controlled(
         &self,
         request: &MouseClickRequest,
         control: &MutationControl,
     ) -> Result<PointerActionResult, PlatformError> {
+        // A non-default button or count is named, so the default label stays short.
+        let kind =
+            if request.button == controlfreak_core::MouseButton::Left && request.click_count == 1 {
+                String::new()
+            } else {
+                format!(" {:?}x{}", request.button, request.click_count)
+            };
         self.step(
-            format!("click {} {} {}", request.display_id, request.x, request.y),
+            format!(
+                "click {} {} {}{kind}",
+                request.display_id, request.x, request.y
+            ),
             control,
         )
         .map(|()| self.pointer(&request.observation))
@@ -212,7 +246,38 @@ impl PointerBackend for Scripted {
     }
 }
 
-impl controlfreak_core::AccessibilityBackend for Scripted {}
+fn unknown_element() -> PlatformError {
+    PlatformError::InvalidArgument {
+        argument: "element_ref".into(),
+        reason: "unknown or expired element reference; call find_elements again".into(),
+    }
+}
+
+impl controlfreak_core::AccessibilityBackend for Scripted {
+    fn check_element_ref_controlled(
+        &self,
+        request: &controlfreak_core::LocateElementRequest,
+        _: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        assert_eq!(request.target_ref, TARGET);
+        if request.element_ref == "element-1" {
+            Ok(())
+        } else {
+            Err(unknown_element())
+        }
+    }
+    fn locate_element_controlled(
+        &self,
+        request: &controlfreak_core::LocateElementRequest,
+        _: &MutationControl,
+    ) -> Result<controlfreak_core::ElementBounds, PlatformError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("locate {}", request.element_ref));
+        self.element.clone()
+    }
+}
 
 impl KeyboardBackend for Scripted {
     fn type_text_controlled(
@@ -280,6 +345,8 @@ async fn run_failing(
         observation_fails_at,
         splits_pair: false,
         pace: Pace::default(),
+        element: Err(unknown_element()),
+        observes_after_wait: false,
         calls: Mutex::new(Vec::new()),
     };
     call(backend, RUN_ACTIONS, arguments).await
@@ -571,6 +638,13 @@ async fn invalid_later_steps_are_refused_before_any_input() {
         json!({"action": "click", "observation_id": "obs-unknown", "image_x": 1, "image_y": 1}),
         json!({"action": "click", "display_id": "fixture", "x": 1920, "y": 1}),
         json!({"action": "scroll", "display_id": "missing", "x": 1, "y": 1, "delta_y": 120}),
+        json!({"action": "move"}),
+        json!({"action": "move", "display_id": "fixture", "x": 1920, "y": 1}),
+        json!({"action": "click", "element_ref": "element-1", "x": 1, "y": 1}),
+        json!({"action": "move", "element_ref": "element-1", "observation_id": "obs"}),
+        json!({"action": "click", "element_ref": ""}),
+        json!({"action": "click", "element_ref": "element-unknown"}),
+        json!({"action": "scroll", "element_ref": "element-1", "delta_y": 120}),
     ] {
         let mut all = steps();
         all.as_array_mut().unwrap().push(bad.clone());
@@ -656,6 +730,8 @@ async fn typing_that_stops_inside_a_surrogate_pair_reports_the_split_character()
         observation_fails_at: None,
         splits_pair: true,
         pace: Pace::default(),
+        element: Err(unknown_element()),
+        observes_after_wait: false,
         calls: Mutex::new(Vec::new()),
     };
     let target = "target-00000000-0000-0000-0000-000000000003";
@@ -720,6 +796,8 @@ async fn timeout_ms_reaches_the_backend_and_is_absent_by_default() {
         observation_fails_at: None,
         splits_pair: false,
         pace: Pace::default(),
+        element: Err(unknown_element()),
+        observes_after_wait: false,
         calls: Mutex::new(Vec::new()),
     };
     let (content, calls) = call(
@@ -758,6 +836,8 @@ async fn a_typing_deadline_reports_partial_delivery_and_is_not_retryable() {
             observation_fails_at: None,
             splits_pair: true,
             pace: Pace::default(),
+            element: Err(unknown_element()),
+            observes_after_wait: false,
             calls: Mutex::new(Vec::new()),
         },
         TYPE_TEXT,
@@ -808,6 +888,8 @@ async fn an_out_of_range_timeout_is_refused_before_any_input() {
             observation_fails_at: None,
             splits_pair: false,
             pace: Pace::default(),
+            element: Err(unknown_element()),
+            observes_after_wait: false,
             calls: Mutex::new(Vec::new()),
         };
         let (content, calls) = call(
@@ -1175,4 +1257,163 @@ async fn a_form_fill_batch_costs_less_than_separate_calls() {
             "{batch_bytes} >= {single_bytes}"
         );
     }
+}
+
+fn element_bounds() -> controlfreak_core::ElementBounds {
+    controlfreak_core::ElementBounds {
+        display_id: "fixture".into(),
+        x: 100,
+        y: 50,
+        width: 41,
+        height: 20,
+    }
+}
+
+async fn run_with_element(
+    element: Result<controlfreak_core::ElementBounds, PlatformError>,
+    arguments: Value,
+) -> (Value, Vec<String>) {
+    let backend = Scripted {
+        element,
+        observes_after_wait: true,
+        ..Scripted::new(deadline_reached())
+    };
+    call(backend, RUN_ACTIONS, arguments).await
+}
+
+/// The element is found again when its step runs, after earlier steps, and the click goes to the
+/// centre of the rectangle it has then, with the step's button and count.
+#[tokio::test]
+async fn an_element_click_goes_to_the_centre_the_element_has_when_the_step_runs() {
+    let (content, calls) = run_with_element(
+        Ok(element_bounds()),
+        json!({"target_ref": TARGET, "observation": {"mode": "metadata"}, "steps": [
+            {"action": "type_text", "text": "Ada"},
+            {"action": "click", "element_ref": "element-1", "button": "right", "click_count": 2},
+        ]}),
+    )
+    .await;
+    assert_eq!(content["status"], "completed", "{content}");
+    assert_eq!(
+        calls,
+        [
+            "type Ada None",
+            "locate element-1",
+            "click fixture 120 60 Rightx2"
+        ]
+    );
+    assert_eq!(content["action"]["steps"][1]["action"], "click");
+    assert_eq!(content["action"]["steps"][1]["sent_events"], 2);
+}
+
+/// A reference that is unknown, expired or of another target is refused with the batch, before
+/// any step runs, and nothing falls back to coordinates.
+#[tokio::test]
+async fn an_unknown_element_ref_refuses_the_batch_before_any_input() {
+    let (content, calls) = run_with_element(
+        Ok(element_bounds()),
+        json!({"target_ref": TARGET, "steps": [
+            {"action": "press_keys", "keys": ["tab"]},
+            {"action": "click", "element_ref": "element-expired"},
+        ]}),
+    )
+    .await;
+    assert_eq!(content["status"], "not_started", "{content}");
+    assert_eq!(content["error"]["code"], "invalid_argument");
+    assert!(
+        content["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("steps[1].element_ref"),
+        "{content}"
+    );
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+/// An element that cannot be pointed at when its step runs (gone, ambiguous, offscreen, no
+/// rectangle, centre off every display) fails that step with nothing sent from it.
+#[tokio::test]
+async fn an_element_that_cannot_be_pointed_at_fails_its_step_without_input() {
+    let offscreen = PlatformError::InvalidArgument {
+        argument: "element_ref".into(),
+        reason: "the element is offscreen, so nothing was sent".into(),
+    };
+    for (steps, status, statuses) in [
+        (
+            json!([
+                {"action": "click", "element_ref": "element-1"},
+                {"action": "press_keys", "keys": ["tab"]},
+            ]),
+            "not_started",
+            vec!["failed", "skipped"],
+        ),
+        (
+            json!([
+                {"action": "press_keys", "keys": ["tab"]},
+                {"action": "move", "element_ref": "element-1"},
+                {"action": "press_keys", "keys": ["tab"]},
+            ]),
+            "partially_sent",
+            vec!["completed", "failed", "skipped"],
+        ),
+    ] {
+        let (content, calls) = run_with_element(
+            Err(offscreen.clone()),
+            json!({"target_ref": TARGET, "steps": steps}),
+        )
+        .await;
+        assert_eq!(content["status"], status, "{content}");
+        assert_eq!(content["error"]["code"], "invalid_argument", "{content}");
+        let reported = content["error"]["details"]["steps"].as_array().unwrap();
+        let reported_statuses: Vec<_> = reported
+            .iter()
+            .map(|step| step["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(reported_statuses, statuses, "{content}");
+        let failed = statuses
+            .iter()
+            .position(|status| *status == "failed")
+            .unwrap();
+        assert_eq!(reported[failed]["sent_events"], 0, "{content}");
+        assert!(
+            content["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("steps[{failed}].element_ref")),
+            "{content}"
+        );
+        assert_eq!(calls.last().unwrap(), "locate element-1", "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call.starts_with("click") && !call.starts_with("move"))
+        );
+    }
+}
+
+/// Hover, wait and read: a batch of moves and waits is enough, and its observation after the
+/// wait carries the requested region, so a tooltip is read in one call.
+#[tokio::test]
+async fn a_move_then_wait_batch_observes_the_region_after_the_hover() {
+    let (content, calls) = run_with_element(
+        Ok(element_bounds()),
+        json!({"target_ref": TARGET, "observation": {"region": {"x": 0, "y": 0, "width": 300, "height": 120}}, "steps": [
+            {"action": "move", "display_id": "fixture", "x": 10, "y": 20},
+            {"action": "move", "element_ref": "element-1"},
+            {"action": "wait", "wait_ms": 20},
+        ]}),
+    )
+    .await;
+    assert_eq!(content["status"], "completed", "{content}");
+    assert_eq!(
+        calls,
+        [
+            "move fixture 10 20",
+            "locate element-1",
+            "move fixture 120 60",
+            "observe region=300x120"
+        ]
+    );
+    let actions = step_field(&content["action"]["steps"], "action");
+    assert_eq!(actions, ["move", "move", "wait"]);
 }

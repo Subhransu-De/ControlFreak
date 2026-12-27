@@ -6,7 +6,7 @@ use controlfreak_core::{
 
 use super::observations::{resolve_display, resolve_observation};
 use super::profile::Profile;
-use super::requests::{ActionStep, RunActionsInput};
+use super::requests::{ActionStep, RunActionsInput, StepPoint};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -1125,18 +1125,26 @@ pub(super) fn prepare_run_actions(
 type ResolvedPoint = (String, u32, u32);
 
 /// Resolves every point of the batch before the first step sends input, so a bad later point
-/// cannot strand input from earlier steps.
+/// cannot strand input from earlier steps. An element is only checked here: its reference must
+/// be live, and the step finds the element again for its rectangle when it runs.
 fn resolve_points(
     backend: &dyn PlatformBackend,
     steps: &[ActionStep],
+    control: &MutationControl,
 ) -> Result<Vec<Option<ResolvedPoint>>, PlatformError> {
     // Resolve every image point before the first step sends input.
     let resolved = steps
         .iter()
-        .map(|step| match step {
-            ActionStep::Click { target, .. } | ActionStep::Scroll { target, .. } => {
-                target.resolve(backend).map(Some)
-            }
+        .enumerate()
+        .map(|(index, step)| match step {
+            ActionStep::Click { target, .. } | ActionStep::Move { target } => match target {
+                StepPoint::Pointer(target) => target.resolve(backend).map(Some),
+                StepPoint::Element(request) => backend
+                    .check_element_ref_controlled(request, control)
+                    .map(|()| None)
+                    .map_err(|error| in_step(index, error)),
+            },
+            ActionStep::Scroll { target, .. } => target.resolve(backend).map(Some),
             ActionStep::TypeText { .. }
             | ActionStep::PressKeys { .. }
             | ActionStep::Wait { .. } => Ok(None),
@@ -1215,7 +1223,7 @@ fn run_steps(
             );
         }
     };
-    let resolved = resolve_points(backend, steps)?;
+    let resolved = resolve_points(backend, steps, control)?;
     let last_input = steps
         .iter()
         .rposition(|step| !matches!(step, ActionStep::Wait { .. }));
@@ -1376,8 +1384,48 @@ fn run_budgeted_step(
             cause: FailureCause::DeadlineReached,
             ..
         } if batch_limits_step => batch_deadline_reached(index),
-        other => other,
+        other => in_step(index, other),
     })
+}
+
+/// Names the step whose element reference was refused, as `steps[i].element_ref`.
+fn in_step(index: usize, error: PlatformError) -> PlatformError {
+    match error {
+        PlatformError::InvalidArgument { argument, reason } if argument == "element_ref" => {
+            PlatformError::InvalidArgument {
+                argument: format!("steps[{index}].element_ref"),
+                reason,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The display-local pixel a click or move step points at: its resolved position, or the centre
+/// of its element's current rectangle, read now through the accessibility backend.
+fn step_position(
+    backend: &dyn PlatformBackend,
+    target: &StepPoint,
+    point: Option<ResolvedPoint>,
+    control: &MutationControl,
+) -> Result<ResolvedPoint, PlatformError> {
+    if let Some(point) = point {
+        return Ok(point);
+    }
+    let StepPoint::Element(request) = target else {
+        return Err(PlatformError::InvalidArgument {
+            argument: "point".to_owned(),
+            reason: "the step's point was not resolved".to_owned(),
+        });
+    };
+    let bounds = backend.locate_element_controlled(request, control)?;
+    let (x, y) = bounds
+        .center()
+        .ok_or_else(|| PlatformError::InvalidArgument {
+            argument: "element_ref".to_owned(),
+            reason: "the element's centre is not on its display, so nothing was sent; observe the window again".to_owned(),
+        })?;
+    Ok((bounds.display_id, x, y))
 }
 
 /// Step `index` could not finish within the batch's `timeout_ms`. Earlier steps may have sent
@@ -1410,12 +1458,12 @@ fn run_step(
     };
     match step {
         ActionStep::Click {
+            target,
             button,
             click_count,
             modifiers,
-            ..
         } => {
-            let (display_id, x, y) = point.ok_or_else(missing_point)?;
+            let (display_id, x, y) = step_position(backend, target, point, control)?;
             backend
                 .click_mouse_controlled(
                     &MouseClickRequest {
@@ -1425,6 +1473,21 @@ fn run_step(
                         button: *button,
                         click_count: *click_count,
                         modifiers: modifiers.clone(),
+                        duration_ms: 0,
+                        observation,
+                    },
+                    control,
+                )
+                .map(|result| result.observation)
+        }
+        ActionStep::Move { target } => {
+            let (display_id, x, y) = step_position(backend, target, point, control)?;
+            backend
+                .move_mouse_controlled(
+                    &MouseMoveRequest {
+                        display_id,
+                        x,
+                        y,
                         duration_ms: 0,
                         observation,
                     },

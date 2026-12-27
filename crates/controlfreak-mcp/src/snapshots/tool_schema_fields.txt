@@ -1543,6 +1543,7 @@ run_actions input steps[].click_count default=1
 run_actions input steps[].delta_x default=0
 run_actions input steps[].delta_y default=0
 run_actions input steps[].display_id
+run_actions input steps[].element_ref
 run_actions input steps[].image_x
 run_actions input steps[].image_y
 run_actions input steps[].keys

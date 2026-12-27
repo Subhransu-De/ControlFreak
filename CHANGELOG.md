@@ -9,6 +9,17 @@ versioned section and uses that section for the corresponding GitHub Release not
 
 ## Unreleased
 
+### Added
+
+- `run_actions` `click` steps accept `element_ref` from `find_elements` instead of a point. The server finds the element again when the step runs and clicks the centre of its current rectangle, with every pointer check. A stale or foreign reference refuses the batch before any input.
+- `run_actions` has a `move` step that takes the same points as `click`. A batch of moves and waits is allowed, so hovering and capturing `observation.region` reads a tooltip in one call. A batch of waits alone is still refused.
+
+### Changed
+
+- When another window is in front, a `not_foreground` refusal names it in `error.details.foreground`, with its `target_ref`. For a window the approved one owns from another process, such as a browser's file dialog, `next_step` is the new `switch_target`: begin a session on that `target_ref` without listing windows first.
+- An unknown key name that comes from splitting a chord such as `ctrl++` on `+` gets advice on the key to send instead of the list of every key name.
+- A failed `act_on_element` pattern call says that some applications offer a pattern they do not carry out, and to click inside the element's bounds if it did not change. Chromium's tab group headers offer expand but ignore it.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

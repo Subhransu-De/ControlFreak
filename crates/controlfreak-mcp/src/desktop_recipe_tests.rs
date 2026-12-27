@@ -111,7 +111,7 @@ async fn a_foreign_foreground_is_refused_and_focus_window_recovers_the_session()
     let mut harness = start(&desktop).await;
     begin(&mut harness, &target).await;
 
-    desktop.open("Chat notification", 20);
+    let chat = desktop.open("Chat notification", 20);
     let refused = click(&mut harness, &target).await;
     assert_eq!(refused_code(&refused), "target_invalidated");
     // The agent can tell this recoverable refusal from a fatal change without reading prose.
@@ -120,6 +120,17 @@ async fn a_foreign_foreground_is_refused_and_focus_window_recovers_the_session()
     assert_eq!(
         refused["structuredContent"]["next_step"],
         "inspect_foreground"
+    );
+    // It names the window in front, so no list of windows is needed to see what took it.
+    assert_eq!(
+        error["details"]["foreground"],
+        json!({
+            "target_ref": desktop.id(chat),
+            "title": "Chat notification",
+            "process_id": 20,
+            "owned_by_target": false,
+        }),
+        "{refused}"
     );
     assert_eq!(error["retryable"], true, "{refused}");
     assert!(desktop.received().is_empty(), "nothing reached any window");
@@ -138,6 +149,36 @@ async fn a_foreign_foreground_is_refused_and_focus_window_recovers_the_session()
         desktop.received(),
         [Received::Focus { window: app }, clicked(app)]
     );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn a_dialog_the_target_owns_from_another_process_is_named_with_a_reference_to_switch_to() {
+    let desktop = FakeDesktop::new();
+    let browser = desktop.open("Browser", 10);
+    let target = desktop.id(browser);
+    let mut harness = start(&desktop).await;
+    begin(&mut harness, &target).await;
+
+    // A browser shows its file dialog from a helper process.
+    let dialog = desktop.open_owned_in(browser, "Open", 11);
+    let refused = click(&mut harness, &target).await;
+    assert_eq!(refused_code(&refused), "target_invalidated");
+    let content = &refused["structuredContent"];
+    assert_eq!(content["error"]["reason"], "not_foreground", "{refused}");
+    assert_eq!(content["next_step"], "switch_target", "{refused}");
+    let foreground = &content["error"]["details"]["foreground"];
+    assert_eq!(foreground["owned_by_target"], true, "{refused}");
+    assert_eq!(foreground["title"], "Open", "{refused}");
+    assert!(desktop.received().is_empty(), "nothing reached any window");
+
+    // The reference in the refusal is enough to move the session to the dialog.
+    let dialog_ref = foreground["target_ref"].as_str().unwrap().to_owned();
+    assert_eq!(dialog_ref, desktop.id(dialog));
+    accepted(&call(&mut harness, END_CONTROL_SESSION, json!({})).await);
+    begin(&mut harness, &dialog_ref).await;
+    accepted(&click(&mut harness, &dialog_ref).await);
+    assert_eq!(desktop.received(), [clicked(dialog)]);
     harness.finish().await;
 }
 

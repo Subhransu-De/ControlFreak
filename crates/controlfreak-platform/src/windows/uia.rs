@@ -11,6 +11,9 @@
 //! element, of the window's process, enabled and supporting the action's pattern. Nothing falls
 //! back to coordinates.
 //!
+//! A lookup finds one element again the same way, for its current rectangle, so that pointer input
+//! can go to its centre through the normal pointer checks. It only reads.
+//!
 //! Provider calls are cross-process COM calls into the target application, which can hang or
 //! fault. They run in a helper process (`--uia-helper`, see `uia_process`), on a dedicated
 //! multithreaded-apartment walker thread. Three bounds keep a hung provider from hanging the
@@ -33,7 +36,7 @@ use crate::OcrHelperCommand as HelperCommand;
 use controlfreak_core::{
     DisplayInfo, ElementAction, ElementActionRequest, ElementBounds, ElementInfo, ElementPattern,
     ElementQueryCounts, ElementQueryLimit, ElementRole, FailureCause, FindElementsRequest,
-    FindElementsResult, MutationControl, PlatformError,
+    FindElementsResult, LocateElementRequest, MutationControl, PlatformError,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,6 +77,8 @@ const MAX_ELEMENT_REFS: usize = 4_096;
 /// transaction timeout (2 s, see `uia_native`) ends most hung calls before it.
 const ACTION_TIMEOUT_MS: u32 = 3_000;
 const ACTION: &str = "act_on_element";
+/// Finding an element again for its current rectangle, before pointer input goes to its centre.
+const LOCATE: &str = "locate_element";
 
 /// Starts the reason of a reply whose helper could not create its UI Automation client.
 const CLIENT_START_FAILED: &str = "the UI Automation client could not start";
@@ -102,6 +107,13 @@ static UIA_ACTION_HELPER: HelperKind = HelperKind {
     ..UIA_KIND
 };
 
+/// The same helper process, asked for one element's rectangle. It only reads, like a query.
+static UIA_LOCATE_HELPER: HelperKind = HelperKind {
+    operation: LOCATE,
+    error: locate_failed,
+    ..UIA_KIND
+};
+
 fn unavailable(reason: String) -> PlatformError {
     PlatformError::failed(
         FailureCause::AccessibilityUnavailable,
@@ -112,6 +124,10 @@ fn unavailable(reason: String) -> PlatformError {
 
 fn action_failed(reason: String) -> PlatformError {
     PlatformError::failed(FailureCause::AccessibilityUnavailable, ACTION, reason)
+}
+
+fn locate_failed(reason: String) -> PlatformError {
+    PlatformError::failed(FailureCause::AccessibilityUnavailable, LOCATE, reason)
 }
 
 /// What one walk reads: a window (and optionally one element inside it), the processes whose
@@ -141,6 +157,17 @@ pub(super) struct ActQuery {
     pub pid: u32,
     pub runtime_id: Vec<i32>,
     pub action: ElementAction,
+    pub timeout_ms: u32,
+}
+
+/// One element to find again for its current rectangle: the element with `runtime_id` inside the
+/// window. Unlike an action, an element of a packaged app's content process counts, as it does
+/// for a query, because only pointer input goes to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LocateQuery {
+    pub hwnd: usize,
+    pub allowed_pids: Vec<u32>,
+    pub runtime_id: Vec<i32>,
     pub timeout_ms: u32,
 }
 
@@ -575,9 +602,56 @@ pub(super) fn perform<T: Tree>(
         }),
         Err(ActError::NotReady(error)) => Err(error),
         Err(ActError::Unknown(reason)) => Err(action_failed(format!(
-            "the pattern call failed, so the action may or may not have happened; observe before acting again: {reason}"
+            "the pattern call failed, so the action may or may not have happened; observe before acting again. Some applications offer a pattern they do not carry out, such as a browser's tab group header that offers expand but ignores it: if the element is unchanged, click inside its bounds instead: {reason}"
         ))),
     }
+}
+
+/// Finds one element again by its runtime ID and records it in `out` with its current
+/// rectangle. Like an action, the element must be exactly one element of the window's subtree;
+/// like a query, it may belong to any of the window's allowed processes. It only reads.
+///
+/// # Errors
+///
+/// `invalid_argument` for a stale, ambiguous or foreign element, `target_invalidated` when the
+/// window is gone, and `accessibility_unavailable` when the provider failed.
+pub(super) fn locate<T: Tree>(
+    tree: &T,
+    query: &LocateQuery,
+    out: &Mutex<Snapshot>,
+) -> Result<(), PlatformError> {
+    let found = match tree.find_all(query.hwnd, &query.runtime_id) {
+        Ok(found) => found,
+        Err(TreeError::Gone(_)) => {
+            return Err(PlatformError::TargetInvalidated {
+                reason: "the window no longer exists".to_owned(),
+            });
+        }
+        Err(TreeError::Failed(reason)) => {
+            return Err(locate_failed(format!(
+                "the window's UI Automation provider did not answer, so nothing was sent: {reason}"
+            )));
+        }
+    };
+    let facts = match found.as_slice() {
+        [] => return Err(stale_element("the element is no longer in the window")),
+        [(_, facts)] => facts,
+        _ => {
+            return Err(stale_element(
+                "more than one element of the window has this element's runtime ID",
+            ));
+        }
+    };
+    if !query.allowed_pids.contains(&facts.process_id) {
+        return Err(stale_element(
+            "the element does not belong to the window's process",
+        ));
+    }
+    let mut snapshot = lock(out);
+    snapshot.root_answered = true;
+    snapshot.visited = 1;
+    snapshot.elements.push(element(facts, 0));
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -593,6 +667,7 @@ struct UiaHelperRequest {
 enum HelperJob {
     Walk(WalkQuery),
     Act(ActQuery),
+    Locate(LocateQuery),
 }
 
 impl HelperJob {
@@ -600,6 +675,42 @@ impl HelperJob {
         match self {
             Self::Walk(query) => query.timeout_ms,
             Self::Act(query) => query.timeout_ms,
+            Self::Locate(query) => query.timeout_ms,
+        }
+    }
+
+    /// How a request that does not answer in time fails: a lookup names its own operation.
+    fn not_answered(&self) -> fn(String) -> PlatformError {
+        match self {
+            Self::Locate(_) => locate_failed,
+            Self::Walk(_) | Self::Act(_) => unavailable,
+        }
+    }
+
+    /// The walker's job for this request. A walk and a lookup record into `out`; an action
+    /// reads `closed` and sets `dispatched`.
+    fn into_work(
+        self,
+        deadline: Instant,
+        out: &Arc<Mutex<Snapshot>>,
+        closed: &Arc<AtomicBool>,
+        dispatched: &Arc<AtomicBool>,
+    ) -> Work {
+        match self {
+            Self::Walk(query) => Work::Walk {
+                query,
+                deadline,
+                out: Arc::clone(out),
+            },
+            Self::Act(query) => Work::Act {
+                query,
+                closed: Arc::clone(closed),
+                dispatched: Arc::clone(dispatched),
+            },
+            Self::Locate(query) => Work::Locate {
+                query,
+                out: Arc::clone(out),
+            },
         }
     }
 }
@@ -663,6 +774,10 @@ enum Work {
         closed: Arc<AtomicBool>,
         dispatched: Arc<AtomicBool>,
     },
+    Locate {
+        query: LocateQuery,
+        out: Arc<Mutex<Snapshot>>,
+    },
 }
 
 /// Whether the walker's UI Automation client exists yet.
@@ -710,9 +825,13 @@ where
                             dispatched,
                         },
                     ) => perform(tree, query, closed, dispatched),
+                    (Ok(tree), Work::Locate { query, out }) => locate(tree, query, out),
                     (Err(reason), Work::Walk { .. }) => {
                         Err(unavailable(format!("{CLIENT_START_FAILED}: {reason}")))
                     }
+                    (Err(reason), Work::Locate { .. }) => Err(locate_failed(format!(
+                        "{CLIENT_START_FAILED}, so nothing was sent: {reason}"
+                    ))),
                     (Err(reason), Work::Act { .. }) => Err(action_failed(format!(
                         "{CLIENT_START_FAILED}, so nothing was done: {reason}"
                     ))),
@@ -770,23 +889,13 @@ where
     while let Ok(line) = requests.recv_timeout(idle_exit) {
         let request: UiaHelperRequest = serde_json::from_slice(&line)?;
         let acting = matches!(request.job, HelperJob::Act(_));
+        let not_answered = request.job.not_answered();
         let timeout_ms = request.job.timeout_ms();
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         let out = Arc::new(Mutex::new(Snapshot::default()));
         let dispatched = Arc::new(AtomicBool::new(false));
         let (done, finished) = mpsc::channel();
-        let work = match request.job {
-            HelperJob::Walk(query) => Work::Walk {
-                query,
-                deadline,
-                out: Arc::clone(&out),
-            },
-            HelperJob::Act(query) => Work::Act {
-                query,
-                closed: Arc::clone(&closed),
-                dispatched: Arc::clone(&dispatched),
-            },
-        };
+        let work = request.job.into_work(deadline, &out, &closed, &dispatched);
         walker.send(WalkJob { work, done })?;
         let mut retire = false;
         let result = loop {
@@ -814,7 +923,7 @@ where
                 }
                 let mut snapshot = lock(&out);
                 if !snapshot.root_answered {
-                    break Err(unavailable(format!(
+                    break Err(not_answered(format!(
                         "the window's UI Automation provider did not answer within {timeout_ms} ms"
                     )));
                 }
@@ -874,6 +983,12 @@ pub(super) trait QueryEnvironment {
     fn displays(&self) -> Result<Vec<DisplayInfo>, PlatformError>;
     fn walk(&self, query: &WalkQuery, control: &MutationControl)
     -> Result<Snapshot, PlatformError>;
+    /// Finds one element again; the snapshot holds it alone.
+    fn locate(
+        &self,
+        query: &LocateQuery,
+        control: &MutationControl,
+    ) -> Result<Snapshot, PlatformError>;
 }
 
 /// The production environment: target references, displays and the warm helper.
@@ -928,6 +1043,45 @@ impl QueryEnvironment for HelperEnvironment<'_> {
             UiaHelperResponse::Error { error } => Err(error),
             UiaHelperResponse::Acted => Err(unavailable(
                 "the UI Automation helper answered a query as an action".to_owned(),
+            )),
+        }
+    }
+
+    fn locate(
+        &self,
+        query: &LocateQuery,
+        control: &MutationControl,
+    ) -> Result<Snapshot, PlatformError> {
+        let timeout = Duration::from_millis(u64::from(query.timeout_ms)) + HELPER_GRACE;
+        let reply = self
+            .pool
+            .request::<UiaHelperReply>(
+                &UIA_LOCATE_HELPER,
+                self.command,
+                control,
+                timeout,
+                |id| {
+                    serde_json::to_vec(&UiaHelperRequest {
+                        id,
+                        job: HelperJob::Locate(query.clone()),
+                    })
+                    .map_err(|error| {
+                        locate_failed(format!("could not encode the request: {error}"))
+                    })
+                },
+                &|| {},
+            )
+            .inspect_err(|error| {
+                if !control.is_cancelled() {
+                    (self.answered)(Err(error.to_string()));
+                }
+            })?;
+        self.record(&reply);
+        match reply.response {
+            UiaHelperResponse::Success { snapshot } => Ok(snapshot),
+            UiaHelperResponse::Error { error } => Err(error),
+            UiaHelperResponse::Acted => Err(locate_failed(
+                "the UI Automation helper answered a lookup as an action".to_owned(),
             )),
         }
     }
@@ -1097,6 +1251,104 @@ pub(super) fn act_on_element(
             Err(failure.error)
         }
     }
+}
+
+/// The session's window and the runtime ID that the request's element reference names in it,
+/// read from the issued references alone.
+fn session_element(
+    request: &LocateElementRequest,
+    control: &MutationControl,
+    environment: &impl QueryEnvironment,
+    refs: &ElementRefs,
+) -> Result<(Scope, Vec<i32>), PlatformError> {
+    control.check(LOCATE)?;
+    request.validate()?;
+    let approved = control
+        .approved_target()
+        .ok_or_else(|| PlatformError::TargetInvalidated {
+            reason: "an approved target reference is required".to_owned(),
+        })?;
+    if approved != request.target_ref {
+        return Err(PlatformError::TargetInvalidated {
+            reason: "end the control session before pointing at another window".to_owned(),
+        });
+    }
+    let scope = environment.scope(&approved)?;
+    let runtime_id = refs.resolve(&request.element_ref, &approved, &scope, "element_ref")?;
+    Ok((scope, runtime_id))
+}
+
+/// Checks the request's element reference without asking the provider: it is known, unexpired
+/// and names the session's target, window and process instance.
+///
+/// # Errors
+///
+/// `target_invalidated` without a session target or for another window, and `invalid_argument`
+/// for an unknown, expired or foreign reference.
+pub(super) fn check_element_ref(
+    request: &LocateElementRequest,
+    control: &MutationControl,
+    environment: &impl QueryEnvironment,
+    refs: &ElementRefs,
+) -> Result<(), PlatformError> {
+    session_element(request, control, environment, refs).map(|_| ())
+}
+
+fn unpointable(reason: &str) -> PlatformError {
+    PlatformError::InvalidArgument {
+        argument: "element_ref".to_owned(),
+        reason: format!("{reason}, so nothing was sent; observe the window again"),
+    }
+}
+
+/// Finds the request's element again in the helper and returns its current rectangle, placed on
+/// the display that holds its centre. It sends no input.
+///
+/// # Errors
+///
+/// Every refusal of [`check_element_ref`], `invalid_argument` for an element that is gone,
+/// ambiguous, foreign, offscreen, without a rectangle or with its centre off every display,
+/// `target_invalidated` when the window closed or changed meanwhile, and
+/// `accessibility_unavailable` when the provider failed or did not answer.
+pub(super) fn locate_element(
+    request: &LocateElementRequest,
+    control: &MutationControl,
+    environment: &impl QueryEnvironment,
+    refs: &ElementRefs,
+) -> Result<ElementBounds, PlatformError> {
+    let (scope, runtime_id) = session_element(request, control, environment, refs)?;
+    let query = LocateQuery {
+        hwnd: scope.hwnd,
+        allowed_pids: scope.allowed_pids.clone(),
+        runtime_id,
+        timeout_ms: ACTION_TIMEOUT_MS,
+    };
+    let located = environment.locate(&query, control);
+    control.check(LOCATE)?;
+    // The rectangle is the window's only if the window is still the same one.
+    if environment.scope(&request.target_ref).ok().as_ref() != Some(&scope) {
+        return Err(PlatformError::TargetInvalidated {
+            reason: "the window closed or changed while its element was found; observe again"
+                .to_owned(),
+        });
+    }
+    let element = located?
+        .elements
+        .pop()
+        .ok_or_else(|| locate_failed("the UI Automation helper returned no element".to_owned()))?;
+    if element.offscreen {
+        return Err(unpointable(
+            "the element is offscreen, for example scrolled out of view; scroll it into view",
+        ));
+    }
+    let Some(rect) = element
+        .rect
+        .filter(|[_, _, width, height]| *width > 0 && *height > 0)
+    else {
+        return Err(unpointable("the element has no on-screen rectangle"));
+    };
+    display_bounds(rect, &environment.displays()?)
+        .ok_or_else(|| unpointable("the element's centre is not on an active display"))
 }
 
 struct ElementEntry {

@@ -1564,6 +1564,51 @@ impl controlfreak_core::AccessibilityBackend for Backend {
         };
         self.perform_element_action(request, control, &environment)
     }
+
+    fn check_element_ref_controlled(
+        &self,
+        request: &controlfreak_core::LocateElementRequest,
+        control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        self.with_uia_environment(|environment| {
+            uia::check_element_ref(request, control, environment, &self.element_refs)
+        })
+    }
+
+    fn locate_element_controlled(
+        &self,
+        request: &controlfreak_core::LocateElementRequest,
+        control: &MutationControl,
+    ) -> Result<controlfreak_core::ElementBounds, PlatformError> {
+        let _timer = controlfreak_core::timing::start("locate_element");
+        // The rectangle is in physical pixels only for a per-monitor aware process.
+        ensure_dpi_awareness()?;
+        self.with_uia_environment(|environment| {
+            uia::locate_element(request, control, environment, &self.element_refs)
+        })
+    }
+}
+
+impl Backend {
+    /// Runs `run` with the production UI Automation environment, or reports that this backend
+    /// has no helper.
+    fn with_uia_environment<T>(
+        &self,
+        run: impl FnOnce(&uia::HelperEnvironment<'_>) -> Result<T, PlatformError>,
+    ) -> Result<T, PlatformError> {
+        let Some(command) = &self.uia_helper else {
+            return Err(PlatformError::Unsupported {
+                operation: "element_ref".to_owned(),
+                reason: "this backend has no UI Automation helper".to_owned(),
+            });
+        };
+        let record = |outcome: Result<(), String>| self.record_accessibility(outcome);
+        run(&uia::HelperEnvironment {
+            command,
+            pool: &self.uia_helpers,
+            answered: &record,
+        })
+    }
 }
 
 #[cfg(test)]

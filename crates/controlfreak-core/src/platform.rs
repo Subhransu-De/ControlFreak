@@ -3,15 +3,16 @@ use serde::{Deserialize, Serialize};
 use crate::{
     CapabilityDescriptor, CapabilityReport, CaptureDisplayRequest, CaptureRegionRequest,
     CaptureWindowRequest, ClickTextRequest, ClickTextResult, DisplayInfo, DisplayScreenshot,
-    DpiAwarenessStatus, ElementActionRequest, ElementActionResult, FindElementsRequest,
-    FindElementsResult, FindTextRequest, FindTextResult, FocusWindowRequest, KeyChordRequest,
-    KeyboardActionResult, MouseClickRequest, MouseDragRequest, MouseMoveRequest,
-    MouseScrollRequest, MutationControl, OcrRegionRequest, OcrResult, PermissionDescriptor,
-    PlatformError, PointerActionResult, PopupWindow, RuntimeReadiness, SecurityContext,
-    TextInputRequest, VirtualDesktopList, VirtualDesktopSwitchRequest, VirtualDesktopSwitchResult,
-    VisualBaseline, VisualBaselineRequest, VisualChangeResult, WaitForChangeSinceRequest,
-    WaitForTextRequest, WaitForTextResult, WaitForVisualChangeRequest, WaitForWindowRequest,
-    WindowFocusResult, WindowList, WindowScreenshot, WindowWaitResult,
+    DpiAwarenessStatus, ElementActionRequest, ElementActionResult, ElementBounds,
+    FindElementsRequest, FindElementsResult, FindTextRequest, FindTextResult, FocusWindowRequest,
+    KeyChordRequest, KeyboardActionResult, LocateElementRequest, MouseClickRequest,
+    MouseDragRequest, MouseMoveRequest, MouseScrollRequest, MutationControl, OcrRegionRequest,
+    OcrResult, PermissionDescriptor, PlatformError, PointerActionResult, PopupWindow,
+    RuntimeReadiness, SecurityContext, TextInputRequest, VirtualDesktopList,
+    VirtualDesktopSwitchRequest, VirtualDesktopSwitchResult, VisualBaseline, VisualBaselineRequest,
+    VisualChangeResult, WaitForChangeSinceRequest, WaitForTextRequest, WaitForTextResult,
+    WaitForVisualChangeRequest, WaitForWindowRequest, WindowFocusResult, WindowList,
+    WindowScreenshot, WindowWaitResult,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +490,32 @@ pub trait AccessibilityBackend {
         Err(PlatformError::unsupported(
             "act_on_element",
             "the active platform backend has no semantic-action implementation",
+        ))
+    }
+
+    /// Checks, without asking the provider, that the element reference is known, unexpired and
+    /// issued for the session's target in the same window and process instance.
+    fn check_element_ref_controlled(
+        &self,
+        _request: &LocateElementRequest,
+        _control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::unsupported(
+            "element_ref",
+            "the active platform backend has no accessibility-tree implementation",
+        ))
+    }
+
+    /// Finds the element again and returns its current rectangle, whose centre lies on a
+    /// display. A read: it sends no input.
+    fn locate_element_controlled(
+        &self,
+        _request: &LocateElementRequest,
+        _control: &MutationControl,
+    ) -> Result<ElementBounds, PlatformError> {
+        Err(PlatformError::unsupported(
+            "element_ref",
+            "the active platform backend has no accessibility-tree implementation",
         ))
     }
 }

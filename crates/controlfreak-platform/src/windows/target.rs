@@ -1,5 +1,7 @@
 use super::{desktop, environment::ensure_interactive_input_desktop, privilege, shell};
-use controlfreak_core::{DisplayInfo, MutationControl, PlatformError, RefusalCause};
+use controlfreak_core::{
+    DisplayInfo, ForegroundHolder, MutationControl, PlatformError, RefusalCause,
+};
 use controlfreak_win32::{
     events::{EventHook, receive_events},
     process::{Process, windows_directory as read_windows_directory},
@@ -225,10 +227,7 @@ impl Reference {
     ) -> Result<(), Failure> {
         let shell_host = current.shell_host;
         if !accepts_same_process(target, shell_host, foreground) {
-            return Err(Failure::Recoverable(refused(
-                RefusalCause::NotForeground,
-                "approved target is no longer foreground; call focus_window to bring it back, or a window of another process now owns the foreground",
-            )));
+            return Err(Failure::Recoverable(foreground_refusal(target, foreground)));
         }
         if let Some(hit) = hit
             && (!hit.belongs_to(current, target)
@@ -239,6 +238,55 @@ impl Reference {
         Ok(())
     }
 }
+
+/// The refusal for a foreground window that may not take the session's input. It names that
+/// window, so the agent need not list windows to learn what is in front. A window the approved one
+/// owns from another process, such as the file dialog a browser shows from a helper process,
+/// cannot be brought back behind with `focus_window`, so the message says how to reach it instead.
+fn foreground_refusal(target: &WindowFacts, foreground: &WindowFacts) -> PlatformError {
+    let owned_by_target = foreground.pid != target.pid && foreground.root_owner == target.hwnd;
+    let reason = if owned_by_target {
+        "approved target is no longer foreground: a window it owns holds the foreground, but that window belongs to another process, so this session cannot send it input; to use it, call end_control_session, then begin_control_session with error.details.foreground.target_ref, and begin a session on the approved window again after it closes"
+    } else {
+        "approved target is no longer foreground: another window holds it (see error.details.foreground); call focus_window to bring the target back"
+    };
+    PlatformError::TargetRefused {
+        cause: RefusalCause::NotForeground,
+        reason: reason.into(),
+        foreground: Some(ForegroundHolder {
+            target_ref: None,
+            title: None,
+            process_id: foreground.pid,
+            owned_by_target,
+        }),
+    }
+}
+
+/// Fills in the foreground window's title and a reference to it, which need live calls, on a
+/// refusal from [`foreground_refusal`]. A reference that cannot be issued is left out: the
+/// refusal stands either way.
+fn describe_foreground(error: PlatformError, foreground: HWND) -> PlatformError {
+    match error {
+        PlatformError::TargetRefused {
+            cause,
+            reason,
+            foreground: Some(mut holder),
+        } => {
+            holder.title =
+                window::title(foreground, MAX_FOREGROUND_TITLE).filter(|t| !t.is_empty());
+            holder.target_ref = issue(foreground).ok();
+            PlatformError::TargetRefused {
+                cause,
+                reason,
+                foreground: Some(holder),
+            }
+        }
+        other => other,
+    }
+}
+
+/// UTF-16 units of the foreground window's title that a refusal reports.
+const MAX_FOREGROUND_TITLE: usize = 256;
 
 static REFERENCES: Mutex<VecDeque<Reference>> = Mutex::new(VecDeque::new());
 static WATCHING: AtomicBool = AtomicBool::new(false);
@@ -879,7 +927,11 @@ fn validate_reference(
         hit.hosted_pid = hosted_content_pid(hwnd);
     }
     reference.validate_unchanged(&current_identity, current_bounds, &displays, started)?;
-    Reference::validate_destinations(&current_identity, &target, &foreground_facts, hit.as_ref())?;
+    Reference::validate_destinations(&current_identity, &target, &foreground_facts, hit.as_ref())
+        .map_err(|failure| match failure {
+        Failure::Recoverable(error) => Failure::Recoverable(describe_foreground(error, foreground)),
+        other => other,
+    })?;
     // A final foreground read follows the slower process, COM, and display queries. If a window
     // appeared in between, it must pass the same integrity and process checks as the first.
     let after = desktop::foreground_window_handle();
@@ -1612,6 +1664,39 @@ mod tests {
         ] {
             assert_recoverable(check(&window, None), "no longer foreground");
         }
+    }
+
+    #[test]
+    fn a_foreign_foreground_refusal_says_whether_the_target_owns_it() {
+        let owned = |window: &WindowFacts| match foreground_refusal(&target_facts(), window) {
+            PlatformError::TargetRefused {
+                cause: RefusalCause::NotForeground,
+                foreground: Some(holder),
+                reason,
+            } => {
+                assert_eq!(holder.process_id, window.pid);
+                (holder.owned_by_target, reason)
+            }
+            other => panic!("unexpected refusal {other:?}"),
+        };
+        // A file dialog the target opened from a helper process: only a session of its own works.
+        let (is_owned, reason) = owned(&facts(98, 3, "#32770", 1));
+        assert!(is_owned);
+        assert!(reason.contains("begin_control_session"), "{reason}");
+        // An unrelated window: focus_window brings the target back.
+        let (is_owned, reason) = owned(&facts(99, 3, "fixture", 99));
+        assert!(!is_owned);
+        assert!(reason.contains("focus_window"), "{reason}");
+        // A sibling: the target and the window share an owner, but the target owns nothing.
+        let owned_target = facts(5, 2, "#32770", 1);
+        let PlatformError::TargetRefused {
+            foreground: Some(sibling),
+            ..
+        } = foreground_refusal(&owned_target, &facts(97, 3, "#32770", 1))
+        else {
+            panic!("expected a refusal naming the foreground");
+        };
+        assert!(!sibling.owned_by_target);
     }
 
     #[test]

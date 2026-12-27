@@ -619,7 +619,7 @@ pub(super) fn wait_for_window() -> Contract {
 
 pub(super) fn move_mouse() -> Contract {
     contract(
-        "Move the pointer onto the approved window. Needs the window in the foreground. Give x and y (display-local physical pixels; display_id defaults to primary), or observation_id with image_x and image_y from a screenshot.",
+        "Move the pointer onto the approved window. Needs the window in the foreground. Give x and y (display-local physical pixels; display_id defaults to primary), or observation_id with image_x and image_y from a screenshot. To read a hover tooltip in one call, set observation.region: the result carries that region cropped after the move.",
         object_schema(pointer_properties(), &[]),
         action_output_schema(true),
     )
@@ -787,7 +787,11 @@ pub(super) fn run_actions() -> Contract {
     step.remove("observation");
     step.insert(
         "action".to_owned(),
-        json!({ "type": "string", "enum": ["click", "scroll", "type_text", "press_keys", "wait"] }),
+        json!({ "type": "string", "enum": ["click", "move", "scroll", "type_text", "press_keys", "wait"] }),
+    );
+    step.insert(
+        "element_ref".to_owned(),
+        json!({ "type": "string", "minLength": 1, "description": "From find_elements for target_ref: point at the element's current centre." }),
     );
     step.insert("button".to_owned(), button_property(true));
     step.insert("click_count".to_owned(), click_count_property());
@@ -820,7 +824,7 @@ pub(super) fn run_actions() -> Contract {
             "type": "array",
             "minItems": 1,
             "maxItems": MAX_RUN_ACTION_STEPS,
-            "description": "click and scroll take x/y or observation_id/image_x/image_y; type_text takes text and optional timeout_ms; press_keys takes keys as in press_keys; wait takes wait_ms.",
+            "description": "click and move take x/y, observation_id/image_x/image_y or element_ref; scroll takes x/y or observation_id/image_x/image_y; type_text takes text and optional timeout_ms; press_keys takes keys as in press_keys; wait takes wait_ms.",
             "items": {
                 "type": "object",
                 "properties": step,
@@ -840,7 +844,7 @@ pub(super) fn run_actions() -> Contract {
     );
     add_action_observation(&mut properties);
     contract(
-        "Run 1–16 known steps on the approved foreground window. Include input, e.g. [{\"action\":\"press_keys\",\"keys\":[\"enter\"]},{\"action\":\"wait\",\"wait_ms\":250}]. Waits (5 s each, 15 s total) delay the final screenshot. Validates all steps first. Stops on failure and reports completed, failed or skipped. Never replay a partial batch.",
+        "Run 1–16 known steps on the approved foreground window. Include input, e.g. [{\"action\":\"press_keys\",\"keys\":[\"enter\"]},{\"action\":\"wait\",\"wait_ms\":250}]. Waits (5 s each, 15 s total) delay the final screenshot, so move then wait reads a hover. Validates all steps first. Stops on failure and reports completed, failed or skipped. Never replay a partial batch.",
         object_schema(properties, &["steps"]),
         action_output_schema(false),
     )

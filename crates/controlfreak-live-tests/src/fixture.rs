@@ -10,7 +10,8 @@
 //! ```text
 //! controlfreak-fixture --title TEXT --log FILE [--color RRGGBB] [--pos X,Y] [--topmost]
 //!                      [--with-dialog] [--lifetime-secs N] [--busy-drain-ms N] [--clip-cursor]
-//!                      [--popup-on-ping]
+//!                      [--popup-on-ping] [--reveal-on-ping-ms N | --enable-on-ping-ms N]
+//!                      [--owner-title TITLE]
 //! controlfreak-fixture --stop-button-rect     # print the screen rectangle of the Stop agent button
 //! controlfreak-fixture --invoke-stop-button   # send BM_CLICK to it, as UI Automation's Invoke does
 //! controlfreak-fixture --allow-again-rect     # print the screen rectangle of the Allow again control
@@ -33,6 +34,16 @@
 //!
 //! With `--popup-on-ping` a press of the button also opens an untitled popup owned by the window
 //! and brings it to the foreground, as a popup menu does. It logs `main popup open`.
+//!
+//! With `--reveal-on-ping-ms N` the first press of the button adds a second button, `Done`, N
+//! milliseconds later, as a page does when a slow operation finishes. It logs `main done shown`
+//! when the button appears and `main button done` when it is pressed. With `--enable-on-ping-ms N`
+//! the `Done` button is there from the start but disabled, and the first press of `Ping` enables
+//! it N milliseconds later, as a form does with a button that waits for a check. It logs
+//! `main done enabled` then.
+//!
+//! With `--owner-title TITLE` the window is owned by the top-level window titled TITLE, which may
+//! belong to another process, as a browser's file dialog shown from a helper process is.
 //!
 //! Log lines, screen coordinates in physical pixels:
 //!
@@ -72,7 +83,7 @@ mod win {
         path::PathBuf,
         sync::{
             Mutex, OnceLock,
-            atomic::{AtomicBool, AtomicU32, Ordering},
+            atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         },
         thread,
         time::Duration,
@@ -91,8 +102,8 @@ mod win {
                     WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
                     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_PRINTCLIENT,
                     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-                    WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-                    WS_VISIBLE,
+                    WS_CAPTION, WS_CHILD, WS_DISABLED, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
+                    WS_SYSMENU, WS_VISIBLE,
                 },
             },
         },
@@ -142,8 +153,17 @@ mod win {
         right: 180,
         bottom: CLIENT_HEIGHT,
     };
+    /// Where `--reveal-on-ping-ms` adds the `Done` button: right of the `Ping` button.
+    const DONE_BUTTON: RECT = RECT {
+        left: 156,
+        top: 176,
+        right: 276,
+        bottom: 216,
+    };
     const BUTTON_ID: usize = 100;
+    const DONE_BUTTON_ID: usize = 101;
     const LIFETIME_TIMER: usize = 1;
+    const REVEAL_TIMER: usize = 2;
     const LABEL_TEXT: &str = "Banana";
 
     static LOG: OnceLock<PathBuf> = OnceLock::new();
@@ -156,6 +176,16 @@ mod win {
     static CLIP_CURSOR: AtomicBool = AtomicBool::new(false);
     /// Set by `--popup-on-ping` before any window exists.
     static POPUP_ON_PING: AtomicBool = AtomicBool::new(false);
+    /// Set by `--reveal-on-ping-ms` before any window exists; 0 means off.
+    static REVEAL_ON_PING_MS: AtomicU32 = AtomicU32::new(0);
+    /// Whether a press of `Ping` already started the reveal, which happens once.
+    static REVEAL_STARTED: AtomicBool = AtomicBool::new(false);
+    /// Whether the `Done` button was added.
+    static DONE_SHOWN: AtomicBool = AtomicBool::new(false);
+    /// Set by `--enable-on-ping-ms`: the `Done` button starts disabled instead of absent.
+    static DONE_STARTS_DISABLED: AtomicBool = AtomicBool::new(false);
+    /// The disabled `Done` button, replaced by an enabled one when the delay ends.
+    static DISABLED_DONE: AtomicUsize = AtomicUsize::new(0);
 
     struct Options {
         title: String,
@@ -167,6 +197,8 @@ mod win {
         lifetime_secs: u32,
         /// Nonzero: behave like a busy UI framework (see `busy_draining_loop`).
         busy_drain_ms: u32,
+        /// The title of the window that owns this one, from `--owner-title`.
+        owner_title: Option<String>,
     }
 
     impl Default for Options {
@@ -179,6 +211,7 @@ mod win {
                 dialog: false,
                 lifetime_secs: 300,
                 busy_drain_ms: 0,
+                owner_title: None,
             }
         }
     }
@@ -231,8 +264,18 @@ mod win {
                 "--busy-drain-ms" => {
                     options.busy_drain_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 }
+                "--owner-title" => options.owner_title = args.next(),
                 "--clip-cursor" => CLIP_CURSOR.store(true, Ordering::Relaxed),
                 "--popup-on-ping" => POPUP_ON_PING.store(true, Ordering::Relaxed),
+                "--reveal-on-ping-ms" => {
+                    let ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    REVEAL_ON_PING_MS.store(ms, Ordering::Relaxed);
+                }
+                "--enable-on-ping-ms" => {
+                    let ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    REVEAL_ON_PING_MS.store(ms, Ordering::Relaxed);
+                    DONE_STARTS_DISABLED.store(true, Ordering::Relaxed);
+                }
                 other => {
                     eprintln!("unknown argument {other}");
                     return 2;
@@ -308,6 +351,13 @@ mod win {
             WINDOW_EX_STYLE(0)
         };
         let outer = testing::outer_rect(CLIENT, style, ex_style).map_err(|e| e.to_string())?;
+        let owner = match &options.owner_title {
+            Some(title) => Some(
+                testing::find_window(None, Some(title))
+                    .ok_or_else(|| format!("no window titled {title}"))?,
+            ),
+            None => None,
+        };
         // It lives until it is closed, which ends the program.
         let hwnd = OwnWindow::new(
             main,
@@ -319,6 +369,7 @@ mod win {
                 top: options.position.1,
                 width: outer.right - outer.left,
                 height: outer.bottom - outer.top,
+                owner,
                 ..Default::default()
             },
         )
@@ -581,6 +632,11 @@ mod win {
                         ..Default::default()
                     });
                     let _ = button.map(OwnWindow::leave);
+                    if DONE_STARTS_DISABLED.load(Ordering::Relaxed)
+                        && let Some(done) = done_button(hwnd, false)
+                    {
+                        DISABLED_DONE.store(done.0 as usize, Ordering::Relaxed);
+                    }
                     Some(LRESULT(0))
                 }
                 WM_COMMAND => {
@@ -593,6 +649,13 @@ mod win {
                         if POPUP_ON_PING.load(Ordering::Relaxed) {
                             open_popup(hwnd);
                         }
+                        let reveal_ms = REVEAL_ON_PING_MS.load(Ordering::Relaxed);
+                        if reveal_ms > 0 && !REVEAL_STARTED.swap(true, Ordering::Relaxed) {
+                            testing::set_timer(hwnd, REVEAL_TIMER, reveal_ms);
+                        }
+                    } else if id == DONE_BUTTON_ID && code == BN_CLICKED {
+                        log("main button done");
+                        testing::focus(hwnd);
                     }
                     Some(LRESULT(0))
                 }
@@ -608,6 +671,13 @@ mod win {
                     Some(LRESULT(0))
                 }
                 WM_TIMER if wparam.0 == LIFETIME_TIMER => Some(destroy(hwnd)),
+                WM_TIMER if wparam.0 == REVEAL_TIMER => {
+                    // The timer repeats; only its first tick adds the button.
+                    if !DONE_SHOWN.swap(true, Ordering::Relaxed) {
+                        show_done_button(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
                 WM_CLOSE => Some(destroy(hwnd)),
                 WM_DESTROY => {
                     testing::quit();
@@ -616,6 +686,42 @@ mod win {
                 _ => None,
             }
         }
+    }
+
+    /// Adds the `Done` button that `--reveal-on-ping-ms` promises, or replaces the disabled one
+    /// of `--enable-on-ping-ms` with an enabled one.
+    fn show_done_button(hwnd: HWND) {
+        let disabled = DISABLED_DONE.swap(0, Ordering::Relaxed);
+        if disabled != 0 {
+            testing::destroy(HWND(disabled as *mut std::ffi::c_void));
+        }
+        if done_button(hwnd, true).is_some() {
+            let event = if disabled == 0 { "shown" } else { "enabled" };
+            log(&format!(
+                "main done {event} {}",
+                format_rect("button", screen_rect(hwnd, DONE_BUTTON))
+            ));
+        }
+    }
+
+    fn done_button(hwnd: HWND, enabled: bool) -> Option<HWND> {
+        let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON.cast_unsigned());
+        if !enabled {
+            style |= WS_DISABLED;
+        }
+        OwnWindow::button(&WindowSpec {
+            title: "Done",
+            style,
+            left: DONE_BUTTON.left,
+            top: DONE_BUTTON.top,
+            width: DONE_BUTTON.right - DONE_BUTTON.left,
+            height: DONE_BUTTON.bottom - DONE_BUTTON.top,
+            owner: Some(hwnd),
+            id: DONE_BUTTON_ID,
+            ..Default::default()
+        })
+        .ok()
+        .map(OwnWindow::leave)
     }
 
     /// Opens an untitled popup owned by `owner` over its client area and gives it the foreground,

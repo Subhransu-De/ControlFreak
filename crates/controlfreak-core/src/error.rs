@@ -13,7 +13,14 @@ pub enum PlatformError {
     /// This action was refused, but the target is unchanged and the session keeps it. The next
     /// action checks again, so the agent can recover (for example with `focus_window`).
     #[error("approved target cannot take this action right now: {reason}")]
-    TargetRefused { cause: RefusalCause, reason: String },
+    TargetRefused {
+        cause: RefusalCause,
+        reason: String,
+        /// The window in front when the approved one was not, so the agent can act on it
+        /// without listing windows first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground: Option<ForegroundHolder>,
+    },
     #[error(
         "foreground activation failed: {reason} after {attempts} attempts and {elapsed_ms} ms; Windows can refuse focus changes requested by a background process, so ask the user to click the target window, then try again"
     )]
@@ -70,6 +77,22 @@ pub enum PlatformError {
     },
     #[error("platform backend is unavailable: {reason}")]
     Unavailable { reason: String },
+}
+
+/// The window that held the foreground when an action was refused with
+/// [`RefusalCause::NotForeground`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundHolder {
+    /// A reference to the window, as `list_windows` issues it, when one could be issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub process_id: u32,
+    /// The approved window is at the top of its owner chain: a dialog that the approved window opened
+    /// from another process, such as a browser's file dialog. A session never sends input to
+    /// another process, so it needs a session of its own.
+    pub owned_by_target: bool,
 }
 
 /// Why an action was refused while the session's target stayed valid.
@@ -257,6 +280,7 @@ impl PlatformError {
         Self::TargetRefused {
             cause,
             reason: reason.into(),
+            foreground: None,
         }
     }
 

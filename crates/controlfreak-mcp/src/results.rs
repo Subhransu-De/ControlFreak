@@ -503,6 +503,13 @@ pub(super) fn tool_error(error: &PlatformError) -> CallToolResult {
     {
         value["error"]["details"] = json!({"attempts": attempts, "elapsed_ms": elapsed_ms});
     }
+    if let PlatformError::TargetRefused {
+        foreground: Some(foreground),
+        ..
+    } = error
+    {
+        value["error"]["details"] = json!({ "foreground": foreground });
+    }
     if let PlatformError::OcrNoMatch { details } | PlatformError::OcrAmbiguousMatch { details } =
         error
     {
@@ -589,6 +596,13 @@ fn next_step(metadata: &Value, status: &str) -> &'static str {
             _,
             Some("target_moved" | "observation_stale" | "pointer_moved" | "pointer_not_placed"),
         ) => "refresh_coordinates",
+        // A window the target owns from another process is in front: `focus_window` cannot put
+        // it behind, and only a session of its own can use it.
+        (_, Some("not_foreground"))
+            if error["details"]["foreground"]["owned_by_target"] == Value::Bool(true) =>
+        {
+            "switch_target"
+        }
         (
             _,
             Some(

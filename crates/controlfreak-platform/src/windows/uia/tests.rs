@@ -711,6 +711,8 @@ fn a_client_that_cannot_start_fails_every_request_without_an_empty_tree() {
 struct FakeEnvironment {
     tree: FakeTree,
     scopes: Mutex<VecDeque<Result<Scope, PlatformError>>>,
+    /// Lookups sent to the helper.
+    located: Mutex<u32>,
 }
 
 fn scope(created: u64) -> Scope {
@@ -727,6 +729,7 @@ impl FakeEnvironment {
         Self {
             tree: FakeTree::normal(),
             scopes: Mutex::new(scopes.into()),
+            located: Mutex::new(0),
         }
     }
 }
@@ -770,6 +773,13 @@ impl QueryEnvironment for FakeEnvironment {
 
     fn walk(&self, query: &WalkQuery, _: &MutationControl) -> Result<Snapshot, PlatformError> {
         run(&self.tree, query)
+    }
+
+    fn locate(&self, query: &LocateQuery, _: &MutationControl) -> Result<Snapshot, PlatformError> {
+        *self.located.lock().unwrap() += 1;
+        let out = Mutex::new(Snapshot::default());
+        locate(&self.tree, query, &out)?;
+        Ok(out.into_inner().unwrap())
     }
 }
 
@@ -1390,4 +1400,255 @@ fn a_helper_that_may_have_acted_leaves_delivery_unknown() {
         control.progress().input_outcome,
         controlfreak_core::InputOutcome::Unknown
     );
+}
+
+// Element lookups, which find an element again so pointer input can go to its centre.
+
+fn locate_request(element_ref: &str) -> LocateElementRequest {
+    LocateElementRequest {
+        target_ref: "target-a".into(),
+        element_ref: element_ref.to_owned(),
+    }
+}
+
+fn locate_query(runtime_id: &[i32]) -> LocateQuery {
+    LocateQuery {
+        hwnd: HWND,
+        allowed_pids: vec![PID],
+        runtime_id: runtime_id.to_vec(),
+        timeout_ms: 2_000,
+    }
+}
+
+#[test]
+fn a_lookup_reads_where_the_element_is_now_on_its_display() {
+    let mut environment = FakeEnvironment::new(vec![Ok(scope(7))]);
+    let refs = ElementRefs::default();
+    let element = approve_ref(&refs);
+    // The button moved onto the display left of the primary after find_elements issued it.
+    environment.tree.nodes[7].facts.rect = Some([-1_000, 300, 60, 20]);
+    let bounds = locate_element(
+        &locate_request(&element),
+        &session("target-a"),
+        &environment,
+        &refs,
+    )
+    .unwrap();
+    assert_eq!(
+        bounds,
+        ElementBounds {
+            display_id: "left".into(),
+            x: 920,
+            y: 300,
+            width: 60,
+            height: 20,
+        }
+    );
+    assert_eq!(bounds.center(), Some((950, 310)));
+    assert_eq!(*environment.located.lock().unwrap(), 1);
+}
+
+/// `find_elements` lists a packaged app's content process for its frame, so pointer input may go
+/// to such an element, unlike a semantic action.
+#[test]
+fn a_lookup_accepts_an_element_of_the_windows_content_process() {
+    let mut environment = FakeEnvironment::new(vec![Ok(Scope {
+        allowed_pids: vec![PID, OTHER_PID],
+        ..scope(7)
+    })]);
+    environment.tree.nodes[7].facts.process_id = OTHER_PID;
+    let refs = ElementRefs::default();
+    let element = approve_ref(&refs);
+    let bounds = locate_element(
+        &locate_request(&element),
+        &session("target-a"),
+        &environment,
+        &refs,
+    )
+    .unwrap();
+    assert_eq!((bounds.display_id.as_str(), bounds.x), ("primary", 170));
+}
+
+#[test]
+fn a_lookup_refuses_an_element_it_cannot_point_at_without_guessing() {
+    type Change = fn(&mut FakeTree);
+    let refs = ElementRefs::default();
+    let element = approve_ref(&refs);
+    let cases: [(&str, Change); 7] = [
+        ("gone", |tree| {
+            tree.nodes[7].facts.runtime_id = vec![42, 700];
+        }),
+        ("ambiguous", |tree| {
+            tree.nodes.push(node(facts(7, 50000, "Approve"), vec![]));
+            tree.nodes[2].children.push(11);
+        }),
+        ("foreign", |tree| {
+            tree.nodes[7].facts.process_id = OTHER_PID;
+        }),
+        ("offscreen", |tree| {
+            tree.nodes[7].facts.offscreen = true;
+        }),
+        ("no rectangle", |tree| {
+            tree.nodes[7].facts.rect = None;
+        }),
+        ("empty rectangle", |tree| {
+            tree.nodes[7].facts.rect = Some([170, 200, 0, 24]);
+        }),
+        ("centre off every display", |tree| {
+            tree.nodes[7].facts.rect = Some([10_000, 200, 80, 24]);
+        }),
+    ];
+    for (case, change) in cases {
+        let mut environment = FakeEnvironment::new(vec![Ok(scope(7))]);
+        change(&mut environment.tree);
+        let error = locate_element(
+            &locate_request(&element),
+            &session("target-a"),
+            &environment,
+            &refs,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, PlatformError::InvalidArgument { argument, .. } if argument == "element_ref"),
+            "{case}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reference_check_asks_no_provider_and_refuses_a_stale_or_foreign_reference() {
+    let refs = ElementRefs::default();
+    let element = approve_ref(&refs);
+    let current = FakeEnvironment::new(vec![Ok(scope(7))]);
+    check_element_ref(
+        &locate_request(&element),
+        &session("target-a"),
+        &current,
+        &refs,
+    )
+    .unwrap();
+    let restarted = FakeEnvironment::new(vec![Ok(scope(8))]);
+    let cases = [
+        ("unknown", "element-made-up", session("target-a"), &current),
+        (
+            "another target",
+            element.as_str(),
+            session("target-b"),
+            &current,
+        ),
+        (
+            "no session target",
+            element.as_str(),
+            MutationControl::default(),
+            &current,
+        ),
+        (
+            "another process instance",
+            element.as_str(),
+            session("target-a"),
+            &restarted,
+        ),
+    ];
+    for (case, element, control, environment) in cases {
+        let request = locate_request(element);
+        for error in [
+            check_element_ref(&request, &control, environment, &refs).unwrap_err(),
+            locate_element(&request, &control, environment, &refs).unwrap_err(),
+        ] {
+            match case {
+                "another target" | "no session target" => assert!(
+                    matches!(error, PlatformError::TargetInvalidated { .. }),
+                    "{case}: {error:?}"
+                ),
+                _ => assert!(
+                    matches!(&error, PlatformError::InvalidArgument { argument, .. } if argument == "element_ref"),
+                    "{case}: {error:?}"
+                ),
+            }
+        }
+    }
+    for environment in [&current, &restarted] {
+        assert_eq!(*environment.located.lock().unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_window_that_changes_during_a_lookup_gives_no_rectangle() {
+    let refs = ElementRefs::default();
+    let element = approve_ref(&refs);
+    let restarted = FakeEnvironment::new(vec![Ok(scope(7)), Ok(scope(8))]);
+    let error = locate_element(
+        &locate_request(&element),
+        &session("target-a"),
+        &restarted,
+        &refs,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PlatformError::TargetInvalidated { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn the_helper_answers_a_lookup_with_its_one_element_and_keeps_serving() {
+    let replies = serve_lines(
+        &[
+            job_line(1, HelperJob::Locate(locate_query(&APPROVE))),
+            job_line(2, HelperJob::Locate(locate_query(&[42, 99]))),
+            request_line(3, &query()),
+        ],
+        3,
+        || Ok(FakeTree::normal()),
+    );
+    let UiaHelperResponse::Success { snapshot } = &replies[0].response else {
+        panic!("{:?}", replies[0].response);
+    };
+    assert_eq!(snapshot.elements.len(), 1);
+    assert_eq!(snapshot.elements[0].rect, Some([170, 200, 80, 24]));
+    assert!(matches!(
+        &replies[1].response,
+        UiaHelperResponse::Error {
+            error: PlatformError::InvalidArgument { argument, .. }
+        } if argument == "element_ref"
+    ));
+    assert!(
+        replies
+            .iter()
+            .all(|reply| reply.keeps_helper() && !reply.dispatched)
+    );
+    assert!(matches!(
+        replies[2].response,
+        UiaHelperResponse::Success { .. }
+    ));
+}
+
+#[test]
+fn a_provider_that_hangs_in_a_lookup_is_unavailable_and_retires_the_helper() {
+    let hung = LocateQuery {
+        timeout_ms: 100,
+        ..locate_query(&APPROVE)
+    };
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer
+        .write_all(&job_line(1, HelperJob::Locate(hung)))
+        .unwrap();
+    let mut output = Vec::new();
+    let started = Instant::now();
+    serve_uia_helper_with(
+        reader,
+        &mut output,
+        || Ok(HungRoot),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let reply = replies(&output).remove(0);
+    assert!(reply.retire && !reply.dispatched);
+    let UiaHelperResponse::Error { error } = reply.response else {
+        panic!("a hung lookup returned an element");
+    };
+    assert_eq!(error.reason_code(), Some("accessibility_unavailable"));
+    assert!(error.to_string().contains(LOCATE), "{error}");
+    drop(writer);
 }

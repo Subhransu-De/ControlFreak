@@ -25,7 +25,7 @@ mod window;
 pub use accessibility::{
     ElementAction, ElementActionRequest, ElementActionResult, ElementBounds, ElementInfo,
     ElementPattern, ElementQueryCounts, ElementQueryLimit, ElementQueryStatus, ElementRole,
-    FindElementsRequest, FindElementsResult,
+    FindElementsRequest, FindElementsResult, LocateElementRequest,
 };
 pub use build_info::{BUILD_INFO_SCHEMA_VERSION, BuildInfo, UNKNOWN_REVISION};
 pub use capability::{Capability, CapabilityDescriptor, CapabilityState};
@@ -42,7 +42,7 @@ pub use display::{
     WaitForVisualChangeRequest, scaled_dimensions,
 };
 pub use dpi::{DpiAwareness, DpiAwarenessStatus};
-pub use error::{BaselineFailure, FailureCause, PlatformError, RefusalCause};
+pub use error::{BaselineFailure, FailureCause, ForegroundHolder, PlatformError, RefusalCause};
 pub use keyboard::{
     Key, KeyChordRequest, KeyboardActionResult, TextInputRequest, validate_text_timeout,
 };
