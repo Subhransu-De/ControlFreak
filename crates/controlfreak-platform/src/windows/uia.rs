@@ -1246,7 +1246,9 @@ pub(super) fn act_on_element(
         });
     }
     environment.validate(control)?;
-    let scope = environment.scope(&target)?;
+    let scope = environment
+        .scope(&target)
+        .map_err(|error| for_addressed(control, &target, error))?;
     let runtime_id = refs.resolve(&request.element_ref, &target, &scope, "element_ref")?;
     control.check(ACTION)?;
     let query = ActQuery {
@@ -1295,7 +1297,9 @@ fn session_element(
             reason: "end the control session before pointing at another window".to_owned(),
         });
     }
-    let scope = environment.scope(&target)?;
+    let scope = environment
+        .scope(&target)
+        .map_err(|error| for_addressed(control, &target, error))?;
     let runtime_id = refs.resolve(&request.element_ref, &target, &scope, "element_ref")?;
     Ok((scope, runtime_id))
 }

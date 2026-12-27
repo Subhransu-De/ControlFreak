@@ -1607,6 +1607,23 @@ fn an_addressed_owned_window_that_closes_during_a_lookup_keeps_the_session() {
 }
 
 #[test]
+fn an_addressed_owned_window_already_closed_before_a_lookup_keeps_the_session() {
+    let refs = ElementRefs::default();
+    let element = approve_ref(&refs);
+    let control = session("target-owner");
+    control.address("target-a");
+    let closed = FakeEnvironment::new(vec![Err(PlatformError::TargetInvalidated {
+        reason: "window closed".into(),
+    })]);
+    let error = locate_element(&locate_request(&element), &control, &closed, &refs).unwrap_err();
+    assert_eq!(
+        error.reason_code(),
+        Some("owned_window_closed"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn the_helper_answers_a_lookup_with_its_one_element_and_keeps_serving() {
     let replies = serve_lines(
         &[
