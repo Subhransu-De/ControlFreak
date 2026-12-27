@@ -52,6 +52,20 @@ pub trait BackendMetadata: Send + Sync + 'static {
         ))
     }
 
+    /// Admits `target`, a window other than the session's approved one, for one action of the
+    /// session in `control`: the approved window is still valid, and `target` is a live window
+    /// that the approved window owns and that may take the session's input. A backend that
+    /// cannot tell refuses, so one session addresses only its approved window.
+    fn validate_owned_target(
+        &self,
+        _target: &str,
+        _control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::TargetInvalidated {
+            reason: "end the control session before approving a different target".into(),
+        })
+    }
+
     fn record_target_evidence(&self, _control: &MutationControl) {}
 
     fn security_context(&self) -> SecurityContext {

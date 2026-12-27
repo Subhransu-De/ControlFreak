@@ -1213,19 +1213,20 @@ pub(super) fn act_on_element(
 ) -> Result<(), PlatformError> {
     control.check(ACTION)?;
     request.validate()?;
-    let approved = control
-        .approved_target()
+    // The session's approved window, or a window it owns that this action addresses.
+    let target = control
+        .input_target()
         .ok_or_else(|| PlatformError::TargetInvalidated {
             reason: "an approved target reference is required".to_owned(),
         })?;
-    if approved != request.target_ref {
+    if target != request.target_ref {
         return Err(PlatformError::TargetInvalidated {
             reason: "end the control session before acting on another window".to_owned(),
         });
     }
     environment.validate(control)?;
-    let scope = environment.scope(&approved)?;
-    let runtime_id = refs.resolve(&request.element_ref, &approved, &scope, "element_ref")?;
+    let scope = environment.scope(&target)?;
+    let runtime_id = refs.resolve(&request.element_ref, &target, &scope, "element_ref")?;
     control.check(ACTION)?;
     let query = ActQuery {
         hwnd: scope.hwnd,
@@ -1253,8 +1254,8 @@ pub(super) fn act_on_element(
     }
 }
 
-/// The session's window and the runtime ID that the request's element reference names in it,
-/// read from the issued references alone.
+/// The window the action addresses (the session's, or one it owns) and the runtime ID that the
+/// request's element reference names in it, read from the issued references alone.
 fn session_element(
     request: &LocateElementRequest,
     control: &MutationControl,
@@ -1263,18 +1264,18 @@ fn session_element(
 ) -> Result<(Scope, Vec<i32>), PlatformError> {
     control.check(LOCATE)?;
     request.validate()?;
-    let approved = control
-        .approved_target()
+    let target = control
+        .input_target()
         .ok_or_else(|| PlatformError::TargetInvalidated {
             reason: "an approved target reference is required".to_owned(),
         })?;
-    if approved != request.target_ref {
+    if target != request.target_ref {
         return Err(PlatformError::TargetInvalidated {
             reason: "end the control session before pointing at another window".to_owned(),
         });
     }
-    let scope = environment.scope(&approved)?;
-    let runtime_id = refs.resolve(&request.element_ref, &approved, &scope, "element_ref")?;
+    let scope = environment.scope(&target)?;
+    let runtime_id = refs.resolve(&request.element_ref, &target, &scope, "element_ref")?;
     Ok((scope, runtime_id))
 }
 

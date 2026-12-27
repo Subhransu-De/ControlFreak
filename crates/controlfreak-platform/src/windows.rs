@@ -245,9 +245,15 @@ enum AccessibilityState {
 }
 
 struct NativeActivation<'a> {
-    /// The session's approved target. The window being activated is `window_id`, which is the
-    /// target itself or a window of the same process (a dialog of the approved application).
+    /// The window this activation serves: the session's approved target, or, when `owned`, the
+    /// window it owns that this action addresses. The window being activated is `window_id`,
+    /// which is that window itself or, for the approved target, a window of the same process (a
+    /// dialog of the approved application).
     approved_id: &'a str,
+    /// `window_id` is a window the approved one owns, addressed by this action only (see
+    /// `target::admit_owned`). It is checked again on every poll, and its closing never ends the
+    /// session's approval.
+    owned: bool,
     window_id: &'a str,
     hwnd: HWND,
     /// The window in front when activation began, kept as a plain handle: that window may be one
@@ -297,7 +303,9 @@ impl NativeActivation<'_> {
         match answer {
             activation_helper::HelperAnswer::Accepted => {
                 control.dispatch_accepted(0);
-                target::arm_if_foreground(self.approved_id)?;
+                if !self.owned {
+                    target::arm_if_foreground(self.approved_id)?;
+                }
                 Ok(true)
             }
             activation_helper::HelperAnswer::Refused
@@ -319,7 +327,12 @@ impl activation::Activation for NativeActivation<'_> {
         self.control.check_target()?;
         self.control.check("focus_window")?;
         find_window(self.window_id).map_err(|_| {
-            if self.window_id == self.approved_id {
+            if self.owned {
+                PlatformError::refused(
+                    controlfreak_core::RefusalCause::OwnedWindowClosed,
+                    "the window this action names no longer exists; the session keeps its approved window",
+                )
+            } else if self.window_id == self.approved_id {
                 PlatformError::TargetInvalidated {
                     reason: "the approved window no longer exists".into(),
                 }
@@ -330,6 +343,9 @@ impl activation::Activation for NativeActivation<'_> {
                 }
             }
         })?;
+        if self.owned {
+            target::admit_owned(self.control, self.window_id)?;
+        }
         Backend::ensure_window_input_target("focus_window", self.hwnd)?;
         let foreground = foreground_window_handle();
         if foreground.is_invalid() {
@@ -343,7 +359,7 @@ impl activation::Activation for NativeActivation<'_> {
         // Another window of the approved application (it opened a dialog, or Windows handed it
         // activation) is not a change of owner; only another process taking the foreground is.
         if foreground != self.initial_foreground
-            && !target::window_serves_target(self.approved_id, foreground)
+            && !target::window_serves_target(self.approved_id, self.owned, foreground)
         {
             return Err(PlatformError::refused(
                 controlfreak_core::RefusalCause::ForegroundChanged,
@@ -377,7 +393,9 @@ impl activation::Activation for NativeActivation<'_> {
         let accepted = activate_window(self.hwnd);
         if accepted {
             self.control.dispatch_accepted(0);
-            target::arm_if_foreground(self.approved_id)?;
+            if !self.owned {
+                target::arm_if_foreground(self.approved_id)?;
+            }
             return Ok(true);
         }
         self.control.dispatch_rejected(previous);
@@ -529,6 +547,13 @@ impl BackendMetadata for Backend {
         Self::ensure_window_input_target("approve_target", hwnd)?;
         target::arm_if_foreground(target)
     }
+    fn validate_owned_target(
+        &self,
+        target: &str,
+        control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        target::admit_owned(control, target)
+    }
     fn record_target_evidence(&self, control: &MutationControl) {
         let _timer = controlfreak_core::timing::start("target_evidence");
         target::evidence(control);
@@ -675,7 +700,7 @@ impl DisplayBackend for Backend {
                 region.height,
             )?;
             if options.region_use != controlfreak_core::RegionUse::Crop {
-                capture::check_watch_bounds(target::approved_window_bounds(control), bounds)?;
+                capture::check_watch_bounds(target::target_window_bounds(control), bounds)?;
             }
         }
         Ok(())
@@ -1022,12 +1047,13 @@ impl OcrBackend for Backend {
         let input_generation = self.input_generation.load(Ordering::Acquire);
         let ocr = self.recognize_text(&request.region, control)?;
         target::validate(control, "click_text", None)?;
-        // The observation must have been taken with the approved window, or a window of its own
-        // process such as a dialog, in front and unchanged. If not, the text may belong to
+        // The observation must have been taken with the window the click addresses, or a window
+        // that may stand in for it such as a dialog of its process, in front and unchanged. If not, the text may belong to
         // something else, so this click is refused; the session itself stays valid because every
         // action re-checks the live foreground.
         target::ensure_observation_matches(
-            control.approved_target().as_deref(),
+            control.input_target().as_deref(),
+            control.addressed_target().is_some(),
             ocr.target_ref.as_deref(),
         )?;
         // Search result limits must not hide eligible lines from the uniqueness check.
@@ -1179,6 +1205,14 @@ impl WindowBackend for Backend {
     ) -> Result<VirtualDesktopSwitchResult, PlatformError> {
         ensure_dpi_awareness()?;
         validate_observation(&request.observation)?;
+        // The approved window is what moves to another desktop; a window it owns is not addressed
+        // for that.
+        if control.addressed_target().is_some() {
+            return Err(PlatformError::InvalidArgument {
+                argument: "target_ref".to_owned(),
+                reason: "switch_virtual_desktop acts for the session's approved window; name it or omit target_ref".to_owned(),
+            });
+        }
         if request.steps == 0 || request.steps > MAX_DESKTOP_SWITCH_STEPS {
             return Err(PlatformError::InvalidArgument {
                 argument: "steps".to_owned(),
@@ -1247,16 +1281,21 @@ impl WindowBackend for Backend {
         let window = find_window(&request.window_id)?;
         let (hwnd, process_id) = resolve_window_reference(&request.window_id)?;
         // The approved window, or a window of its own process (one of its dialogs), by the same
-        // rule as the foreground and pointer checks; anything else needs a new session.
-        if approved != request.window_id && !target::window_serves_target(&approved, hwnd) {
-            return Err(target::invalid(
-                "focus target differs from the approved session target; focus_window accepts the approved window or a dialog of the same application",
-            ));
+        // rule as the foreground and pointer checks, or a window that the approved one owns,
+        // which this action then addresses as any input tool can; anything else needs a new
+        // session.
+        let owned =
+            approved != request.window_id && !target::window_serves_target(&approved, false, hwnd);
+        if owned {
+            target::admit_owned(control, &request.window_id)?;
+            control.address(&request.window_id);
         }
         Self::ensure_window_input_target("focus_window", hwnd)?;
+        let serves = if owned { &request.window_id } else { &approved };
 
         let mut driver = NativeActivation {
-            approved_id: &approved,
+            approved_id: serves,
+            owned,
             attempts: 0,
             window_id: &request.window_id,
             hwnd,
@@ -1280,7 +1319,9 @@ impl WindowBackend for Backend {
         let (_, elapsed_ms) = activation?;
         let attempts = driver.attempts;
         control.activation_progress(attempts, elapsed_ms);
-        target::arm_if_foreground(&approved)?;
+        if !owned {
+            target::arm_if_foreground(&approved)?;
+        }
         control.input_complete();
         target::evidence(control);
 

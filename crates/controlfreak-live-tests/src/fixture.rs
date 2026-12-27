@@ -21,6 +21,7 @@
 //! controlfreak-fixture --release-clip         # free the pointer from any ClipCursor rectangle
 //! controlfreak-fixture --clip-rect            # print the rectangle the pointer is confined to
 //! controlfreak-fixture --move-window TITLE DX,DY  # move the top-level window titled TITLE
+//! controlfreak-fixture --close-window TITLE  # ask the top-level window titled TITLE to close
 //! controlfreak-fixture --virtual-desktops     # print the shell's current and listed desktops
 //! controlfreak-fixture --desktop-shortcut new|left|right|close  # SendInput Ctrl+Win+D/←/→/F4
 //! ```
@@ -241,6 +242,7 @@ mod win {
                     let title = args.next().unwrap_or_default();
                     return move_window(&title, &args.next().unwrap_or_default());
                 }
+                "--close-window" => return close_window(&args.next().unwrap_or_default()),
                 "--title" => options.title = args.next().unwrap_or_default(),
                 "--log" => options.log = args.next().map(PathBuf::from),
                 "--color" => {
@@ -602,6 +604,15 @@ mod win {
             return 1;
         };
         i32::from(!testing::move_window(found, rect.left + dx, rect.top + dy))
+    }
+
+    /// Posts `WM_CLOSE` to the top-level window titled `title`, as its close button does. A
+    /// fixture window closes and its program ends.
+    fn close_window(title: &str) -> i32 {
+        let Some(found) = testing::find_window(None, Some(title)) else {
+            return 1;
+        };
+        i32::from(!testing::post(found, WM_CLOSE, 0, 0))
     }
 
     fn destroy(hwnd: HWND) -> LRESULT {

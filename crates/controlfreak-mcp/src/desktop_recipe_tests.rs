@@ -129,6 +129,7 @@ async fn a_foreign_foreground_is_refused_and_focus_window_recovers_the_session()
             "title": "Chat notification",
             "process_id": 20,
             "owned_by_target": false,
+            "addressable": false,
         }),
         "{refused}"
     );
@@ -152,33 +153,267 @@ async fn a_foreign_foreground_is_refused_and_focus_window_recovers_the_session()
     harness.finish().await;
 }
 
+async fn type_into(harness: &mut Harness, target: &str, text: &str) -> Value {
+    call(
+        harness,
+        TYPE_TEXT,
+        json!({"target_ref": target, "text": text, "observation": {"mode": "none"}}),
+    )
+    .await
+}
+
+fn typed(window: u32, text: &str) -> Received {
+    Received::Text {
+        window,
+        text: text.into(),
+    }
+}
+
+async fn approved_target(harness: &mut Harness) -> Value {
+    call(harness, GET_SERVER_STATUS, json!({})).await["structuredContent"]["session"]
+        ["approved_target_ref"]
+        .clone()
+}
+
 #[tokio::test]
-async fn a_dialog_the_target_owns_from_another_process_is_named_with_a_reference_to_switch_to() {
+async fn a_file_pick_loop_addresses_the_owned_dialog_without_ending_the_session() {
     let desktop = FakeDesktop::new();
     let browser = desktop.open("Browser", 10);
     let target = desktop.id(browser);
     let mut harness = start(&desktop).await;
     begin(&mut harness, &target).await;
 
-    // A browser shows its file dialog from a helper process.
+    for file in ["first.jpg", "second.jpg"] {
+        // A browser shows its file dialog from a helper process.
+        let dialog = desktop.open_owned_in(browser, "Open", 11);
+        let refused = type_into(&mut harness, &target, file).await;
+        assert_eq!(refused_code(&refused), "target_invalidated");
+        let content = &refused["structuredContent"];
+        assert_eq!(content["error"]["reason"], "not_foreground", "{refused}");
+        assert_eq!(content["next_step"], "switch_target", "{refused}");
+        let foreground = &content["error"]["details"]["foreground"];
+        assert_eq!(foreground["owned_by_target"], true, "{refused}");
+        assert_eq!(foreground["addressable"], true, "{refused}");
+        assert_eq!(foreground["title"], "Open", "{refused}");
+
+        // The reference in the refusal addresses the dialog in the same session.
+        let dialog_ref = foreground["target_ref"].as_str().unwrap().to_owned();
+        assert_eq!(dialog_ref, desktop.id(dialog));
+        let picked = call(
+            &mut harness,
+            RUN_ACTIONS,
+            json!({
+                "target_ref": dialog_ref,
+                "steps": [
+                    {"action": "type_text", "text": file},
+                    {"action": "press_keys", "keys": ["enter"]},
+                ],
+                "observation": {"mode": "none"},
+            }),
+        )
+        .await;
+        accepted(&picked);
+        let content = &picked["structuredContent"];
+        assert_eq!(content["status"], "completed", "{picked}");
+        assert_eq!(content["input"]["owned_window"], true, "{picked}");
+        assert_eq!(approved_target(&mut harness).await, target.as_str());
+
+        // Enter closes the dialog; the next action on the browser needs no new session.
+        desktop.close(dialog);
+        let clicked_browser = click(&mut harness, &target).await;
+        accepted(&clicked_browser);
+        assert!(
+            clicked_browser["structuredContent"]["input"]
+                .get("owned_window")
+                .is_none(),
+            "{clicked_browser}"
+        );
+        assert_eq!(approved_target(&mut harness).await, target.as_str());
+    }
+    let received = desktop.received();
+    assert_eq!(received.len(), 6, "{received:?}");
+    assert_eq!(received[0], typed(2, "first.jpg"));
+    assert_eq!(received[2], clicked(browser));
+    assert_eq!(received[3], typed(3, "second.jpg"));
+    assert_eq!(received[5], clicked(browser));
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn focus_window_and_element_actions_address_an_owned_dialog() {
+    let desktop = FakeDesktop::new();
+    let browser = desktop.open("Browser", 10);
+    let target = desktop.id(browser);
+    let mut harness = start(&desktop).await;
+    begin(&mut harness, &target).await;
     let dialog = desktop.open_owned_in(browser, "Open", 11);
-    let refused = click(&mut harness, &target).await;
-    assert_eq!(refused_code(&refused), "target_invalidated");
-    let content = &refused["structuredContent"];
-    assert_eq!(content["error"]["reason"], "not_foreground", "{refused}");
-    assert_eq!(content["next_step"], "switch_target", "{refused}");
-    let foreground = &content["error"]["details"]["foreground"];
-    assert_eq!(foreground["owned_by_target"], true, "{refused}");
-    assert_eq!(foreground["title"], "Open", "{refused}");
+    let dialog_ref = desktop.id(dialog);
+
+    let focused = call(
+        &mut harness,
+        FOCUS_WINDOW,
+        json!({"window_id": dialog_ref, "observation": {"mode": "none"}}),
+    )
+    .await;
+    accepted(&focused);
+    assert_eq!(focused["structuredContent"]["input"]["owned_window"], true);
+    let found = call(
+        &mut harness,
+        FIND_ELEMENTS,
+        json!({"target_ref": dialog_ref, "role": "button"}),
+    )
+    .await;
+    let element = found["structuredContent"]["elements"][0]["element_ref"].clone();
+    let acted = call(
+        &mut harness,
+        ACT_ON_ELEMENT,
+        json!({"target_ref": dialog_ref, "element_ref": element, "action": "invoke", "observation": {"mode": "none"}}),
+    )
+    .await;
+    accepted(&acted);
+    assert_eq!(acted["structuredContent"]["input"]["owned_window"], true);
+    assert_eq!(
+        desktop.received(),
+        [
+            Received::Focus { window: dialog },
+            Received::Element {
+                window: dialog,
+                action: controlfreak_core::ElementAction::Invoke
+            },
+        ]
+    );
+    assert_eq!(approved_target(&mut harness).await, target.as_str());
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn a_window_the_approved_one_does_not_own_is_refused_and_the_session_kept() {
+    let desktop = FakeDesktop::new();
+    // The approved window is itself a dialog of a main window, so it has a sibling.
+    let main = desktop.open("Main", 10);
+    let app = desktop.open_owned(main, "Settings");
+    let target = desktop.id(app);
+    let mut harness = start(&desktop).await;
+    begin(&mut harness, &target).await;
+
+    let unrelated = desktop.open("Chat", 20);
+    let sibling = desktop.open_owned_in(main, "Helper", 11);
+    for window in [unrelated, sibling] {
+        let refused = click(&mut harness, &desktop.id(window)).await;
+        assert_eq!(refused_code(&refused), "target_invalidated");
+        let content = &refused["structuredContent"];
+        assert_eq!(content["error"]["reason"], "not_owned_window", "{refused}");
+        assert_eq!(content["error"]["retryable"], false, "{refused}");
+        assert_eq!(content["next_step"], "reselect_target", "{refused}");
+        assert!(content["input"].get("owned_window").is_none(), "{refused}");
+    }
     assert!(desktop.received().is_empty(), "nothing reached any window");
 
-    // The reference in the refusal is enough to move the session to the dialog.
-    let dialog_ref = foreground["target_ref"].as_str().unwrap().to_owned();
-    assert_eq!(dialog_ref, desktop.id(dialog));
-    accepted(&call(&mut harness, END_CONTROL_SESSION, json!({})).await);
-    begin(&mut harness, &dialog_ref).await;
-    accepted(&click(&mut harness, &dialog_ref).await);
-    assert_eq!(desktop.received(), [clicked(dialog)]);
+    // The session still has its approved window.
+    accepted(
+        &call(
+            &mut harness,
+            FOCUS_WINDOW,
+            json!({"window_id": target, "observation": {"mode": "none"}}),
+        )
+        .await,
+    );
+    accepted(&click(&mut harness, &target).await);
+    assert_eq!(approved_target(&mut harness).await, target.as_str());
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn an_owned_dialog_of_another_integrity_level_or_with_ui_access_is_not_addressable() {
+    for (higher, ui_access) in [(true, false), (false, true)] {
+        let desktop = FakeDesktop::new();
+        let browser = desktop.open("Browser", 10);
+        let target = desktop.id(browser);
+        let mut harness = start(&desktop).await;
+        begin(&mut harness, &target).await;
+        let dialog = desktop.open_owned_in(browser, "Open", 11);
+        if higher {
+            desktop.set_integrity(dialog, 0x3000);
+        }
+        if ui_access {
+            desktop.grant_ui_access(dialog);
+        }
+
+        let refused = type_into(&mut harness, &target, "x").await;
+        let content = &refused["structuredContent"];
+        let foreground = &content["error"]["details"]["foreground"];
+        assert_eq!(foreground["owned_by_target"], true, "{refused}");
+        assert_eq!(foreground["addressable"], false, "{refused}");
+        assert_eq!(content["next_step"], "inspect_foreground", "{refused}");
+        let named = type_into(&mut harness, &desktop.id(dialog), "x").await;
+        assert_eq!(
+            named["structuredContent"]["error"]["reason"], "not_owned_window",
+            "{named}"
+        );
+        assert!(desktop.received().is_empty());
+        harness.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_closed_owned_dialog_refuses_only_the_action_that_names_it() {
+    let desktop = FakeDesktop::new();
+    let browser = desktop.open("Browser", 10);
+    let target = desktop.id(browser);
+    let mut harness = start(&desktop).await;
+    begin(&mut harness, &target).await;
+    let dialog = desktop.open_owned_in(browser, "Open", 11);
+    let dialog_ref = desktop.id(dialog);
+    accepted(&type_into(&mut harness, &dialog_ref, "photo.jpg").await);
+    desktop.close(dialog);
+
+    let refused = type_into(&mut harness, &dialog_ref, "again").await;
+    assert_eq!(refused_code(&refused), "target_invalidated");
+    let content = &refused["structuredContent"];
+    assert_eq!(
+        content["error"]["reason"], "owned_window_closed",
+        "{refused}"
+    );
+    assert_eq!(content["next_step"], "inspect_foreground", "{refused}");
+    // The session was not poisoned: the browser takes input without a new begin.
+    accepted(&click(&mut harness, &target).await);
+    assert_eq!(approved_target(&mut harness).await, target.as_str());
+    assert_eq!(
+        desktop.received(),
+        [typed(dialog, "photo.jpg"), clicked(browser)]
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn a_closed_approved_window_ends_the_session_while_its_dialog_is_addressed() {
+    let desktop = FakeDesktop::new();
+    let browser = desktop.open("Browser", 10);
+    let target = desktop.id(browser);
+    let mut harness = start(&desktop).await;
+    begin(&mut harness, &target).await;
+    let dialog = desktop.open_owned_in(browser, "Open", 11);
+    let dialog_ref = desktop.id(dialog);
+    desktop.close(browser);
+
+    let refused = type_into(&mut harness, &dialog_ref, "photo.jpg").await;
+    assert_eq!(refused_code(&refused), "target_invalidated");
+    assert_eq!(
+        refused["structuredContent"]["error"]["reason"], "target_changed",
+        "{refused}"
+    );
+    assert_eq!(refused["structuredContent"]["next_step"], "reselect_target");
+    // The session's approval ended: the dialog is refused again even though it is still open.
+    let again = type_into(&mut harness, &dialog_ref, "photo.jpg").await;
+    assert_eq!(refused_code(&again), "target_invalidated");
+    assert!(
+        again["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalidated"),
+        "{again}"
+    );
+    assert!(desktop.received().is_empty());
     harness.finish().await;
 }
 

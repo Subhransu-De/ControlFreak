@@ -10,6 +10,10 @@
 //!   once with `target_moved`, and the session's reference takes the new bounds.
 //! - Input is accepted while the foreground window belongs to the approved window's process. Any
 //!   other foreground is refused for that action only; the session survives.
+//! - An action may name a window that the approved window owns (through any number of owners)
+//!   when the two processes have the same integrity level and the owned one has no UI Access.
+//!   Its input needs that window, or a window of its process that it owns, in front. A closed or
+//!   unsuitable owned window refuses that action only.
 //! - Pointer input lands on the foreground window.
 //! - An untitled window gets no reference and is not listed. Action evidence reports the
 //!   foreground window in every observation mode, untitled windows by class and process only.
@@ -62,6 +66,10 @@ struct FakeWindow {
     /// only, as the real reference keeps the bounds it was issued or last validated with.
     checked: WindowBounds,
     open: bool,
+    /// The integrity level of the window's process, as a Windows RID.
+    integrity: u32,
+    /// The window's process has UI Access.
+    ui_access: bool,
 }
 
 #[derive(Default)]
@@ -84,6 +92,12 @@ struct State {
 
 #[derive(Default)]
 pub(super) struct FakeDesktop(Mutex<State>);
+
+/// The integrity level of an ordinary user's process.
+const MEDIUM: u32 = 0x2000;
+
+/// Most owners an owner walk follows, as on Windows.
+const MAX_OWNERS: usize = 32;
 
 fn reference(window: &FakeWindow) -> String {
     format!("target-{:08X}-0000-0000-0000-000000000000", window.key)
@@ -139,6 +153,51 @@ impl State {
             .find(|window| listed(window) && reference(window) == id)
     }
 
+    /// Whether `owner` is in `window`'s chain of owners, within a bounded walk.
+    fn owns(&self, owner: u32, window: &FakeWindow) -> bool {
+        let mut next = window.owner;
+        for _ in 0..MAX_OWNERS {
+            match next.and_then(|key| self.window(key)) {
+                Some(current) if current.key == owner => return true,
+                Some(current) => next = current.owner,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether the session on `target` may address `window` in its place: the target owns it,
+    /// at the same integrity level, without UI Access.
+    fn addressable(&self, target: &FakeWindow, window: &FakeWindow) -> bool {
+        self.owns(target.key, window) && window.integrity == target.integrity && !window.ui_access
+    }
+
+    /// The refusal for a foreground window that may not take the input addressed to `target`,
+    /// naming it relative to the session's `approved` window.
+    fn not_foreground(
+        &self,
+        approved: &FakeWindow,
+        foreground: Option<&FakeWindow>,
+    ) -> PlatformError {
+        PlatformError::TargetRefused {
+            cause: controlfreak_core::RefusalCause::NotForeground,
+            reason: "another process holds the foreground".into(),
+            foreground: foreground.map(|window| {
+                let owned_by_target =
+                    window.process_id != approved.process_id && self.owns(approved.key, window);
+                controlfreak_core::ForegroundHolder {
+                    target_ref: listed(window).then(|| reference(window)),
+                    title: (!window.title.is_empty()).then(|| window.title.clone()),
+                    process_id: window.process_id,
+                    owned_by_target,
+                    addressable: owned_by_target
+                        && listed(window)
+                        && self.addressable(approved, window),
+                }
+            }),
+        }
+    }
+
     fn add(&mut self, window: FakeWindow) -> u32 {
         let key = window.key;
         self.windows.push(window);
@@ -169,6 +228,42 @@ impl State {
             })
             .collect()
     }
+}
+
+fn owned_window_closed() -> PlatformError {
+    PlatformError::refused(
+        controlfreak_core::RefusalCause::OwnedWindowClosed,
+        "the window this action named closed or changed",
+    )
+}
+
+fn not_owned_window() -> PlatformError {
+    PlatformError::refused(
+        controlfreak_core::RefusalCause::NotOwnedWindow,
+        "the session's approved window does not own this window, or it runs at another integrity level or with UI Access",
+    )
+}
+
+/// The admission of a window that an action names in place of the approved one. A missing
+/// approved window ends the session, as for any action; anything wrong with the named window
+/// refuses only this action.
+fn admit_owned<'a>(
+    state: &'a State,
+    control: &MutationControl,
+    approved: &str,
+    owned: &str,
+) -> Result<(&'a FakeWindow, &'a FakeWindow), PlatformError> {
+    let Some(target) = state.resolve(approved) else {
+        control.invalidate_target();
+        return Err(PlatformError::TargetInvalidated {
+            reason: "window, process lifetime, owner, or desktop changed".into(),
+        });
+    };
+    let window = state.resolve(owned).ok_or_else(owned_window_closed)?;
+    if !state.addressable(target, window) {
+        return Err(not_owned_window());
+    }
+    Ok((target, window))
 }
 
 fn display() -> DisplayInfo {
@@ -218,6 +313,8 @@ impl FakeDesktop {
                 height: 600,
             },
             open: true,
+            integrity: MEDIUM,
+            ui_access: false,
         })
     }
 
@@ -245,6 +342,8 @@ impl FakeDesktop {
                 height: 150,
             },
             open: true,
+            integrity: MEDIUM,
+            ui_access: false,
         })
     }
 
@@ -257,6 +356,30 @@ impl FakeDesktop {
             window.process_id = process_id;
         }
         key
+    }
+
+    /// Sets the integrity level of the window's process, as a Windows RID.
+    pub(super) fn set_integrity(&self, key: u32, rid: u32) {
+        if let Some(window) = self
+            .state()
+            .windows
+            .iter_mut()
+            .find(|window| window.key == key)
+        {
+            window.integrity = rid;
+        }
+    }
+
+    /// Gives the window's process UI Access.
+    pub(super) fn grant_ui_access(&self, key: u32) {
+        if let Some(window) = self
+            .state()
+            .windows
+            .iter_mut()
+            .find(|window| window.key == key)
+        {
+            window.ui_access = true;
+        }
     }
 
     /// Makes every window's UI Automation provider stop answering.
@@ -282,6 +405,8 @@ impl FakeDesktop {
             bounds,
             checked: bounds,
             open: true,
+            integrity: MEDIUM,
+            ui_access: false,
         })
     }
 
@@ -339,7 +464,8 @@ impl FakeDesktop {
 
     /// Admission for one input action: the approved window must still exist with the bounds its
     /// reference checked last, and the foreground window must belong to its process. Returns the
-    /// key of the window that receives input.
+    /// key of the window that receives input. An action that names a window the approved one
+    /// owns is checked against that window instead (see `admit_addressed`).
     fn admit(&self, control: &MutationControl, operation: &str) -> Result<u32, PlatformError> {
         control.check(operation)?;
         control.check_target()?;
@@ -349,6 +475,9 @@ impl FakeDesktop {
                 .ok_or_else(|| PlatformError::TargetInvalidated {
                     reason: "an approved target reference is required".into(),
                 })?;
+        if let Some(owned) = control.addressed_target() {
+            return self.admit_addressed(control, &approved, &owned);
+        }
         let mut state = self.state();
         let Some(target) = state
             .windows
@@ -373,16 +502,42 @@ impl FakeDesktop {
             return Ok(window.key);
         }
         // As on Windows, the refusal names the window in front.
-        Err(PlatformError::TargetRefused {
-            cause: controlfreak_core::RefusalCause::NotForeground,
-            reason: "another process holds the foreground".into(),
-            foreground: foreground.map(|window| controlfreak_core::ForegroundHolder {
-                target_ref: listed(window).then(|| reference(window)),
-                title: (!window.title.is_empty()).then(|| window.title.clone()),
-                process_id: window.process_id,
-                owned_by_target: window.owner == Some(target.key),
-            }),
-        })
+        Err(state.not_foreground(&target, foreground))
+    }
+
+    /// Admission for an action that names `owned`, a window the approved one owns: both windows
+    /// pass `admit_owned`, the named window has the bounds its reference checked last, and it, or
+    /// a window of its process that it owns, holds the foreground.
+    fn admit_addressed(
+        &self,
+        control: &MutationControl,
+        approved: &str,
+        owned: &str,
+    ) -> Result<u32, PlatformError> {
+        let mut state = self.state();
+        let (target, window) = admit_owned(&state, control, approved, owned)?;
+        let (target, window) = (target.clone(), window.clone());
+        if window.bounds != window.checked {
+            if let Some(stored) = state
+                .windows
+                .iter_mut()
+                .find(|stored| stored.key == window.key)
+            {
+                stored.checked = stored.bounds;
+            }
+            return Err(PlatformError::refused(
+                controlfreak_core::RefusalCause::TargetMoved,
+                "the window this action named moved or was resized",
+            ));
+        }
+        let foreground = state.foreground.and_then(|key| state.window(key));
+        if let Some(front) = foreground.filter(|front| {
+            front.key == window.key
+                || (front.process_id == window.process_id && state.owns(window.key, front))
+        }) {
+            return Ok(front.key);
+        }
+        Err(state.not_foreground(&target, foreground))
     }
 
     /// Records accepted input. Every delivery follows admission or a focus of a window that serves
@@ -400,7 +555,7 @@ impl FakeDesktop {
 /// reported, compared with the approved window's process.
 fn observe(state: &State, control: &MutationControl) -> ActionObservation {
     let target_process = control
-        .approved_target()
+        .input_target()
         .and_then(|id| state.resolve(&id).map(|target| target.process_id));
     let foreground_window = state
         .foreground
@@ -447,6 +602,15 @@ impl BackendMetadata for FakeDesktop {
             .resolve(target)
             .map(|_| ())
             .ok_or_else(unknown_reference)
+    }
+    fn validate_owned_target(
+        &self,
+        target: &str,
+        control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        control.check_target()?;
+        let approved = control.approved_target().unwrap_or_default();
+        admit_owned(&self.state(), control, &approved, target).map(|_| ())
     }
 }
 
@@ -564,15 +728,15 @@ impl WindowBackend for FakeDesktop {
                 reason: "window, process lifetime, owner, or desktop changed".into(),
             });
         };
-        // The approved window or a window of its process, as in the Windows backend.
+        // The approved window or a window of its process, as in the Windows backend, or a window
+        // the approved one owns, which this action then addresses.
         let serves = approved == request.window_id
             || state
                 .resolve(&approved)
                 .is_some_and(|target| target.process_id == window.process_id);
         if !serves {
-            return Err(PlatformError::TargetInvalidated {
-                reason: "focus target differs from the approved session target".into(),
-            });
+            admit_owned(&state, control, &approved, &request.window_id)?;
+            control.address(&request.window_id);
         }
         if state.focus_refusals > 0 {
             state.focus_refusals -= 1;
@@ -765,13 +929,13 @@ impl AccessibilityBackend for FakeDesktop {
     ) -> Result<ElementActionResult, PlatformError> {
         request.validate()?;
         let window = self.admit(control, "act_on_element")?;
-        let approved = control.approved_target().unwrap_or_default();
+        let addressed = control.input_target().unwrap_or_default();
         let state = self.state();
-        let target = state.resolve(&approved).ok_or_else(unknown_reference)?.key;
+        let target = state.resolve(&addressed).ok_or_else(unknown_reference)?.key;
         if window != target {
             return Err(PlatformError::refused(
                 controlfreak_core::RefusalCause::NotForeground,
-                "a semantic action needs the approved window itself in the foreground",
+                "a semantic action needs the window it names itself in the foreground",
             ));
         }
         if request.element_ref != format!("element-{target:x}-1") {

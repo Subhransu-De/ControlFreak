@@ -16,7 +16,7 @@ versioned section and uses that section for the corresponding GitHub Release not
 
 ### Changed
 
-- When another window is in front, a `not_foreground` refusal names it in `error.details.foreground`, with its `target_ref`. For a window the approved one owns from another process, such as a browser's file dialog, `next_step` is the new `switch_target`: begin a session on that `target_ref` without listing windows first.
+- A session can send input to a window that its approved window owns from another process, such as a browser's file dialog, by naming that window's `target_ref` in the action, with no end and begin around each dialog. It needs the same virtual desktop, the same integrity level and no UI Access, checked before every input batch. A `not_foreground` refusal names the window in front in `error.details.foreground` (`target_ref`, `owned_by_target`, `addressable`), and `next_step` is the new `switch_target` when the session can address it. The result says `input.owned_window: true`, the approved window does not change, and the dialog closing never ends the session. Other windows are refused with `not_owned_window`, a closed one with `owned_window_closed`.
 - An unknown key name that comes from splitting a chord such as `ctrl++` on `+` gets advice on the key to send instead of the list of every key name.
 - A failed `act_on_element` pattern call says that some applications offer a pattern they do not carry out, and to click inside the element's bounds if it did not change. Chromium's tab group headers offer expand but ignore it.
 

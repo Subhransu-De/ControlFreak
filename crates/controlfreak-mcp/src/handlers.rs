@@ -108,7 +108,9 @@ where
 }
 
 /// `target_ref` is the window to approve. When it is `None`, the session's approved window is
-/// used, or the foreground window when no session has one yet.
+/// used, or the foreground window when no session has one yet. A `target_ref` other than the
+/// session's approved window addresses a window that the approved one owns, for this action
+/// only, when the backend admits it.
 pub(super) async fn run_mutation_operation<T, F>(
     operation_lease: Option<OperationLease>,
     target_ref: Option<String>,
@@ -143,8 +145,18 @@ where
                 Some(target_ref) => target_ref,
                 None => default_target(backend.as_ref(), &worker_control)?,
             };
-            backend.validate_target_reference(&target_ref)?;
-            worker_control.bind_target(&target_ref)?;
+            match worker_control.approved_target() {
+                // Another window than the session's: one the approved window owns, such as a
+                // dialog shown from another process, for this action only.
+                Some(approved) if approved != target_ref => {
+                    backend.validate_owned_target(&target_ref, &worker_control)?;
+                    worker_control.address(&target_ref);
+                }
+                _ => {
+                    backend.validate_target_reference(&target_ref)?;
+                    worker_control.bind_target(&target_ref)?;
+                }
+            }
             let result = operation(&worker_control);
             backend.record_target_evidence(&worker_control);
             result
@@ -746,7 +758,8 @@ pub(super) fn prepare_focus_window(
     };
     Ok(run_with_lease(move |backend, operation_lease| async move {
         // Inside a session the approved window stays bound, and the backend decides whether the
-        // requested window may be focused: the approved window itself or a dialog of its process.
+        // requested window may be focused: the approved window itself, a dialog of its process,
+        // or a window it owns, which this action then addresses.
         let approved = operation_lease
             .as_ref()
             .and_then(|lease| lease.mutation_control().approved_target());

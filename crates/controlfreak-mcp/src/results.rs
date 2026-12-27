@@ -596,10 +596,10 @@ fn next_step(metadata: &Value, status: &str) -> &'static str {
             _,
             Some("target_moved" | "observation_stale" | "pointer_moved" | "pointer_not_placed"),
         ) => "refresh_coordinates",
-        // A window the target owns from another process is in front: `focus_window` cannot put
-        // it behind, and only a session of its own can use it.
+        // A window the target owns is in front, and `focus_window` cannot put it behind; the
+        // session can address it by its `target_ref` instead.
         (_, Some("not_foreground"))
-            if error["details"]["foreground"]["owned_by_target"] == Value::Bool(true) =>
+            if error["details"]["foreground"]["addressable"] == Value::Bool(true) =>
         {
             "switch_target"
         }
@@ -609,10 +609,11 @@ fn next_step(metadata: &Value, status: &str) -> &'static str {
                 "not_foreground"
                 | "foreground_changed"
                 | "foreign_destination"
-                | "destination_unidentified",
+                | "destination_unidentified"
+                | "owned_window_closed",
             ),
         ) => "inspect_foreground",
-        (_, Some("target_changed")) => "reselect_target",
+        (_, Some("target_changed" | "not_owned_window")) => "reselect_target",
         (_, Some("own_indicator")) => "avoid_indicator",
         (
             Some(

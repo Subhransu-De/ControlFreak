@@ -542,6 +542,7 @@ click_text output $defs.input.activation_elapsed_ms
 click_text output $defs.input.activation_helper
 click_text output $defs.input.cleanup required
 click_text output $defs.input.input_outcome required
+click_text output $defs.input.owned_window
 click_text output $defs.input.sent_events required
 click_text output $defs.input.split_character
 click_text output $defs.input.target_remained_foreground
@@ -653,6 +654,7 @@ switch_virtual_desktop output $defs.input.activation_elapsed_ms
 switch_virtual_desktop output $defs.input.activation_helper
 switch_virtual_desktop output $defs.input.cleanup required
 switch_virtual_desktop output $defs.input.input_outcome required
+switch_virtual_desktop output $defs.input.owned_window
 switch_virtual_desktop output $defs.input.sent_events required
 switch_virtual_desktop output $defs.input.split_character
 switch_virtual_desktop output $defs.input.target_remained_foreground
@@ -753,6 +755,7 @@ focus_window output $defs.input.activation_elapsed_ms
 focus_window output $defs.input.activation_helper
 focus_window output $defs.input.cleanup required
 focus_window output $defs.input.input_outcome required
+focus_window output $defs.input.owned_window
 focus_window output $defs.input.sent_events required
 focus_window output $defs.input.split_character
 focus_window output $defs.input.target_remained_foreground
@@ -954,6 +957,7 @@ move_mouse output $defs.input.activation_elapsed_ms
 move_mouse output $defs.input.activation_helper
 move_mouse output $defs.input.cleanup required
 move_mouse output $defs.input.input_outcome required
+move_mouse output $defs.input.owned_window
 move_mouse output $defs.input.sent_events required
 move_mouse output $defs.input.split_character
 move_mouse output $defs.input.target_remained_foreground
@@ -1048,6 +1052,7 @@ click_mouse output $defs.input.activation_elapsed_ms
 click_mouse output $defs.input.activation_helper
 click_mouse output $defs.input.cleanup required
 click_mouse output $defs.input.input_outcome required
+click_mouse output $defs.input.owned_window
 click_mouse output $defs.input.sent_events required
 click_mouse output $defs.input.split_character
 click_mouse output $defs.input.target_remained_foreground
@@ -1146,6 +1151,7 @@ drag_mouse output $defs.input.activation_elapsed_ms
 drag_mouse output $defs.input.activation_helper
 drag_mouse output $defs.input.cleanup required
 drag_mouse output $defs.input.input_outcome required
+drag_mouse output $defs.input.owned_window
 drag_mouse output $defs.input.sent_events required
 drag_mouse output $defs.input.split_character
 drag_mouse output $defs.input.target_remained_foreground
@@ -1263,6 +1269,7 @@ scroll_mouse output $defs.input.activation_elapsed_ms
 scroll_mouse output $defs.input.activation_helper
 scroll_mouse output $defs.input.cleanup required
 scroll_mouse output $defs.input.input_outcome required
+scroll_mouse output $defs.input.owned_window
 scroll_mouse output $defs.input.sent_events required
 scroll_mouse output $defs.input.split_character
 scroll_mouse output $defs.input.target_remained_foreground
@@ -1342,6 +1349,7 @@ press_keys output $defs.input.activation_elapsed_ms
 press_keys output $defs.input.activation_helper
 press_keys output $defs.input.cleanup required
 press_keys output $defs.input.input_outcome required
+press_keys output $defs.input.owned_window
 press_keys output $defs.input.sent_events required
 press_keys output $defs.input.split_character
 press_keys output $defs.input.target_remained_foreground
@@ -1422,6 +1430,7 @@ type_text output $defs.input.activation_elapsed_ms
 type_text output $defs.input.activation_helper
 type_text output $defs.input.cleanup required
 type_text output $defs.input.input_outcome required
+type_text output $defs.input.owned_window
 type_text output $defs.input.sent_events required
 type_text output $defs.input.split_character
 type_text output $defs.input.target_remained_foreground
@@ -1502,6 +1511,7 @@ act_on_element output $defs.input.activation_elapsed_ms
 act_on_element output $defs.input.activation_helper
 act_on_element output $defs.input.cleanup required
 act_on_element output $defs.input.input_outcome required
+act_on_element output $defs.input.owned_window
 act_on_element output $defs.input.sent_events required
 act_on_element output $defs.input.split_character
 act_on_element output $defs.input.target_remained_foreground
@@ -1599,6 +1609,7 @@ run_actions output $defs.input.activation_elapsed_ms
 run_actions output $defs.input.activation_helper
 run_actions output $defs.input.cleanup required
 run_actions output $defs.input.input_outcome required
+run_actions output $defs.input.owned_window
 run_actions output $defs.input.sent_events required
 run_actions output $defs.input.split_character
 run_actions output $defs.input.target_remained_foreground

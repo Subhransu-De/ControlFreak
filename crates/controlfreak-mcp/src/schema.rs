@@ -145,7 +145,7 @@ pub(super) fn begin_control_session() -> Contract {
         }),
     );
     contract(
-        "Start here before any input. Reserves desktop control for ONE window (target_ref from list_windows or a screenshot) and shows the user the control indicator. Input tools work only while that window is in the foreground, so call focus_window next if it is not. Dialogs and menus of the same application are accepted (for File Explorer, only its own dialogs and menus, not the taskbar or other folder windows). A window from another process needs end_control_session and a new session. Error desktop_in_use is retryable: another ControlFreak server owns the desktop.",
+        "Start here before any input. Reserves desktop control for ONE window (target_ref from list_windows or a screenshot) and shows the user the control indicator. Input tools work only while that window is in the foreground, so call focus_window next if it is not. Dialogs and menus of the same application are accepted (for File Explorer, only its own dialogs and menus, not the taskbar or other folder windows). A dialog it owns from another process, such as a file dialog, takes input when an action names the dialog's target_ref. Any other process needs a new session. Error desktop_in_use is retryable: another ControlFreak server owns the desktop.",
         object_schema(properties, &[]),
         session_change_output_schema("armed"),
     )
@@ -1290,6 +1290,7 @@ fn input_progress_schema() -> Value {
             "activation_elapsed_ms": { "type": "integer", "minimum": 0 },
             "activation_helper": {"enum": ["accepted", "refused", "failed"]},
             "split_character": {"const": true},
+            "owned_window": {"const": true},
             "cleanup": {"enum": ["not_needed", "succeeded", "unknown"]}
         },
         "required": ["input_outcome", "sent_events", "cleanup"],

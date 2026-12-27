@@ -32,7 +32,7 @@ find controls through UI Automation, and click, scroll and type in one window th
 - Run up to 16 input and wait steps on one window, including a final delay before the screenshot.
 - Watch a small region for a visual response, read text after a scroll, or stop a control search at the first match. See [tool options](docs/tools.md) and the [client recovery example](examples/control-loop.mjs).
 - Inspect and switch between discoverable Windows virtual desktops. `switch_virtual_desktop` moves one or more desktops (`steps`) left or right and ends the session, because the approved window is no longer on screen.
-- Work in the approved window's own dialogs and popup menus. A window of another process is refused.
+- Work in the approved window's own dialogs and popup menus, and in a dialog it owns from another process, such as a browser's file dialog, by naming that dialog. Any other process's window is refused.
 - Target the taskbar, the desktop and the Start and Search surfaces. They are checked by window class and by the program that owns them, and there is still no tool that launches applications.
 - Run observation-only with `--profile observe`, or serve only the tools you name with `--tools`. See [Restrict the tools](https://github.com/Subhransu-De/ControlFreak/blob/main/docs/install.md#restrict-the-tools).
 

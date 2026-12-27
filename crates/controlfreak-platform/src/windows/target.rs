@@ -107,6 +107,57 @@ fn accepts_same_process(target: &WindowFacts, shell_host: bool, window: &WindowF
     window.root_owner == target.root_owner || window.class == POPUP_MENU_CLASS
 }
 
+/// Whether `window` may receive input that an action addresses to `owned`, a window that the
+/// session's approved window owns. This is the narrow form of `accepts_same_process` for a
+/// process that is not the approved application: `owned` itself, a window of its process that
+/// `owned` owns (`owned_by_owned`, such as a confirmation the file dialog opens), or a popup menu
+/// of its process. Its siblings, other windows of its process and the approved window are not.
+fn accepts_owned(owned: &WindowFacts, window: &WindowFacts, owned_by_owned: bool) -> bool {
+    window.hwnd == owned.hwnd
+        || (window.pid == owned.pid && (owned_by_owned || window.class == POPUP_MENU_CLASS))
+}
+
+/// Most owners an owner walk follows. Real owner chains are a few windows long.
+const MAX_OWNERS: usize = 32;
+
+/// Whether `ancestor` is in the chain of owners above `window`. `owner_of` reads one window's
+/// owner: `None` for a window without one or one that cannot be read. The walk stops after
+/// `MAX_OWNERS` owners and at a window it saw before, since owners can change while it runs, and
+/// either way the chain does not reach `ancestor`.
+fn owner_chain_reaches(
+    window: usize,
+    ancestor: usize,
+    mut owner_of: impl FnMut(usize) -> Option<usize>,
+) -> bool {
+    let mut seen = vec![window];
+    let mut current = window;
+    for _ in 0..MAX_OWNERS {
+        let Some(owner) = owner_of(current).filter(|owner| *owner != 0) else {
+            return false;
+        };
+        if owner == ancestor {
+            return true;
+        }
+        if seen.contains(&owner) {
+            return false;
+        }
+        seen.push(owner);
+        current = owner;
+    }
+    false
+}
+
+/// Whether `ancestor` is in the live owner chain of `window` (`GW_OWNER`). An owner that cannot be
+/// read ends the walk without reaching it.
+fn owned_by(window: HWND, ancestor: HWND) -> bool {
+    owner_chain_reaches(window.0 as usize, ancestor.0 as usize, |hwnd| {
+        window::owner(HWND(hwnd as *mut std::ffi::c_void))
+            .ok()
+            .flatten()
+            .map(|owner| owner.0 as usize)
+    })
+}
+
 /// A refused validation. Only a failure that cannot heal poisons the session's target; a
 /// foreground or destination that is wrong right now only refuses this action.
 #[derive(Debug)]
@@ -227,7 +278,12 @@ impl Reference {
     ) -> Result<(), Failure> {
         let shell_host = current.shell_host;
         if !accepts_same_process(target, shell_host, foreground) {
-            return Err(Failure::Recoverable(foreground_refusal(target, foreground)));
+            // `describe_foreground` completes it from live reads.
+            return Err(Failure::Recoverable(foreground_refusal(
+                foreground.pid,
+                false,
+                false,
+            )));
         }
         if let Some(hit) = hit
             && (!hit.belongs_to(current, target)
@@ -239,16 +295,18 @@ impl Reference {
     }
 }
 
-/// The refusal for a foreground window that may not take the session's input. It names that
-/// window, so the agent need not list windows to learn what is in front. A window the approved one
-/// owns from another process, such as the file dialog a browser shows from a helper process,
-/// cannot be brought back behind with `focus_window`, so the message says how to reach it instead.
-fn foreground_refusal(target: &WindowFacts, foreground: &WindowFacts) -> PlatformError {
-    let owned_by_target = foreground.pid != target.pid && foreground.root_owner == target.hwnd;
-    let reason = if owned_by_target {
-        "approved target is no longer foreground: a window it owns holds the foreground, but that window belongs to another process, so this session cannot send it input; to use it, call end_control_session, then begin_control_session with error.details.foreground.target_ref, and begin a session on the approved window again after it closes"
+/// The refusal for a foreground window of process `process_id` that may not take this action's
+/// input. It names that window, so the agent need not list windows to learn what is in front. A
+/// window the session's approved window owns from another process, such as the file dialog a
+/// browser shows from a helper process, cannot be put behind with `focus_window`; when the
+/// session may address it (`addressable`), the message says to name it in the next action.
+fn foreground_refusal(process_id: u32, owned_by_target: bool, addressable: bool) -> PlatformError {
+    let reason = if addressable {
+        "the window this action addresses is not in the foreground: a window that the approved window owns, in another process, holds it; send the next action with target_ref set to error.details.foreground.target_ref in this same session, without ending it, and name the approved window again once that window closes"
+    } else if owned_by_target {
+        "the window this action addresses is not in the foreground: a window that the approved window owns holds it, but its process is on another virtual desktop, runs at another integrity level or has UI Access, so this session cannot send it input (see error.details.foreground)"
     } else {
-        "approved target is no longer foreground: another window holds it (see error.details.foreground); call focus_window to bring the target back"
+        "the window this action addresses is not in the foreground: another window holds it (see error.details.foreground); call focus_window to bring it back"
     };
     PlatformError::TargetRefused {
         cause: RefusalCause::NotForeground,
@@ -256,17 +314,41 @@ fn foreground_refusal(target: &WindowFacts, foreground: &WindowFacts) -> Platfor
         foreground: Some(ForegroundHolder {
             target_ref: None,
             title: None,
-            process_id: foreground.pid,
+            process_id,
             owned_by_target,
+            addressable,
         }),
     }
 }
 
-/// Fills in the foreground window's title and a reference to it, which need live calls, on a
-/// refusal from [`foreground_refusal`]. A reference that cannot be issued is left out: the
-/// refusal stands either way.
-fn describe_foreground(error: PlatformError, foreground: HWND) -> PlatformError {
-    match error {
+/// Completes a refusal from [`foreground_refusal`] with what needs live calls: the window's title,
+/// a reference to it, whether the session's `approved` window owns it, and whether this session
+/// could address it (rules of `check_owned`). A reference that cannot be issued is left out, and
+/// then the window is not addressable: the refusal stands either way.
+fn describe_foreground(
+    error: PlatformError,
+    foreground: HWND,
+    approved: &Reference,
+    operation: &str,
+) -> PlatformError {
+    let PlatformError::TargetRefused {
+        cause: RefusalCause::NotForeground,
+        foreground: Some(holder),
+        ..
+    } = error
+    else {
+        return error;
+    };
+    let approved_hwnd = HWND(approved.identity.hwnd as *mut std::ffi::c_void);
+    let owned_by_target =
+        holder.process_id != approved.identity.pid && owned_by(foreground, approved_hwnd);
+    let target_ref = issue(foreground).ok();
+    let addressable = owned_by_target
+        && target_ref.is_some()
+        && identity(foreground).is_ok_and(|owned| owned.desktop == approved.identity.desktop)
+        && check_standing(operation, approved.identity.pid, holder.process_id).is_ok()
+        && privilege::ensure_window_integrity(operation, foreground).is_ok();
+    match foreground_refusal(holder.process_id, owned_by_target, addressable) {
         PlatformError::TargetRefused {
             cause,
             reason,
@@ -274,7 +356,7 @@ fn describe_foreground(error: PlatformError, foreground: HWND) -> PlatformError 
         } => {
             holder.title =
                 window::title(foreground, MAX_FOREGROUND_TITLE).filter(|t| !t.is_empty());
-            holder.target_ref = issue(foreground).ok();
+            holder.target_ref = target_ref;
             PlatformError::TargetRefused {
                 cause,
                 reason,
@@ -654,44 +736,38 @@ pub(super) fn arm_if_foreground(id: &str) -> Result<(), PlatformError> {
         .find(|reference| reference.id == id)
         .cloned()
         .ok_or_else(|| invalid("approved target reference was retired"))?;
-    if foreground_serves(&snapshot.identity)
-        && let Some(reference) = REFERENCES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter_mut()
-            .find(|reference| reference.id == id)
-    {
-        reference.armed = true;
+    if foreground_serves(&snapshot.identity, false) {
+        arm(id);
     }
     Ok(())
 }
 
-/// Whether `window` is the approved target of reference `approved_id` or a window of its own
-/// process that may stand in for it (an owned dialog, a popup), by the same rule as the
-/// foreground and pointer checks. An unreadable window or reference is not.
-pub(super) fn window_serves_target(approved_id: &str, window: HWND) -> bool {
-    let Ok(reference) = lookup(approved_id) else {
-        return false;
-    };
-    let target = HWND(reference.identity.hwnd as *mut std::ffi::c_void);
-    let (Ok(target), Ok(window)) = (window_facts(target), window_facts(window)) else {
-        return false;
-    };
-    accepts_same_process(&target, reference.identity.shell_host, &window)
+/// Whether `window` is the window of reference `id` or one that may stand in for it, by the
+/// same rule as the foreground and pointer checks: for the session's approved window (`owned`
+/// false) a window of its own process (an owned dialog, a popup), and for a window it owns that
+/// an action addresses (`owned` true) the narrow rule of `accepts_owned`. An unreadable window
+/// or reference is not.
+pub(super) fn window_serves_target(id: &str, owned: bool, window: HWND) -> bool {
+    lookup(id).is_ok_and(|reference| serves(&reference.identity, owned, window))
 }
 
-/// Whether the live foreground window is the target or a same-process window that may stand in
-/// for it. An unreadable foreground or target is not.
-fn foreground_serves(identity: &Identity) -> bool {
+fn serves(identity: &Identity, owned: bool, window: HWND) -> bool {
     let target = HWND(identity.hwnd as *mut std::ffi::c_void);
-    let foreground = desktop::foreground_window_handle();
-    if foreground.is_invalid() {
-        return false;
-    }
-    let (Ok(target), Ok(foreground)) = (window_facts(target), window_facts(foreground)) else {
+    let (Ok(target_facts), Ok(window_facts)) = (window_facts(target), window_facts(window)) else {
         return false;
     };
-    accepts_same_process(&target, identity.shell_host, &foreground)
+    if owned {
+        accepts_owned(&target_facts, &window_facts, owned_by(window, target))
+    } else {
+        accepts_same_process(&target_facts, identity.shell_host, &window_facts)
+    }
+}
+
+/// Whether the live foreground window is the target or a window that may stand in for it (see
+/// `window_serves_target`). An unreadable foreground or target is not.
+fn foreground_serves(identity: &Identity, owned: bool) -> bool {
+    let foreground = desktop::foreground_window_handle();
+    !foreground.is_invalid() && serves(identity, owned, foreground)
 }
 
 pub(super) fn display(
@@ -699,7 +775,7 @@ pub(super) fn display(
     display_id: &str,
 ) -> Result<DisplayInfo, PlatformError> {
     let id = control
-        .approved_target()
+        .input_target()
         .ok_or_else(|| invalid("an approved target reference is required"))?;
     lookup(&id)?
         .displays
@@ -722,11 +798,286 @@ pub(super) fn validate(
     let id = control
         .approved_target()
         .ok_or_else(|| invalid("an approved target reference is required"))?;
+    if let Some(owned) = control.addressed_target() {
+        return conclude_owned(
+            control,
+            &id,
+            &owned,
+            validate_owned_reference(&id, &owned, operation, point, control.started()),
+        );
+    }
     conclude(
         control,
         &id,
         validate_reference(&id, operation, point, control.started()),
     )
+}
+
+/// Admits `owned` for one action of the session in `control`, before the action starts: the
+/// checks of `check_owned`. A failure of the approved window ends the session's approval, as it
+/// does for any action; a failure of `owned` only refuses this action.
+pub(super) fn admit_owned(control: &MutationControl, owned: &str) -> Result<(), PlatformError> {
+    let _timer = controlfreak_core::timing::start("approve_owned_target");
+    control.check_target()?;
+    let id = control
+        .approved_target()
+        .ok_or_else(|| invalid("an approved target reference is required"))?;
+    conclude_owned(
+        control,
+        &id,
+        owned,
+        check_owned(&id, owned, "approve_target").map(|_| ()),
+    )
+}
+
+/// A refused validation of an action addressed to a window that the approved window owns, and
+/// which of the two windows it is about.
+#[derive(Debug)]
+enum OwnedFailure {
+    /// About the approved window: handled as for an action addressed to it.
+    Approved(Failure),
+    /// About the addressed window. Never ends the session's approval.
+    Owned(Failure),
+}
+
+/// `conclude` for an action addressed to `owned`. A change of the approved window ends the
+/// session's approval. Nothing about the addressed window does: a move is refused once, as for the
+/// approved window, and every other failure, also a closed window, only refuses this action.
+fn conclude_owned(
+    control: &MutationControl,
+    approved: &str,
+    owned: &str,
+    result: Result<(), OwnedFailure>,
+) -> Result<(), PlatformError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(OwnedFailure::Approved(failure)) => conclude(control, approved, Err(failure)),
+        Err(OwnedFailure::Owned(Failure::Moved { from, to })) => {
+            adopt_bounds(
+                &mut REFERENCES
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                owned,
+                from,
+                to,
+                Instant::now(),
+            );
+            Err(moved())
+        }
+        Err(OwnedFailure::Owned(Failure::Fatal(error) | Failure::Recoverable(error))) => Err(error),
+    }
+}
+
+fn owned_window_closed() -> PlatformError {
+    refused(
+        RefusalCause::OwnedWindowClosed,
+        "the window this action names closed or changed since it was observed; the session keeps its approved window, so observe again and name that window or the approved one",
+    )
+}
+
+fn not_owned(reason: &str) -> PlatformError {
+    refused(
+        RefusalCause::NotOwnedWindow,
+        &format!(
+            "{reason}; a session sends input only to its approved window and to windows that the approved window owns, so end this session and begin one on this window to use it"
+        ),
+    )
+}
+
+/// `privilege::ensure_same_standing` for the processes `approved` and `owned`, remembered per pair
+/// within a scope. Only a pass is remembered.
+fn check_standing(operation: &str, approved: u32, owned: u32) -> Result<(), PlatformError> {
+    let now = Instant::now();
+    if SCOPE.with(|scope| {
+        scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.standing_verified(approved, owned, now))
+    }) {
+        return Ok(());
+    }
+    privilege::ensure_same_standing(
+        operation,
+        privilege::process_standing(approved),
+        privilege::process_standing(owned),
+    )?;
+    SCOPE.with(|scope| {
+        if let Some(cache) = scope.borrow_mut().as_mut() {
+            cache.remember_standing(approved, owned, now);
+        }
+    });
+    Ok(())
+}
+
+/// The checks of an action addressed to `owned_id` that do not depend on the foreground or on
+/// where the addressed window is:
+///
+/// 1. The approved window is unchanged, as for its own actions: identity and process lifetime,
+///    integrity, current virtual desktop and display layout. Its bounds and the foreground are
+///    not checked, since the input does not go to it.
+/// 2. The addressed window has a live server-issued reference with an unchanged identity, on the
+///    approved window's virtual desktop.
+/// 3. The approved window is in the addressed window's live owner chain. Sharing an owner is not
+///    enough: a sibling of the approved window is refused.
+/// 4. The two processes run at the same integrity level, the addressed one without UI Access,
+///    and the addressed window passes the server's own integrity check.
+///
+/// Ownership alone proves nothing: any process on the desktop can create a window owned by
+/// another process's window. What makes the window acceptable is that the agent named it, with
+/// these checks, which run again before every input batch.
+fn check_owned(
+    approved_id: &str,
+    owned_id: &str,
+    operation: &str,
+) -> Result<(Reference, Reference), OwnedFailure> {
+    use OwnedFailure::{Approved, Owned};
+    let approved_fatal = |error: PlatformError| Approved(Failure::Fatal(error));
+    ensure_interactive_input_desktop(operation).map_err(approved_fatal)?;
+    let approved = lookup(approved_id).map_err(approved_fatal)?;
+    let approved_hwnd = HWND(approved.identity.hwnd as *mut std::ffi::c_void);
+    let current = cached_identity(approved_hwnd).map_err(approved_fatal)?;
+    if !window::exists(approved_hwnd) || current != approved.identity {
+        retire_reference(approved_id);
+        return Err(approved_fatal(invalid(
+            "window, process lifetime, owner, or desktop changed",
+        )));
+    }
+    cached_integrity(operation, approved_hwnd).map_err(approved_fatal)?;
+    if approved.identity.desktop != shell::ALL_DESKTOPS {
+        let on_current =
+            desktop::with_virtual_desktops(|desktops| desktops.is_on_current(approved_hwnd))
+                .map_err(approved_fatal)?
+                .unwrap_or(false);
+        if !on_current {
+            return Err(approved_fatal(invalid(
+                "approved target left the current desktop",
+            )));
+        }
+    }
+    let displays = desktop::enumerate_displays().map_err(approved_fatal)?;
+    approved
+        .validate_display_layout(&displays)
+        .map_err(Approved)?;
+
+    let owned_fatal = |error: PlatformError| Owned(Failure::Fatal(error));
+    let owned = lookup(owned_id).map_err(|_| owned_fatal(owned_window_closed()))?;
+    let owned_hwnd = HWND(owned.identity.hwnd as *mut std::ffi::c_void);
+    let changed = cached_identity(owned_hwnd).map_or(true, |current| current != owned.identity);
+    if !window::exists(owned_hwnd) || changed {
+        retire_reference(owned_id);
+        return Err(owned_fatal(owned_window_closed()));
+    }
+    if owned.identity.desktop != approved.identity.desktop {
+        return Err(owned_fatal(not_owned(
+            "the named window is not on the approved window's virtual desktop",
+        )));
+    }
+    if owned.displays != displays {
+        return Err(owned_fatal(owned_window_closed()));
+    }
+    if !owned_by(owned_hwnd, approved_hwnd) {
+        return Err(owned_fatal(not_owned(
+            "the session's approved window is not in the named window's owner chain",
+        )));
+    }
+    check_standing(operation, approved.identity.pid, owned.identity.pid).map_err(owned_fatal)?;
+    cached_integrity(operation, owned_hwnd).map_err(owned_fatal)?;
+    Ok((approved, owned))
+}
+
+/// Every check of an action addressed to `owned_id`, a window the approved window owns:
+/// `check_owned`, then what the approved window gets for its own actions, run against the
+/// addressed window: its bounds (a move refuses once), the foreground window, the keyboard focus
+/// or the window under the point, each with its integrity, by the narrow rule of
+/// `accepts_owned`, and a final foreground read.
+fn validate_owned_reference(
+    approved_id: &str,
+    owned_id: &str,
+    operation: &str,
+    point: Option<windows::Win32::Foundation::POINT>,
+    started: Instant,
+) -> Result<(), OwnedFailure> {
+    let (approved, owned) = check_owned(approved_id, owned_id, operation)?;
+    let refuse = |failure: Failure| OwnedFailure::Owned(failure);
+    let owned_hwnd = HWND(owned.identity.hwnd as *mut std::ffi::c_void);
+    let owned_bounds =
+        bounds(owned_hwnd).map_err(|_| refuse(Failure::Fatal(owned_window_closed())))?;
+    owned
+        .validate_window_bounds(owned_bounds, started)
+        .map_err(refuse)?;
+    let owned_facts =
+        window_facts(owned_hwnd).map_err(|_| refuse(Failure::Fatal(owned_window_closed())))?;
+    let foreground = desktop::foreground_window_handle();
+    if foreground.is_invalid() {
+        return Err(refuse(Failure::Recoverable(refused(
+            RefusalCause::NotForeground,
+            "no window holds the foreground right now; call focus_window with this target_ref to bring the window back",
+        ))));
+    }
+    recoverable(cached_integrity(operation, foreground)).map_err(refuse)?;
+    let foreground_facts = window_facts(foreground).map_err(|_| {
+        refuse(Failure::Recoverable(refused(
+            RefusalCause::NotForeground,
+            "the foreground window cannot be identified; call focus_window to bring the window back",
+        )))
+    })?;
+    if !accepts_owned(
+        &owned_facts,
+        &foreground_facts,
+        owned_by(foreground, owned_hwnd),
+    ) {
+        return Err(refuse(Failure::Recoverable(describe_foreground(
+            foreground_refusal(foreground_facts.pid, false, false),
+            foreground,
+            &approved,
+            operation,
+        ))));
+    }
+    if let Some(hit) = destination_hit(operation, point).map_err(refuse)?
+        && !(hit.window_pid == owned_facts.pid
+            && accepts_owned(
+                &owned_facts,
+                &hit.root,
+                owned_by(HWND(hit.root.hwnd as *mut std::ffi::c_void), owned_hwnd),
+            ))
+    {
+        return Err(refuse(Failure::Recoverable(destination_refusal(&hit))));
+    }
+    let after = desktop::foreground_window_handle();
+    if after != foreground {
+        let changed = || {
+            refuse(Failure::Recoverable(refused(
+                RefusalCause::ForegroundChanged,
+                "foreground changed during target validation",
+            )))
+        };
+        recoverable(cached_integrity(operation, after)).map_err(refuse)?;
+        let after_facts = window_facts(after).map_err(|_| changed())?;
+        if !accepts_owned(&owned_facts, &after_facts, owned_by(after, owned_hwnd)) {
+            return Err(changed());
+        }
+    }
+    arm(owned_id);
+    Ok(())
+}
+
+/// Marks reference `id` as in use by a session, so capacity eviction keeps it.
+fn arm(id: &str) {
+    if let Some(reference) = REFERENCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter_mut()
+        .find(|reference| reference.id == id)
+    {
+        reference.armed = true;
+    }
+}
+
+fn retire_reference(id: &str) {
+    REFERENCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|entry| entry.id != id);
 }
 
 /// Turns a validation result into the action's result. A fatal failure ends the session's
@@ -782,7 +1133,7 @@ fn adopt_bounds(
 fn moved() -> PlatformError {
     refused(
         RefusalCause::TargetMoved,
-        "the approved window moved or was resized since the last check, so input stopped before this event; observe it again and act with coordinates from the new screenshot",
+        "the target window moved or was resized since the last check, so input stopped before this event; observe it again and act with coordinates from the new screenshot",
     )
 }
 
@@ -875,10 +1226,7 @@ fn validate_reference(
     let current_identity = cached_identity(hwnd)?;
     let reference = lookup(id)?;
     if !window::exists(hwnd) || current_identity != reference.identity {
-        REFERENCES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|entry| entry.id != id);
+        retire_reference(id);
         return Err(Failure::Fatal(invalid(
             "window, process lifetime, owner, or desktop changed",
         )));
@@ -929,7 +1277,9 @@ fn validate_reference(
     reference.validate_unchanged(&current_identity, current_bounds, &displays, started)?;
     Reference::validate_destinations(&current_identity, &target, &foreground_facts, hit.as_ref())
         .map_err(|failure| match failure {
-        Failure::Recoverable(error) => Failure::Recoverable(describe_foreground(error, foreground)),
+        Failure::Recoverable(error) => Failure::Recoverable(describe_foreground(
+            error, foreground, &reference, operation,
+        )),
         other => other,
     })?;
     // A final foreground read follows the slower process, COM, and display queries. If a window
@@ -1019,8 +1369,11 @@ const SCOPE_TTL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct ScopeCache {
-    identity: Option<(usize, Identity, Instant)>,
+    /// An action addressed to an owned window checks two windows, so this keeps more than one.
+    identities: Vec<(usize, Identity, Instant)>,
     integrity: Vec<(usize, u32, Instant)>,
+    /// Pairs of approved and addressed processes whose standing passed.
+    standing: Vec<(u32, u32, Instant)>,
 }
 
 impl ScopeCache {
@@ -1029,10 +1382,27 @@ impl ScopeCache {
     }
 
     fn identity(&self, hwnd: usize, now: Instant) -> Option<Identity> {
-        self.identity
-            .as_ref()
-            .filter(|(cached, _, at)| *cached == hwnd && Self::fresh(*at, now))
+        self.identities
+            .iter()
+            .find(|(cached, _, at)| *cached == hwnd && Self::fresh(*at, now))
             .map(|(_, identity, _)| identity.clone())
+    }
+
+    fn remember_identity(&mut self, hwnd: usize, identity: Identity, now: Instant) {
+        self.identities
+            .retain(|(cached, _, at)| *cached != hwnd && Self::fresh(*at, now));
+        self.identities.push((hwnd, identity, now));
+    }
+
+    fn standing_verified(&self, approved: u32, owned: u32, now: Instant) -> bool {
+        self.standing
+            .iter()
+            .any(|(a, b, at)| *a == approved && *b == owned && Self::fresh(*at, now))
+    }
+
+    fn remember_standing(&mut self, approved: u32, owned: u32, now: Instant) {
+        self.standing.retain(|(_, _, at)| Self::fresh(*at, now));
+        self.standing.push((approved, owned, now));
     }
 
     fn integrity_verified(&self, hwnd: usize, pid: u32, now: Instant) -> bool {
@@ -1082,7 +1452,7 @@ fn cached_identity(hwnd: HWND) -> Result<Identity, PlatformError> {
     let identity = identity(hwnd)?;
     SCOPE.with(|scope| {
         if let Some(cache) = scope.borrow_mut().as_mut() {
-            cache.identity = Some((key, identity.clone(), now));
+            cache.remember_identity(key, identity.clone(), now);
         }
     });
     Ok(identity)
@@ -1115,13 +1485,14 @@ fn cached_integrity(operation: &str, hwnd: HWND) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// The foreground rule of semantic actions, after `validate`: the approved window itself holds
-/// the foreground and is not minimized. A dialog or popup of its process in front, which pointer
-/// input accepts, is refused: a semantic action has no hit test to confirm what the user sees,
-/// so it acts only on the window that is in front. The session is kept.
+/// The foreground rule of semantic actions, after `validate`: the window the action addresses
+/// (the approved one, or a window it owns) itself holds the foreground and is not minimized. A
+/// dialog or popup of its process in front, which pointer input accepts, is refused: a semantic
+/// action has no hit test to confirm what the user sees, so it acts only on the window that is
+/// in front. The session is kept.
 pub(super) fn ensure_target_in_front(control: &MutationControl) -> Result<(), PlatformError> {
     let id = control
-        .approved_target()
+        .input_target()
         .ok_or_else(|| invalid("an approved target reference is required"))?;
     let hwnd = HWND(lookup(&id)?.identity.hwnd as *mut std::ffi::c_void);
     // A stale handle reads as not minimized and is then refused by the foreground comparison or
@@ -1129,17 +1500,18 @@ pub(super) fn ensure_target_in_front(control: &MutationControl) -> Result<(), Pl
     if window::is_minimized(hwnd) || desktop::foreground_window_handle() != hwnd {
         return Err(refused(
             RefusalCause::NotForeground,
-            "a semantic action needs the approved window itself in the foreground and not minimized; call focus_window on it",
+            "a semantic action needs the window it names itself in the foreground and not minimized; call focus_window on it",
         ));
     }
     Ok(())
 }
 
-/// Screen bounds of the approved window as observed when its reference was issued.
-pub(super) fn approved_window_bounds(
+/// Screen bounds of the window this action's input goes to (see `MutationControl::input_target`),
+/// as observed when its reference was issued or last validated.
+pub(super) fn target_window_bounds(
     control: &MutationControl,
 ) -> Option<controlfreak_core::DisplayBounds> {
-    let reference = lookup(&control.approved_target()?).ok()?;
+    let reference = lookup(&control.input_target()?).ok()?;
     let [left, top, right, bottom] = reference.bounds;
     Some(controlfreak_core::DisplayBounds {
         left,
@@ -1149,50 +1521,60 @@ pub(super) fn approved_window_bounds(
     })
 }
 
-/// Process ID of the approved window, from its reference; `None` without an approved window or
-/// once its reference is gone.
-pub(super) fn approved_process_id(control: &MutationControl) -> Option<u32> {
-    lookup(&control.approved_target()?)
+/// Process ID of the window this action's input goes to, from its reference; `None` without one
+/// or once its reference is gone.
+pub(super) fn target_process_id(control: &MutationControl) -> Option<u32> {
+    lookup(&control.input_target()?)
         .ok()
         .map(|reference| reference.identity.pid)
 }
 
-/// Window handle of the approved window, from its reference; `None` without an approved window
-/// or once its reference is gone. The handle is not revalidated, so use it only to locate the
-/// window, never to send it input.
-pub(super) fn approved_window_handle(control: &MutationControl) -> Option<HWND> {
-    lookup(&control.approved_target()?)
+/// Window handle of the window this action's input goes to, from its reference; `None` without
+/// one or once its reference is gone. The handle is not revalidated, so use it only to locate
+/// the window, never to send it input.
+pub(super) fn target_window_handle(control: &MutationControl) -> Option<HWND> {
+    lookup(&control.input_target()?)
         .ok()
         .map(|reference| HWND(reference.identity.hwnd as *mut std::ffi::c_void))
 }
 
-/// Records after an action whether the approved target, or a window of its own process, still
-/// holds the foreground. A target that is gone or changed identity ends the session's approval;
-/// a target that merely lost the foreground to another process does not, because the next action
-/// checks the live foreground again.
+/// Records after an action whether the window it addressed, or a window that may stand in for
+/// it, still holds the foreground. An approved target that is gone or changed identity ends the
+/// session's approval; a target that merely lost the foreground to another process does not,
+/// because the next action checks the live foreground again. An addressed owned window that is
+/// gone, for example a dialog that the last key closed, only means it did not remain in front.
 pub(super) fn evidence(control: &MutationControl) {
     let approved = control.approved_target();
-    let target = approved.as_deref().and_then(|id| lookup(id).ok());
     let intact = approved.as_deref().is_some_and(|id| resolve(id).is_ok());
     let remained = intact
-        && target
-            .as_ref()
-            .is_some_and(|reference| foreground_serves(&reference.identity));
+        && match control.addressed_target() {
+            Some(owned) => {
+                resolve(&owned).is_ok()
+                    && lookup(&owned)
+                        .is_ok_and(|reference| foreground_serves(&reference.identity, true))
+            }
+            None => approved
+                .as_deref()
+                .and_then(|id| lookup(id).ok())
+                .is_some_and(|reference| foreground_serves(&reference.identity, false)),
+        };
     control.target_foreground(remained);
     if !intact {
         control.invalidate_target();
     }
 }
 
-/// The `click_text` check on the screen read: an observation that does not belong to the approved
-/// target generation is a retryable refusal, not a change of the target. The foreground or the
-/// window set moved while the screen was read, or the window in front cannot be identified; the
-/// session stays valid.
+/// The `click_text` check on the screen read: an observation that does not belong to the target
+/// generation is a retryable refusal, not a change of the target. The foreground or the window
+/// set moved while the screen was read, or the window in front cannot be identified; the session
+/// stays valid. `target` is the window the click addresses, `owned` whether it is a window the
+/// approved one owns.
 pub(super) fn ensure_observation_matches(
-    approved: Option<&str>,
+    target: Option<&str>,
+    owned: bool,
     observed: Option<&str>,
 ) -> Result<(), PlatformError> {
-    if approved.is_some_and(|approved| observation_matches_approved(approved, observed)) {
+    if target.is_some_and(|target| observation_matches_target(target, owned, observed)) {
         return Ok(());
     }
     Err(refused(
@@ -1201,25 +1583,22 @@ pub(super) fn ensure_observation_matches(
     ))
 }
 
-/// Whether an observation's `target_ref` names the approved target or a window that may stand
-/// in for it (a same-process dialog or popup that was in front during the observation).
-fn observation_matches_approved(approved: &str, observed: Option<&str>) -> bool {
+/// Whether an observation's `target_ref` names the target or a window that may stand in for it
+/// (see `window_serves_target`) that was in front during the observation.
+fn observation_matches_target(target: &str, owned: bool, observed: Option<&str>) -> bool {
     let Some(observed) = observed else {
         return false;
     };
-    if observed == approved {
+    if observed == target {
         return true;
     }
-    let (Ok(approved), Ok(observed)) = (lookup(approved), lookup(observed)) else {
-        return false;
-    };
-    let (Ok(target), Ok(window)) = (
-        window_facts(HWND(approved.identity.hwnd as *mut std::ffi::c_void)),
-        window_facts(HWND(observed.identity.hwnd as *mut std::ffi::c_void)),
-    ) else {
-        return false;
-    };
-    accepts_same_process(&target, approved.identity.shell_host, &window)
+    lookup(observed).is_ok_and(|observed| {
+        window_serves_target(
+            target,
+            owned,
+            HWND(observed.identity.hwnd as *mut std::ffi::c_void),
+        )
+    })
 }
 
 /// Counts foreground changes, window destruction and desktop switches. Equal values at two
@@ -1662,41 +2041,162 @@ mod tests {
             facts(98, 3, "fixture", 1),
             facts(97, 3, POPUP_MENU_CLASS, 1),
         ] {
-            assert_recoverable(check(&window, None), "no longer foreground");
+            assert_recoverable(check(&window, None), "not in the foreground");
         }
     }
 
     #[test]
-    fn a_foreign_foreground_refusal_says_whether_the_target_owns_it() {
-        let owned = |window: &WindowFacts| match foreground_refusal(&target_facts(), window) {
+    fn a_foreign_foreground_refusal_says_whether_the_session_can_address_it() {
+        let refusal = |owned, addressable| match foreground_refusal(98, owned, addressable) {
             PlatformError::TargetRefused {
                 cause: RefusalCause::NotForeground,
                 foreground: Some(holder),
                 reason,
             } => {
-                assert_eq!(holder.process_id, window.pid);
-                (holder.owned_by_target, reason)
+                assert_eq!(holder.process_id, 98);
+                assert_eq!(
+                    (holder.owned_by_target, holder.addressable),
+                    (owned, addressable)
+                );
+                reason
             }
             other => panic!("unexpected refusal {other:?}"),
         };
-        // A file dialog the target opened from a helper process: only a session of its own works.
-        let (is_owned, reason) = owned(&facts(98, 3, "#32770", 1));
-        assert!(is_owned);
-        assert!(reason.contains("begin_control_session"), "{reason}");
+        // A file dialog the target opened from a helper process: name it in the same session.
+        let reason = refusal(true, true);
+        assert!(
+            reason.contains("error.details.foreground.target_ref"),
+            "{reason}"
+        );
+        assert!(reason.contains("same session"), "{reason}");
+        // Owned, but at another integrity level, with UI Access or on another desktop.
+        let reason = refusal(true, false);
+        assert!(reason.contains("cannot send it input"), "{reason}");
         // An unrelated window: focus_window brings the target back.
-        let (is_owned, reason) = owned(&facts(99, 3, "fixture", 99));
-        assert!(!is_owned);
+        let reason = refusal(false, false);
         assert!(reason.contains("focus_window"), "{reason}");
-        // A sibling: the target and the window share an owner, but the target owns nothing.
-        let owned_target = facts(5, 2, "#32770", 1);
-        let PlatformError::TargetRefused {
-            foreground: Some(sibling),
-            ..
-        } = foreground_refusal(&owned_target, &facts(97, 3, "#32770", 1))
-        else {
-            panic!("expected a refusal naming the foreground");
+    }
+
+    #[test]
+    fn only_a_failure_of_the_approved_window_ends_the_session_of_an_owned_action() {
+        let refusals = || {
+            [
+                Failure::Fatal(owned_window_closed()),
+                Failure::Fatal(not_owned("synthetic")),
+                Failure::Recoverable(refused(RefusalCause::NotForeground, "synthetic")),
+                Failure::Moved {
+                    from: [0; 4],
+                    to: [1; 4],
+                },
+            ]
         };
-        assert!(!sibling.owned_by_target);
+        for failure in refusals() {
+            let control = MutationControl::default();
+            let result = conclude_owned(
+                &control,
+                "unknown-approved",
+                "unknown-owned",
+                Err(OwnedFailure::Owned(failure)),
+            );
+            assert!(result.is_err());
+            control
+                .check_target()
+                .expect("a failure of the named window keeps the session");
+        }
+        let control = MutationControl::default();
+        let result = conclude_owned(
+            &control,
+            "unknown-approved",
+            "unknown-owned",
+            Err(OwnedFailure::Approved(Failure::Fatal(invalid("synthetic")))),
+        );
+        assert!(result.is_err());
+        assert!(
+            control.check_target().is_err(),
+            "the approved window changed"
+        );
+        assert!(conclude_owned(&control, "a", "b", Ok(())).is_ok());
+        assert_eq!(
+            owned_window_closed().reason_code(),
+            Some("owned_window_closed")
+        );
+        assert_eq!(not_owned("x").reason_code(), Some("not_owned_window"));
+    }
+
+    /// An owner table for `owner_chain_reaches`: `(window, owner)` pairs, with no entry for a window
+    /// without an owner.
+    fn walk(owners: &[(usize, usize)], window: usize, ancestor: usize) -> bool {
+        owner_chain_reaches(window, ancestor, |hwnd| {
+            owners
+                .iter()
+                .find(|(window, _)| *window == hwnd)
+                .map(|(_, owner)| *owner)
+        })
+    }
+
+    #[test]
+    fn the_owner_walk_finds_direct_and_distant_owners_and_never_siblings() {
+        // 1 is the approved window. 2 is its dialog, 3 a dialog of that dialog, and 4 shares 2's
+        // owner without being owned by 2. 5 is unowned.
+        let owners = [(2, 1), (3, 2), (4, 1)];
+        assert!(walk(&owners, 2, 1), "a direct owner");
+        assert!(walk(&owners, 3, 1), "through two owners");
+        assert!(walk(&owners, 3, 2));
+        assert!(!walk(&owners, 4, 2), "a sibling is not owned");
+        assert!(!walk(&owners, 2, 4));
+        assert!(!walk(&owners, 5, 1), "an unowned window");
+        assert!(!walk(&owners, 1, 1), "a window does not own itself");
+        assert!(!walk(&owners, 1, 2), "the owner is not owned by its dialog");
+    }
+
+    #[test]
+    fn the_owner_walk_is_bounded_and_survives_cycles() {
+        // Owners can change while the walk runs, so a chain can loop.
+        let cycle = [(2, 3), (3, 4), (4, 2)];
+        assert!(!walk(&cycle, 2, 1));
+        assert!(
+            walk(&cycle, 2, 4),
+            "an owner before the loop closes is found"
+        );
+        let back_to_start = [(2, 2)];
+        assert!(!walk(&back_to_start, 2, 1));
+        // A chain longer than the bound does not reach its top.
+        let long: Vec<_> = (2..=MAX_OWNERS + 3)
+            .map(|window| (window, window + 1))
+            .collect();
+        assert!(
+            walk(&long, 2, MAX_OWNERS + 1),
+            "the last owner within the bound"
+        );
+        assert!(!walk(&long, 2, MAX_OWNERS + 4), "past the bound");
+        // Calls stop at the bound, too.
+        let mut calls = 0;
+        assert!(!owner_chain_reaches(2, 1, |hwnd| {
+            calls += 1;
+            Some(hwnd + 1)
+        }));
+        assert_eq!(calls, MAX_OWNERS);
+    }
+
+    #[test]
+    fn an_addressed_owned_window_accepts_only_itself_its_own_dialogs_and_its_menus() {
+        // The addressed dialog is window 20 of process 9, owned by the approved window 1.
+        let owned = facts(20, 9, "#32770", 1);
+        assert!(accepts_owned(&owned, &owned, false));
+        // A confirmation that the dialog opens, in its process.
+        assert!(accepts_owned(&owned, &facts(21, 9, "#32770", 1), true));
+        // A popup menu of its process.
+        assert!(accepts_owned(
+            &owned,
+            &facts(22, 9, POPUP_MENU_CLASS, 22),
+            false
+        ));
+        // A sibling: the same process and root owner, not owned by the dialog.
+        assert!(!accepts_owned(&owned, &facts(23, 9, "#32770", 1), false));
+        // The approved window and its process, and another process the dialog owns.
+        assert!(!accepts_owned(&owned, &target_facts(), false));
+        assert!(!accepts_owned(&owned, &facts(24, 2, "#32770", 1), true));
+        assert!(!accepts_owned(&owned, &facts(25, 7, "#32770", 1), true));
     }
 
     #[test]
@@ -1726,7 +2226,7 @@ mod tests {
                 &facts(99, 3, "fixture", 99),
                 Some(&hit(facts(10, 2, "#32770", 1), 2)),
             ),
-            "no longer foreground",
+            "not in the foreground",
         );
     }
 
@@ -1868,7 +2368,7 @@ mod tests {
         run(&menu, None).unwrap();
         run(&target, Some(&hit(menu.clone(), 2))).unwrap();
         for foreign in [&taskbar, &other_folder, &desktop] {
-            assert_recoverable(run(foreign, None), "no longer foreground");
+            assert_recoverable(run(foreign, None), "not in the foreground");
             assert_recoverable(
                 run(&target, Some(&hit(foreign.clone(), 2))),
                 "different process",
@@ -1966,13 +2466,23 @@ mod tests {
         let mut cache = ScopeCache::default();
         let fixture = reference().identity;
         assert!(cache.identity(1, start).is_none());
-        cache.identity = Some((1, fixture.clone(), start));
+        cache.remember_identity(1, fixture.clone(), start);
         assert!(cache.identity(1, start + SCOPE_TTL / 2).is_some());
         assert!(
             cache.identity(2, start + SCOPE_TTL / 2).is_none(),
             "another window"
         );
+        // A second window, as an action addressed to an owned window checks, keeps the first.
+        cache.remember_identity(2, fixture.clone(), start);
+        assert!(cache.identity(1, start + SCOPE_TTL / 2).is_some());
+        assert!(cache.identity(2, start + SCOPE_TTL / 2).is_some());
         assert!(cache.identity(1, start + SCOPE_TTL).is_none(), "expired");
+
+        assert!(!cache.standing_verified(3, 4, start));
+        cache.remember_standing(3, 4, start);
+        assert!(cache.standing_verified(3, 4, start + SCOPE_TTL / 2));
+        assert!(!cache.standing_verified(4, 3, start), "the pair is ordered");
+        assert!(!cache.standing_verified(3, 4, start + SCOPE_TTL), "expired");
 
         assert!(!cache.integrity_verified(1, 2, start));
         cache.remember_integrity(1, 2, start);
@@ -2034,10 +2544,13 @@ mod tests {
     #[test]
     fn a_stale_text_observation_is_a_retryable_refusal_that_keeps_the_session() {
         for (approved, observed) in [(Some("approved"), None), (None, Some("approved"))] {
-            let error = ensure_observation_matches(approved, observed).unwrap_err();
-            assert_eq!(error.reason_code(), Some("observation_stale"));
-            assert!(error.retryable());
+            for owned in [false, true] {
+                let error = ensure_observation_matches(approved, owned, observed).unwrap_err();
+                assert_eq!(error.reason_code(), Some("observation_stale"));
+                assert!(error.retryable());
+            }
         }
-        assert!(ensure_observation_matches(Some("approved"), Some("approved")).is_ok());
+        assert!(ensure_observation_matches(Some("approved"), false, Some("approved")).is_ok());
+        assert!(ensure_observation_matches(Some("owned"), true, Some("owned")).is_ok());
     }
 }
