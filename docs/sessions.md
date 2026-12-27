@@ -3,6 +3,16 @@
 Input tools run inside a control session. A session reserves the desktop for one approved window
 and shows the user that an agent is in control.
 
+## Dialogs of another process
+
+A session keeps its one approved window from begin to end. Some applications show a dialog from another process, for example a browser's file dialog. Input that names the approved window is refused while such a dialog is in front, with `next_step` `switch_target` and the dialog's `target_ref` in `error.details.foreground`. The next action can name that `target_ref` instead, in the same session: no `end_control_session` and no new `begin_control_session`.
+
+- This works only for a window that the approved window owns, directly or through other owners, on the same virtual desktop, whose process runs at the approved process's integrity level without UI Access. Anything else is refused with `not_owned_window` and needs a session of its own.
+- It lasts one action. The next action that names the approved window goes to the approved window, and `get_server_status` reports the approved window as `approved_target_ref` throughout.
+- Such an action reports `input.owned_window: true`.
+- A dialog that closes, also after the last key of an action, never ends the session. Naming it once it closed is refused with `owned_window_closed`. A change of the approved window still ends the session, also during an action that names a dialog.
+- See [docs/tools.md](tools.md#owned-windows-of-another-process) for the checks and [SECURITY.md](../SECURITY.md) for the boundary.
+
 ## Lifecycle
 
 - The first input tool starts a session on its own. A one-shot action closes it after 8 seconds.

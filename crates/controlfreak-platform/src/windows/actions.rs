@@ -671,7 +671,7 @@ fn settle(
 /// Reads the approved window before input, unless `settle_ms` is 0 and nothing will be watched.
 fn settle_watch(control: &MutationControl, options: &ObservationOptions) -> Option<SettleWatch> {
     SettlePolicy::for_observation(options)?;
-    let window = super::target::approved_window_bounds(control);
+    let window = super::target::target_window_bounds(control);
     if options.region_use == controlfreak_core::RegionUse::Crop {
         return SettleWatch::begin(window);
     }

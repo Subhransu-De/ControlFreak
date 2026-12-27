@@ -183,18 +183,39 @@ impl ElementActionRequest {
     ///
     /// Returns `InvalidArgument` naming an empty reference.
     pub fn validate(&self) -> Result<(), PlatformError> {
-        for (argument, value) in [
-            ("target_ref", &self.target_ref),
-            ("element_ref", &self.element_ref),
-        ] {
-            if value.is_empty() {
-                return Err(PlatformError::InvalidArgument {
-                    argument: argument.to_owned(),
-                    reason: "must not be empty".to_owned(),
-                });
-            }
+        validate_references(&self.target_ref, &self.element_ref)
+    }
+}
+
+fn validate_references(target_ref: &str, element_ref: &str) -> Result<(), PlatformError> {
+    for (argument, value) in [("target_ref", target_ref), ("element_ref", element_ref)] {
+        if value.is_empty() {
+            return Err(PlatformError::InvalidArgument {
+                argument: argument.to_owned(),
+                reason: "must not be empty".to_owned(),
+            });
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+/// An element that `find_elements` returned for the session's window, to be found again for its
+/// current rectangle, for example to point at its centre.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocateElementRequest {
+    /// The session's approved window; the element reference must have been issued for it.
+    pub target_ref: String,
+    pub element_ref: String,
+}
+
+impl LocateElementRequest {
+    /// Checks the references before the desktop is touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` naming an empty reference.
+    pub fn validate(&self) -> Result<(), PlatformError> {
+        validate_references(&self.target_ref, &self.element_ref)
     }
 }
 
@@ -284,6 +305,17 @@ pub struct ElementBounds {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl ElementBounds {
+    /// The display-local pixel at the rectangle's centre, the one `find_elements` places it on a
+    /// display by. `None` when that pixel lies left of or above the display's origin.
+    #[must_use]
+    pub fn center(&self) -> Option<(u32, u32)> {
+        let axis =
+            |origin: i32, size: u32| u32::try_from(i64::from(origin) + i64::from(size / 2)).ok();
+        Some((axis(self.x, self.width)?, axis(self.y, self.height)?))
+    }
 }
 
 #[expect(
@@ -466,6 +498,30 @@ mod tests {
                 Err(PlatformError::InvalidArgument { argument: named, .. }) if named == argument
             ));
         }
+        let locate = LocateElementRequest {
+            target_ref: "target-1".into(),
+            element_ref: String::new(),
+        };
+        assert!(matches!(
+            locate.validate(),
+            Err(PlatformError::InvalidArgument { argument, .. }) if argument == "element_ref"
+        ));
+    }
+
+    #[test]
+    fn an_elements_center_is_display_local_and_never_negative() {
+        let bounds = |x, y, width, height| ElementBounds {
+            display_id: "primary".into(),
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(bounds(100, 200, 80, 25).center(), Some((140, 212)));
+        // Partly left of the display, centre still on it.
+        assert_eq!(bounds(-30, 0, 80, 1).center(), Some((10, 0)));
+        assert_eq!(bounds(-50, 0, 80, 10).center(), None);
+        assert_eq!(bounds(0, -9, 10, 10).center(), None);
     }
 
     #[test]

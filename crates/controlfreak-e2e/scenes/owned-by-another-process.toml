@@ -1,0 +1,10 @@
+description = "A window and a window it owns from another process, as a browser and the file dialog it shows from a helper process"
+
+[[window]]
+key = "owner"
+
+[[window]]
+key = "owned"
+color = "4682B4"
+position = [120, 220]
+owner = "owner"

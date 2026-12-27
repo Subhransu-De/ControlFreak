@@ -31,6 +31,7 @@ The fixture writes every key, character, click and activation it receives to its
 | `window.busy_drain_ms` | `0` | When above 0, at most 1000: the fixture stays busy this many milliseconds whenever a message arrives, then takes every queued keystroke before translating any, like a busy UI framework. |
 | `window.clip_cursor` | `false` | While the window is active, the fixture confines the pointer to the left half of its client area with `ClipCursor`, as games and remote viewers do, and reports that rectangle as `clip` in its ready line. |
 | `window.popup_on_ping` | `false` | A press of the fixture's button also opens an untitled popup owned by the window, of class `ControlFreakFixturePopup`, and brings it to the foreground, as a popup menu does. |
+| `window.owner` | none | The key of an earlier window of the scene. The fixture's window is then owned by that window, from its own process, as a browser's file dialog shown from a helper process is. |
 
 Scenes are compiled into the harness, so a run does not depend on the working directory. Unknown fields, duplicate keys and invalid colors are refused when the scene loads.
 
@@ -93,6 +94,16 @@ This is the "application that opens a popup menu" desk. A popup menu has no titl
 | Task | What happens |
 | --- | --- |
 | `smoke/untitled-popup-described` | Clicks the button with `observation.mode` `none` and waits for the popup. Checks `observation.foreground_window` is `{"id": null, "class_name": "ControlFreakFixturePopup", "process_id": <fixture pid>, "same_process_as_target": true}`, with no title, and that `input.target_remained_foreground` is `true`. |
+
+## owned-by-another-process
+
+Two windows of two processes: `owner` (green) at `[10, 140]`, and `owned` (blue) at `[120, 220]`, which `owner` owns.
+
+This is the "browser and its file dialog" desk. The dialog belongs to another process than the window that owns it, so a session on `owner` refuses input that names `owner` while `owned` is in front, and takes input that names `owned`.
+
+| Task | What happens |
+| --- | --- |
+| `smoke/owned-window-addressed` | Begins a session on `owner` and focuses `owned` by its `target_ref` in that session. Checks that typing into `owner` is refused with `not_foreground`, `not_started` and `next_step` `switch_target`, naming `owned` with `owned_by_target` and `addressable`. Types `B2` into `owned` by its `target_ref` and checks its log and `input.owned_window`. Closes `owned` through the fixture (`--close-window`), waits until it is no longer listed, focuses `owner` and types `A1` without a new session. Checks `owner` received exactly `A1` and the session still reports `owner` as `approved_target_ref`. |
 
 ## covered
 
