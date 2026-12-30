@@ -12,7 +12,7 @@ use windows::{
         Foundation::{FILETIME, HANDLE},
         Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
-            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel, TokenUIAccess,
         },
         System::{
             Diagnostics::ToolHelp::{
@@ -129,6 +129,29 @@ impl Token {
             return Err("TokenElevation returned a truncated record".to_owned());
         }
         Ok(elevation.TokenIsElevated != 0)
+    }
+
+    /// Whether the process may drive the user interface of higher-integrity processes, as
+    /// assistive technology with the UI Access manifest attribute does.
+    pub fn has_ui_access(&self) -> Result<bool, String> {
+        let mut ui_access = 0_u32;
+        let mut returned = 0;
+        // SAFETY: This class of information is a DWORD; the output is a writable one, and the
+        // length is its size.
+        unsafe {
+            GetTokenInformation(
+                raw(&self.0),
+                TokenUIAccess,
+                Some((&raw mut ui_access).cast::<c_void>()),
+                u32::try_from(size_of::<u32>()).unwrap_or(0),
+                &raw mut returned,
+            )
+        }
+        .map_err(|error| format!("TokenUIAccess query failed: {error}"))?;
+        if usize::try_from(returned).unwrap_or(0) < size_of::<u32>() {
+            return Err("TokenUIAccess returned a truncated record".to_owned());
+        }
+        Ok(ui_access != 0)
     }
 
     /// The last part of the security identifier that names the integrity level.
