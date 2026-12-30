@@ -44,12 +44,21 @@ Usage:
   controlfreak --tools a,b,c         Serve only these tools (names from --print-tools)
   controlfreak --print-capabilities  Print the platform capability declaration
   controlfreak --print-tools         Print tool descriptions and the full JSON schemas
+  controlfreak --licenses            Print the license and third-party notices
   controlfreak --help                Show this help
   controlfreak --version             Show the version
 
 --profile and --tools may be combined; every --tools name must then be a tool that
 --profile observe serves. get_server_status, end_control_session and stop_desktop_work
 are served in every profile. An invalid value stops the server at startup.";
+
+/// The license and the notices the embedded fonts require with every copy, so the portable EXE
+/// carries them without the files that the installer and the ZIP ship beside it.
+const LICENSES: &str = concat!(
+    include_str!("../../../LICENSE"),
+    "\n",
+    include_str!("../../../THIRD-PARTY-NOTICES.md")
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -58,6 +67,7 @@ enum Command {
     UiaHelper,
     PrintCapabilities,
     PrintTools,
+    Licenses,
     Help,
     Version,
 }
@@ -115,6 +125,10 @@ async fn try_main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 "{}",
                 serde_json::to_string_pretty(&controlfreak_mcp::full_tool_definitions())?
             );
+            Ok(())
+        }
+        Command::Licenses => {
+            println!("{LICENSES}");
             Ok(())
         }
         Command::Help => {
@@ -180,6 +194,7 @@ fn parse_options(arguments: impl IntoIterator<Item = String>) -> io::Result<Opti
             "--uia-helper" => Command::UiaHelper,
             "--print-capabilities" => Command::PrintCapabilities,
             "--print-tools" => Command::PrintTools,
+            "--licenses" => Command::Licenses,
             "--help" | "-h" => Command::Help,
             "--version" | "-V" => Command::Version,
             _ => {
@@ -568,6 +583,21 @@ mod tests {
         assert_eq!(options.command, Command::PrintTools);
         for other in ["--print-capabilities", "--help"] {
             assert!(parse_options(["--print-tools".to_owned(), other.to_owned()]).is_err());
+        }
+    }
+
+    #[test]
+    fn licenses_carry_the_embedded_font_notices() {
+        let options = parse_options(["--licenses".to_owned()]).unwrap();
+        assert_eq!(options.command, Command::Licenses);
+        assert!(parse_options(["--licenses".to_owned(), "--help".to_owned()]).is_err());
+        for notice in [
+            "MIT License",
+            "## Inter",
+            "## Shantell Sans",
+            "SIL OPEN FONT LICENSE",
+        ] {
+            assert!(LICENSES.contains(notice), "{notice} is missing");
         }
     }
 

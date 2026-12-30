@@ -11,6 +11,20 @@ versioned section and uses that section for the corresponding GitHub Release not
 
 ### Added
 
+- `run_actions` `click` steps accept `element_ref` from `find_elements` instead of a point. The server finds the element again when the step runs and clicks the centre of its current rectangle, with every pointer check. A stale or foreign reference refuses the batch before any input.
+- `run_actions` has a `move` step that takes the same points as `click`. A batch of moves and waits is allowed, so hovering and capturing `observation.region` reads a tooltip in one call. A batch of waits alone is still refused.
+
+### Changed
+
+- A session can send input to a window that its approved window owns from another process, such as a browser's file dialog, by naming that window's `target_ref` in the action, with no end and begin around each dialog. It needs the same virtual desktop, the same integrity level and no UI Access, checked before every input batch. A `not_foreground` refusal names the window in front in `error.details.foreground` (`target_ref`, `owned_by_target`, `addressable`), and `next_step` is the new `switch_target` when the session can address it. The result says `input.owned_window: true`, the approved window does not change, and the dialog closing never ends the session. Other windows are refused with `not_owned_window`, a closed one with `owned_window_closed`.
+- An unknown key name that comes from splitting a chord such as `ctrl++` on `+` gets advice on the key to send instead of the list of every key name.
+- A failed `act_on_element` pattern call says that some applications offer a pattern they do not carry out, and to click inside the element's bounds if it did not change. Chromium's tab group headers offer expand but ignore it.
+
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- Releases include `ControlFreak-<version>-portable.exe`, the MCP server as a single file. Save it anywhere and point your MCP client at it, with nothing to install. The installer and the ZIP are unchanged. `controlfreak --licenses` prints the license and third-party notices.
 - Input actions can watch a small region for changes. `run_actions` accepts a final wait before capture, `scroll_mouse` can read text after scrolling, and `find_elements` can stop at the first match.
 - Interrupted input reports `next_step`. A stop during verification still tells the client to stop, with the cause in `warning_reason` when all input was sent. Desktop availability, worker queue time and helper reuse are easier to diagnose.
 

@@ -478,6 +478,22 @@ mod tests {
     }
 
     #[test]
+    fn a_chord_split_on_plus_gets_advice_on_the_key_to_send() {
+        // `"ctrl++"` split on '+' gives empty names, and '+' itself is no key.
+        for (keys, advice) in [
+            (json!(["ctrl", "", ""]), "split on '+'"),
+            (json!(["ctrl", "+"]), "'equals'"),
+            (json!(["ctrl", "plus"]), "'numpad_add'"),
+        ] {
+            let (message, details) =
+                refusal::<PressKeysInput>(json!({"target_ref": TARGET, "keys": keys}));
+            assert_eq!(details["path"], "keys[1]", "{details}");
+            assert!(message.contains(advice), "{message}");
+            assert!(!message.contains("valid names"), "{message}");
+        }
+    }
+
+    #[test]
     fn a_key_hint_keeps_its_suggestion_but_not_the_typed_name() {
         let (message, details) = refusal::<PressKeysInput>(
             json!({"target_ref": TARGET, "keys": ["ctrl", "my-secret-key"]}),
