@@ -1,4 +1,4 @@
-use controlfreak_core::{IntegrityLevel, PlatformError, SecurityContext};
+use controlfreak_core::{IntegrityLevel, PlatformError, RefusalCause, SecurityContext};
 use windows::Win32::Foundation::{HWND, POINT};
 
 use controlfreak_win32::{
@@ -82,6 +82,58 @@ pub(super) fn ensure_point_integrity(operation: &str, point: POINT) -> Result<()
         Some(root) if root != target => ensure_window_integrity(operation, root),
         _ => Ok(()),
     }
+}
+
+/// What the owned-window rule compares between the process of the session's approved window and
+/// the process of a window it owns: the integrity level, and whether the process has UI Access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Standing {
+    rid: u32,
+    ui_access: bool,
+}
+
+/// The standing of process `process_id`, read from its token.
+pub(super) fn process_standing(process_id: u32) -> Result<Standing, String> {
+    let process = Process::open(process_id)
+        .map_err(|error| format!("could not open process {process_id}: {error}"))?;
+    let token = process.token()?;
+    Ok(Standing {
+        rid: token.integrity_rid()?,
+        ui_access: token.has_ui_access()?,
+    })
+}
+
+/// Whether a window of the `owned` process may take input that a session on a window of the
+/// `approved` process addresses to it. The two must run at exactly the same integrity level, so
+/// the window cannot reach anything that a session on the owner could not, and the owned process
+/// must not have UI Access, which lets a process drive higher-integrity windows. A standing that
+/// cannot be read refuses.
+pub(super) fn ensure_same_standing(
+    operation: &str,
+    approved: Result<Standing, String>,
+    owned: Result<Standing, String>,
+) -> Result<(), PlatformError> {
+    let unreadable = |reason: String| PlatformError::TargetIntegrityUnavailable {
+        operation: operation.to_owned(),
+        reason,
+    };
+    let approved = approved
+        .map_err(|reason| unreadable(format!("the approved window's process: {reason}")))?;
+    let owned =
+        owned.map_err(|reason| unreadable(format!("the named window's process: {reason}")))?;
+    if owned.rid != approved.rid {
+        return Err(PlatformError::refused(
+            RefusalCause::NotOwnedWindow,
+            "the named window's process runs at another integrity level than the approved window's, so this session cannot send it input",
+        ));
+    }
+    if owned.ui_access {
+        return Err(PlatformError::refused(
+            RefusalCause::NotOwnedWindow,
+            "the named window's process has UI Access, so this session cannot send it input",
+        ));
+    }
+    Ok(())
 }
 
 fn current_process_integrity() -> Result<TokenIntegrity, String> {
@@ -171,6 +223,41 @@ mod tests {
         let low = token_integrity_from_level(IntegrityLevel::Low);
         assert!(validate_integrity_boundary("test", 7, medium, medium).is_ok());
         assert!(validate_integrity_boundary("test", 7, medium, low).is_ok());
+    }
+
+    #[test]
+    fn an_owned_window_needs_the_same_integrity_level_and_no_ui_access() {
+        let standing = |level, ui_access| {
+            Ok(Standing {
+                rid: token_integrity_from_level(level).rid,
+                ui_access,
+            })
+        };
+        let medium = || standing(IntegrityLevel::Medium, false);
+        assert!(ensure_same_standing("test", medium(), medium()).is_ok());
+        // The owner's UI Access does not matter; only the window that receives input.
+        assert!(
+            ensure_same_standing("test", standing(IntegrityLevel::Medium, true), medium()).is_ok()
+        );
+        for owned in [
+            standing(IntegrityLevel::High, false),
+            standing(IntegrityLevel::Low, false),
+            standing(IntegrityLevel::Medium, true),
+        ] {
+            let error = ensure_same_standing("test", medium(), owned).unwrap_err();
+            assert_eq!(error.reason_code(), Some("not_owned_window"), "{error}");
+            assert!(!error.retryable());
+        }
+        // A token that cannot be read refuses, on either side.
+        for (owner, owned) in [
+            (Err("denied".to_owned()), medium()),
+            (medium(), Err("denied".to_owned())),
+        ] {
+            assert!(matches!(
+                ensure_same_standing("test", owner, owned),
+                Err(PlatformError::TargetIntegrityUnavailable { .. })
+            ));
+        }
     }
 
     #[test]

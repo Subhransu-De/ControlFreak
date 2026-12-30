@@ -264,6 +264,23 @@ fn edit_distance(left: &str, right: &str) -> usize {
     row[right.len()]
 }
 
+/// Advice for the names that come from writing a chord as text, such as `"ctrl++"` split on `+`:
+/// an empty name, or a plus sign, which is no key of its own on a US layout.
+fn chord_hint(value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Some(
+            "the name is empty, which happens when a chord such as 'ctrl++' is split on '+'; give each key as its own item, such as [\"ctrl\", \"equals\"]",
+        )
+    } else if trimmed == "+" || normalize(trimmed) == "plus" {
+        Some(
+            "'+' is Shift with 'equals' on a US layout, so zoom in is [\"ctrl\", \"equals\"]; the keypad key is 'numpad_add'",
+        )
+    } else {
+        None
+    }
+}
+
 impl Serialize for Key {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -280,14 +297,16 @@ impl<'de> Deserialize<'de> for Key {
     {
         let value = String::deserialize(deserializer)?;
         Self::from_name(&value).ok_or_else(|| {
-            let hint = Self::nearest_name(&value).map_or_else(
-                || {
+            let hint = chord_hint(&value)
+                .map(str::to_owned)
+                .or_else(|| {
+                    Self::nearest_name(&value).map(|name| format!("did you mean '{name}'?"))
+                })
+                .unwrap_or_else(|| {
                     let names: Vec<&str> =
                         Self::ALL.iter().map(|key| key.canonical_name()).collect();
                     format!("valid names: {}", names.join(", "))
-                },
-                |name| format!("did you mean '{name}'?"),
-            );
+                });
             // The name is not repeated: the error must not echo what the client sent.
             de::Error::custom(format!(
                 "unknown key; key names are case-insensitive; {hint}"

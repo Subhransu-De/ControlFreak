@@ -109,6 +109,9 @@ impl Binaries {
         if spec.popup_on_ping {
             command.arg("--popup-on-ping");
         }
+        if let Some(owner) = &spec.owner {
+            command.args(["--owner-title", &format!("CFE2E {owner} {unique}")]);
+        }
         let child = command
             .spawn()
             .map_err(|error| format!("cannot open fixture {}: {error}", spec.key))?;
