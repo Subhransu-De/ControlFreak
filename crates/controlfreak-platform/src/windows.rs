@@ -1,8 +1,5 @@
-#![deny(unsafe_code)]
-
 use std::{
     ffi::c_void,
-    mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, OnceLock,
@@ -32,33 +29,18 @@ use controlfreak_core::{
     WindowScreenshot, WindowWaitResult,
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT},
-    Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-    Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
-        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
-        GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
-        MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
-    },
-    System::Com::{CLSCTX_ALL, CoCreateInstance},
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::HMONITOR,
     UI::{
         Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
-            MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-            MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-            MOUSEINPUT, SendInput, VIRTUAL_KEY,
+            KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
         },
-        Shell::{IVirtualDesktopManager, VirtualDesktopManager},
-        WindowsAndMessaging::{
-            EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
-            GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
-            SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindowAsync, WS_EX_TOOLWINDOW,
-        },
+        WindowsAndMessaging::{MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW},
     },
 };
-use windows::core::BOOL;
 mod actions;
 mod activation;
 mod activation_helper;
@@ -79,12 +61,15 @@ mod environment;
 mod glow;
 mod indicator;
 mod input;
+mod mark;
+mod pen;
 mod privilege;
 mod process;
 mod settle;
 mod shell;
 mod stop;
 mod win32;
+pub use mark::Mark;
 pub use stop::{SessionSignals, UserStop};
 
 pub use arbitration::DesktopArbitrator;
@@ -150,8 +135,7 @@ use desktop::{
     ensure_dpi_awareness, enumerate_displays, enumerate_window_candidates, enumerate_windows,
     find_display, find_display_at_point, find_window, foreground_window_handle, initialize_com,
     issue_candidate, resolve_window_reference, restore_window, validate_window_wait,
-    virtual_desktop_manager, window_desktop_id, window_info, window_is_on_current_desktop,
-    window_matches,
+    virtual_desktops, window_info, window_matches,
 };
 use environment::ensure_interactive_input_desktop;
 use input::{
@@ -246,6 +230,8 @@ pub struct Backend {
     element_refs: uia::ElementRefs,
     accessibility: Mutex<AccessibilityState>,
     security_context: SecurityContext,
+    /// Tells the session tab and the glow helper what an action does. `None` without an indicator.
+    signals: Option<Arc<SessionSignals>>,
 }
 
 /// What the UI Automation helper last showed about the accessibility capability.
@@ -259,9 +245,15 @@ enum AccessibilityState {
 }
 
 struct NativeActivation<'a> {
-    /// The session's approved target. The window being activated is `window_id`, which is the
-    /// target itself or a window of the same process (a dialog of the approved application).
+    /// The window this activation serves: the session's approved target, or, when `owned`, the
+    /// window it owns that this action addresses. The window being activated is `window_id`,
+    /// which is that window itself or, for the approved target, a window of the same process (a
+    /// dialog of the approved application).
     approved_id: &'a str,
+    /// `window_id` is a window the approved one owns, addressed by this action only (see
+    /// `target::admit_owned`). It is checked again on every poll, and its closing never ends the
+    /// session's approval.
+    owned: bool,
     window_id: &'a str,
     hwnd: HWND,
     /// The window in front when activation began, kept as a plain handle: that window may be one
@@ -311,7 +303,9 @@ impl NativeActivation<'_> {
         match answer {
             activation_helper::HelperAnswer::Accepted => {
                 control.dispatch_accepted(0);
-                target::arm_if_foreground(self.approved_id)?;
+                if !self.owned {
+                    target::arm_if_foreground(self.approved_id)?;
+                }
                 Ok(true)
             }
             activation_helper::HelperAnswer::Refused
@@ -333,7 +327,12 @@ impl activation::Activation for NativeActivation<'_> {
         self.control.check_target()?;
         self.control.check("focus_window")?;
         find_window(self.window_id).map_err(|_| {
-            if self.window_id == self.approved_id {
+            if self.owned {
+                PlatformError::refused(
+                    controlfreak_core::RefusalCause::OwnedWindowClosed,
+                    "the window this action names no longer exists; the session keeps its approved window",
+                )
+            } else if self.window_id == self.approved_id {
                 PlatformError::TargetInvalidated {
                     reason: "the approved window no longer exists".into(),
                 }
@@ -344,6 +343,9 @@ impl activation::Activation for NativeActivation<'_> {
                 }
             }
         })?;
+        if self.owned {
+            target::admit_owned(self.control, self.window_id)?;
+        }
         Backend::ensure_window_input_target("focus_window", self.hwnd)?;
         let foreground = foreground_window_handle();
         if foreground.is_invalid() {
@@ -357,7 +359,7 @@ impl activation::Activation for NativeActivation<'_> {
         // Another window of the approved application (it opened a dialog, or Windows handed it
         // activation) is not a change of owner; only another process taking the foreground is.
         if foreground != self.initial_foreground
-            && !target::window_serves_target(self.approved_id, foreground)
+            && !target::window_serves_target(self.approved_id, self.owned, foreground)
         {
             return Err(PlatformError::refused(
                 controlfreak_core::RefusalCause::ForegroundChanged,
@@ -391,7 +393,9 @@ impl activation::Activation for NativeActivation<'_> {
         let accepted = activate_window(self.hwnd);
         if accepted {
             self.control.dispatch_accepted(0);
-            target::arm_if_foreground(self.approved_id)?;
+            if !self.owned {
+                target::arm_if_foreground(self.approved_id)?;
+            }
             return Ok(true);
         }
         self.control.dispatch_rejected(previous);
@@ -426,6 +430,7 @@ impl Backend {
             element_refs: uia::ElementRefs::default(),
             accessibility: Mutex::new(AccessibilityState::NotAsked),
             security_context,
+            signals: None,
         }
     }
 
@@ -444,6 +449,13 @@ impl Backend {
     #[must_use]
     pub fn with_uia_helper(mut self, command: OcrHelperCommand) -> Self {
         self.uia_helper = Some(command);
+        self
+    }
+
+    /// Reports what each action does to `signals`, for the words on the line and the marks.
+    #[must_use]
+    pub fn with_signals(mut self, signals: Option<Arc<SessionSignals>>) -> Self {
+        self.signals = signals;
         self
     }
 
@@ -534,6 +546,13 @@ impl BackendMetadata for Backend {
         let (hwnd, _) = target::resolve(target)?;
         Self::ensure_window_input_target("approve_target", hwnd)?;
         target::arm_if_foreground(target)
+    }
+    fn validate_owned_target(
+        &self,
+        target: &str,
+        control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        target::admit_owned(control, target)
     }
     fn record_target_evidence(&self, control: &MutationControl) {
         let _timer = controlfreak_core::timing::start("target_evidence");
@@ -681,7 +700,7 @@ impl DisplayBackend for Backend {
                 region.height,
             )?;
             if options.region_use != controlfreak_core::RegionUse::Crop {
-                capture::check_watch_bounds(target::approved_window_bounds(control), bounds)?;
+                capture::check_watch_bounds(target::target_window_bounds(control), bounds)?;
             }
         }
         Ok(())
@@ -1028,12 +1047,13 @@ impl OcrBackend for Backend {
         let input_generation = self.input_generation.load(Ordering::Acquire);
         let ocr = self.recognize_text(&request.region, control)?;
         target::validate(control, "click_text", None)?;
-        // The observation must have been taken with the approved window, or a window of its own
-        // process such as a dialog, in front and unchanged. If not, the text may belong to
+        // The observation must have been taken with the window the click addresses, or a window
+        // that may stand in for it such as a dialog of its process, in front and unchanged. If not, the text may belong to
         // something else, so this click is refused; the session itself stays valid because every
         // action re-checks the live foreground.
         target::ensure_observation_matches(
-            control.approved_target().as_deref(),
+            control.input_target().as_deref(),
+            control.addressed_target().is_some(),
             ocr.target_ref.as_deref(),
         )?;
         // Search result limits must not hide eligible lines from the uniqueness check.
@@ -1047,6 +1067,7 @@ impl OcrBackend for Backend {
         let x = candidate.x.saturating_add(candidate.width / 2);
         let y = candidate.y.saturating_add(candidate.height / 2);
         control.check("click_text")?;
+        let half = |length: u32| i32::try_from(length / 2).unwrap_or(0);
         let result = self.click_mouse_at_generation(
             &MouseClickRequest {
                 display_id: request.region.display_id.clone(),
@@ -1060,6 +1081,7 @@ impl OcrBackend for Backend {
             },
             control,
             Some(input_generation),
+            (half(candidate.width), half(candidate.height)),
         )?;
         Ok(ClickTextResult {
             matched_text: candidate,
@@ -1158,19 +1180,19 @@ impl WindowBackend for Backend {
 
     fn list_virtual_desktops(&self) -> Result<VirtualDesktopList, PlatformError> {
         ensure_dpi_awareness()?;
-        let _apartment = initialize_com()?;
-        let manager = virtual_desktop_manager()?;
-        let current_id = current_virtual_desktop_id(&manager);
+        let apartment = initialize_com()?;
+        let desktops = virtual_desktops(&apartment)?;
+        let current_id = current_virtual_desktop_id(&desktops);
         let (windows, truncated) = enumerate_windows()?;
         Ok(VirtualDesktopList::from_windows(
             WindowList { windows, truncated },
             current_id.as_deref(),
             |window| {
                 let (hwnd, _) = resolve_window_reference(&window.id).ok()?;
-                let desktop_id = window_desktop_id(&manager, hwnd).ok()?;
+                let desktop_id = desktops.desktop_of(hwnd).ok()?;
                 Some((
                     format!("{desktop_id:?}"),
-                    window_is_on_current_desktop(&manager, hwnd),
+                    desktops.is_on_current(hwnd).unwrap_or(false),
                 ))
             },
         ))
@@ -1183,20 +1205,29 @@ impl WindowBackend for Backend {
     ) -> Result<VirtualDesktopSwitchResult, PlatformError> {
         ensure_dpi_awareness()?;
         validate_observation(&request.observation)?;
+        // The approved window is what moves to another desktop; a window it owns is not addressed
+        // for that.
+        if control.addressed_target().is_some() {
+            return Err(PlatformError::InvalidArgument {
+                argument: "target_ref".to_owned(),
+                reason: "switch_virtual_desktop acts for the session's approved window; name it or omit target_ref".to_owned(),
+            });
+        }
         if request.steps == 0 || request.steps > MAX_DESKTOP_SWITCH_STEPS {
             return Err(PlatformError::InvalidArgument {
                 argument: "steps".to_owned(),
                 reason: format!("must be between 1 and {MAX_DESKTOP_SWITCH_STEPS}"),
             });
         }
-        let _apartment = initialize_com()?;
-        let manager = virtual_desktop_manager()?;
+        let apartment = initialize_com()?;
+        let desktops = virtual_desktops(&apartment)?;
         let _guard = self.lock_input(control)?;
+        self.begin(indicator::Doing::Working);
         ensure_interactive_input_desktop("switch_virtual_desktop")?;
         // Read under the input lock, so another of this server's actions cannot move the
         // foreground between this reading and the first shortcut.
         let before_window = desktop::foreground_window_handle();
-        let before = desktop::window_desktop(&manager, before_window);
+        let before = desktop::window_desktop(&desktops, before_window);
         input::send_desktop_switch_hops(
             request.direction,
             request.steps,
@@ -1216,10 +1247,10 @@ impl WindowBackend for Backend {
         )?;
         control.input_complete();
         target::evidence(control);
-        let after = desktop::foreground_desktop(&manager);
+        let after = desktop::foreground_desktop(&desktops);
         // After a switch to an empty desktop the foreground names no desktop, so whether the
         // starting desktop is still current is read through the window that was in front on it.
-        let before_left = desktop::start_desktop_left(&manager, before_window, before);
+        let before_left = desktop::start_desktop_left(&desktops, before_window, before);
         let observation = observe_foreground(&request.observation, control)
             .map_err(|error| error.after_input("switch_virtual_desktop"))?;
         // A missing reading the check above cannot settle leaves the transition unknown; the
@@ -1241,24 +1272,32 @@ impl WindowBackend for Backend {
         ensure_dpi_awareness()?;
         validate_observation(&request.observation)?;
         let _guard = self.lock_input(control)?;
+        self.begin(indicator::Doing::Working);
         ensure_interactive_input_desktop("focus_window")?;
         control.check("focus_window")?;
         let approved = control
             .approved_target()
             .ok_or_else(|| target::invalid("an approved target reference is required"))?;
-        let window = find_window(&request.window_id)?;
-        let (hwnd, process_id) = resolve_window_reference(&request.window_id)?;
+        // A named window other than the approved one that closed meanwhile costs only this action.
+        let named = |error| target::for_named_window(&approved, &request.window_id, error);
+        let window = find_window(&request.window_id).map_err(named)?;
+        let (hwnd, process_id) = resolve_window_reference(&request.window_id).map_err(named)?;
         // The approved window, or a window of its own process (one of its dialogs), by the same
-        // rule as the foreground and pointer checks; anything else needs a new session.
-        if approved != request.window_id && !target::window_serves_target(&approved, hwnd) {
-            return Err(target::invalid(
-                "focus target differs from the approved session target; focus_window accepts the approved window or a dialog of the same application",
-            ));
+        // rule as the foreground and pointer checks, or a window that the approved one owns,
+        // which this action then addresses as any input tool can; anything else needs a new
+        // session.
+        let owned =
+            approved != request.window_id && !target::window_serves_target(&approved, false, hwnd);
+        if owned {
+            target::admit_owned(control, &request.window_id)?;
+            control.address(&request.window_id);
         }
         Self::ensure_window_input_target("focus_window", hwnd)?;
+        let serves = if owned { &request.window_id } else { &approved };
 
         let mut driver = NativeActivation {
-            approved_id: &approved,
+            approved_id: serves,
+            owned,
             attempts: 0,
             window_id: &request.window_id,
             hwnd,
@@ -1282,7 +1321,9 @@ impl WindowBackend for Backend {
         let (_, elapsed_ms) = activation?;
         let attempts = driver.attempts;
         control.activation_progress(attempts, elapsed_ms);
-        target::arm_if_foreground(&approved)?;
+        if !owned {
+            target::arm_if_foreground(&approved)?;
+        }
         control.input_complete();
         target::evidence(control);
 
@@ -1448,6 +1489,13 @@ fn last_win32_error(operation: &str) -> PlatformError {
     win32_error(operation, &windows::core::Error::from_thread())
 }
 
+fn call_error(error: controlfreak_win32::CallError) -> PlatformError {
+    PlatformError::OperationFailed {
+        operation: error.call.to_owned(),
+        reason: error.reason,
+    }
+}
+
 fn win32_error(operation: &str, error: &windows::core::Error) -> PlatformError {
     PlatformError::OperationFailed {
         operation: operation.to_owned(),
@@ -1559,22 +1607,66 @@ impl controlfreak_core::AccessibilityBackend for Backend {
         };
         self.perform_element_action(request, control, &environment)
     }
+
+    fn check_element_ref_controlled(
+        &self,
+        request: &controlfreak_core::LocateElementRequest,
+        control: &MutationControl,
+    ) -> Result<(), PlatformError> {
+        self.with_uia_environment(|environment| {
+            uia::check_element_ref(request, control, environment, &self.element_refs)
+        })
+    }
+
+    fn locate_element_controlled(
+        &self,
+        request: &controlfreak_core::LocateElementRequest,
+        control: &MutationControl,
+    ) -> Result<controlfreak_core::ElementBounds, PlatformError> {
+        let _timer = controlfreak_core::timing::start("locate_element");
+        // The rectangle is in physical pixels only for a per-monitor aware process.
+        ensure_dpi_awareness()?;
+        self.with_uia_environment(|environment| {
+            uia::locate_element(request, control, environment, &self.element_refs)
+        })
+    }
+}
+
+impl Backend {
+    /// Runs `run` with the production UI Automation environment, or reports that this backend
+    /// has no helper.
+    fn with_uia_environment<T>(
+        &self,
+        run: impl FnOnce(&uia::HelperEnvironment<'_>) -> Result<T, PlatformError>,
+    ) -> Result<T, PlatformError> {
+        let Some(command) = &self.uia_helper else {
+            return Err(PlatformError::Unsupported {
+                operation: "element_ref".to_owned(),
+                reason: "this backend has no UI Automation helper".to_owned(),
+            });
+        };
+        let record = |outcome: Result<(), String>| self.record_accessibility(outcome);
+        run(&uia::HelperEnvironment {
+            command,
+            pool: &self.uia_helpers,
+            answered: &record,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(unsafe_code)]
-
     use controlfreak_core::{
         BaselineFailure, CaptureDisplayRequest, CaptureRegionRequest, CaptureWindowRequest,
         DisplayBackend, DisplayBounds, DisplayInfo, Key, MouseButton, MouseMoveRequest,
         MouseScrollRequest, ObservationOptions, OcrLine, OcrRegionRequest, OcrWord, PlatformError,
         PointerBackend, TextMatch, WaitForWindowRequest, WindowBackend, WindowBounds, WindowInfo,
     };
+    use controlfreak_win32::input::Input;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL,
+        KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     };
 
     use super::{
@@ -1762,24 +1854,34 @@ mod tests {
         worker.join().unwrap();
     }
 
-    fn mouse_flags(input: &INPUT) -> MOUSE_EVENT_FLAGS {
-        // SAFETY: Callers pass INPUT values built by this module with INPUT_MOUSE as their type.
-        unsafe { input.Anonymous.mi.dwFlags }
+    fn mouse(input: &Input) -> MOUSEINPUT {
+        match input {
+            Input::Mouse(mouse) => *mouse,
+            Input::Key(key) => panic!("a mouse event, not {key:?}"),
+        }
     }
 
-    fn mouse_data(input: &INPUT) -> u32 {
-        // SAFETY: Callers pass INPUT values built by this module with INPUT_MOUSE as their type.
-        unsafe { input.Anonymous.mi.mouseData }
+    fn key(input: &Input) -> KEYBDINPUT {
+        match input {
+            Input::Key(key) => *key,
+            Input::Mouse(mouse) => panic!("a key event, not {mouse:?}"),
+        }
     }
 
-    fn key_code(input: &INPUT) -> u16 {
-        // SAFETY: Callers pass INPUT values built by this module with INPUT_KEYBOARD as their type.
-        unsafe { input.Anonymous.ki.wVk.0 }
+    fn mouse_flags(input: &Input) -> MOUSE_EVENT_FLAGS {
+        mouse(input).dwFlags
     }
 
-    fn key_flags(input: &INPUT) -> KEYBD_EVENT_FLAGS {
-        // SAFETY: Callers pass INPUT values built by this module with INPUT_KEYBOARD as their type.
-        unsafe { input.Anonymous.ki.dwFlags }
+    fn mouse_data(input: &Input) -> u32 {
+        mouse(input).mouseData
+    }
+
+    fn key_code(input: &Input) -> u16 {
+        key(input).wVk.0
+    }
+
+    fn key_flags(input: &Input) -> KEYBD_EVENT_FLAGS {
+        key(input).dwFlags
     }
 
     #[test]
@@ -1812,8 +1914,11 @@ mod tests {
     fn modified_double_click_is_one_balanced_sequence() {
         let inputs = click_inputs(MouseButton::Left, 2, &[Key::Ctrl, Key::Shift]);
         assert_eq!(inputs.len(), 8);
-        let types: Vec<u32> = inputs.iter().map(|input| input.r#type.0).collect();
-        assert_eq!(types, [1, 1, 0, 0, 0, 0, 1, 1]);
+        let keys: Vec<bool> = inputs
+            .iter()
+            .map(|input| matches!(input, Input::Key(_)))
+            .collect();
+        assert_eq!(keys, [true, true, false, false, false, false, true, true]);
         assert_eq!(key_code(&inputs[0]), 0x11);
         assert_eq!(key_code(&inputs[1]), 0x10);
         assert_eq!(key_code(&inputs[6]), 0x10);

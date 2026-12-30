@@ -13,10 +13,7 @@ pub fn package(
     version: &str,
     expected_revision: Option<&str>,
 ) -> Result<()> {
-    for name in [
-        package::archive_name(version),
-        package::installer_name(version),
-    ] {
+    for name in package::artifact_names(version) {
         let expected = fs::read_to_string(directory.join(format!("{name}.sha256")))?;
         if expected.trim() != format!("{}  {name}", package::hash(&directory.join(&name))?) {
             return Err("Release artifact checksum mismatch".into());
@@ -36,7 +33,18 @@ pub fn package(
     if fs::read_to_string(output.join("version.txt"))?.trim() != version {
         return Err("Package version mismatch".into());
     }
-    server(&output.join("controlfreak.exe"), version, expected_revision)
+    server(&output.join("controlfreak.exe"), version, expected_revision)?;
+    // The portable EXE is the same server, run alone in an empty folder under its release name:
+    // its helpers relaunch it by that name and nothing beside it is needed.
+    let portable = directory.join(package::portable_name(version));
+    if package::hash(&portable)? != package::hash(&output.join("controlfreak.exe"))? {
+        return Err("Portable EXE and ZIP server differ".into());
+    }
+    let standalone = output.join("standalone");
+    fs::create_dir(&standalone)?;
+    let copy = standalone.join(package::portable_name(version));
+    fs::copy(portable, &copy)?;
+    server(&copy, version, expected_revision)
 }
 
 pub fn extract(archive: &Path, destination: &Path) -> Result<()> {
@@ -72,6 +80,10 @@ pub fn server(executable: &Path, version: &str, expected_revision: Option<&str>)
         return Err("Packaged executable version mismatch".into());
     }
     let version_text = result.stdout;
+    let result = invoke(&executable, &["--licenses"], "")?;
+    if !result.status.success() || !result.stdout.contains("SIL OPEN FONT LICENSE") {
+        return Err("Packaged executable does not print its license notices".into());
+    }
     let result = invoke(&executable, &["--print-capabilities"], "")?;
     if !result.status.success() {
         return Err("Packaged capabilities command failed".into());
@@ -96,7 +108,7 @@ pub fn server(executable: &Path, version: &str, expected_revision: Option<&str>)
     }
     validate_responses(&result.stdout, version, build)?;
     println!(
-        "Packaged executable: DPI manifest, version, build identity, capabilities, MCP discovery/status and disconnect passed."
+        "Packaged executable: DPI manifest, version, license notices, build identity, capabilities, MCP discovery/status and disconnect passed."
     );
     Ok(())
 }

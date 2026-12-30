@@ -6,7 +6,7 @@ use controlfreak_core::{
 
 use super::observations::{resolve_display, resolve_observation};
 use super::profile::Profile;
-use super::requests::{ActionStep, RunActionsInput};
+use super::requests::{ActionStep, RunActionsInput, StepPoint};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -108,7 +108,9 @@ where
 }
 
 /// `target_ref` is the window to approve. When it is `None`, the session's approved window is
-/// used, or the foreground window when no session has one yet.
+/// used, or the foreground window when no session has one yet. A `target_ref` other than the
+/// session's approved window addresses a window that the approved one owns, for this action
+/// only, when the backend admits it.
 pub(super) async fn run_mutation_operation<T, F>(
     operation_lease: Option<OperationLease>,
     target_ref: Option<String>,
@@ -143,8 +145,18 @@ where
                 Some(target_ref) => target_ref,
                 None => default_target(backend.as_ref(), &worker_control)?,
             };
-            backend.validate_target_reference(&target_ref)?;
-            worker_control.bind_target(&target_ref)?;
+            match worker_control.approved_target() {
+                // Another window than the session's: one the approved window owns, such as a
+                // dialog shown from another process, for this action only.
+                Some(approved) if approved != target_ref => {
+                    backend.validate_owned_target(&target_ref, &worker_control)?;
+                    worker_control.address(&target_ref);
+                }
+                _ => {
+                    backend.validate_target_reference(&target_ref)?;
+                    worker_control.bind_target(&target_ref)?;
+                }
+            }
             let result = operation(&worker_control);
             backend.record_target_evidence(&worker_control);
             result
@@ -746,7 +758,8 @@ pub(super) fn prepare_focus_window(
     };
     Ok(run_with_lease(move |backend, operation_lease| async move {
         // Inside a session the approved window stays bound, and the backend decides whether the
-        // requested window may be focused: the approved window itself or a dialog of its process.
+        // requested window may be focused: the approved window itself, a dialog of its process,
+        // or a window it owns, which this action then addresses.
         let approved = operation_lease
             .as_ref()
             .and_then(|lease| lease.mutation_control().approved_target());
@@ -1125,18 +1138,26 @@ pub(super) fn prepare_run_actions(
 type ResolvedPoint = (String, u32, u32);
 
 /// Resolves every point of the batch before the first step sends input, so a bad later point
-/// cannot strand input from earlier steps.
+/// cannot strand input from earlier steps. An element is only checked here: its reference must
+/// be live, and the step finds the element again for its rectangle when it runs.
 fn resolve_points(
     backend: &dyn PlatformBackend,
     steps: &[ActionStep],
+    control: &MutationControl,
 ) -> Result<Vec<Option<ResolvedPoint>>, PlatformError> {
     // Resolve every image point before the first step sends input.
     let resolved = steps
         .iter()
-        .map(|step| match step {
-            ActionStep::Click { target, .. } | ActionStep::Scroll { target, .. } => {
-                target.resolve(backend).map(Some)
-            }
+        .enumerate()
+        .map(|(index, step)| match step {
+            ActionStep::Click { target, .. } | ActionStep::Move { target } => match target {
+                StepPoint::Pointer(target) => target.resolve(backend).map(Some),
+                StepPoint::Element(request) => backend
+                    .check_element_ref_controlled(request, control)
+                    .map(|()| None)
+                    .map_err(|error| in_step(index, error)),
+            },
+            ActionStep::Scroll { target, .. } => target.resolve(backend).map(Some),
             ActionStep::TypeText { .. }
             | ActionStep::PressKeys { .. }
             | ActionStep::Wait { .. } => Ok(None),
@@ -1215,7 +1236,7 @@ fn run_steps(
             );
         }
     };
-    let resolved = resolve_points(backend, steps)?;
+    let resolved = resolve_points(backend, steps, control)?;
     let last_input = steps
         .iter()
         .rposition(|step| !matches!(step, ActionStep::Wait { .. }));
@@ -1369,15 +1390,74 @@ fn run_budgeted_step(
     }
     // When the batch's time is shorter than the step's own `timeout_ms`, a deadline the step
     // reaches is the batch's.
-    let batch_limits_step = matches!(step, ActionStep::TypeText { timeout_ms, .. }
-        if remaining_ms.is_some_and(|remaining| timeout_ms.is_none_or(|own| remaining < own)));
+    let batch_limits_step = match step {
+        ActionStep::TypeText { timeout_ms, .. } => {
+            remaining_ms.is_some_and(|remaining| timeout_ms.is_none_or(|own| remaining < own))
+        }
+        // An element step has no deadline of its own: one it reaches is the batch's.
+        ActionStep::Click { target, .. } | ActionStep::Move { target } => {
+            matches!(target, StepPoint::Element(_))
+        }
+        _ => false,
+    };
     run_step(backend, step, point, options, remaining_ms, control).map_err(|error| match error {
         PlatformError::Failed {
             cause: FailureCause::DeadlineReached,
             ..
         } if batch_limits_step => batch_deadline_reached(index),
-        other => other,
+        other => in_step(index, other),
     })
+}
+
+/// Names the step whose element reference was refused, as `steps[i].element_ref`.
+fn in_step(index: usize, error: PlatformError) -> PlatformError {
+    match error {
+        PlatformError::InvalidArgument { argument, reason } if argument == "element_ref" => {
+            PlatformError::InvalidArgument {
+                argument: format!("steps[{index}].element_ref"),
+                reason,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The display-local pixel a click or move step points at: its resolved position, or the centre
+/// of its element's current rectangle, read now through the accessibility backend.
+fn step_position(
+    backend: &dyn PlatformBackend,
+    target: &StepPoint,
+    point: Option<ResolvedPoint>,
+    budget_ms: Option<u32>,
+    control: &MutationControl,
+) -> Result<ResolvedPoint, PlatformError> {
+    if let Some(point) = point {
+        return Ok(point);
+    }
+    let started = Instant::now();
+    let StepPoint::Element(request) = target else {
+        return Err(PlatformError::InvalidArgument {
+            argument: "point".to_owned(),
+            reason: "the step's point was not resolved".to_owned(),
+        });
+    };
+    let bounds = backend.locate_element_controlled(request, control)?;
+    // Finding the element can take its own bounded time. Input never starts after the batch's
+    // `timeout_ms` has run out while it was found.
+    if budget_ms.is_some_and(|budget| started.elapsed() >= Duration::from_millis(budget.into())) {
+        return Err(PlatformError::failed(
+            FailureCause::DeadlineReached,
+            "run_actions",
+            "the batch's timeout_ms ran out while the element was found, so nothing was sent",
+        ));
+    }
+    let (x, y) = bounds
+        .center()
+        .ok_or_else(|| PlatformError::InvalidArgument {
+            argument: "element_ref".to_owned(),
+            reason: "the element's centre is not on its display, so nothing was sent; observe the window again".to_owned(),
+        })?;
+    Ok((bounds.display_id, x, y))
 }
 
 /// Step `index` could not finish within the batch's `timeout_ms`. Earlier steps may have sent
@@ -1410,12 +1490,12 @@ fn run_step(
     };
     match step {
         ActionStep::Click {
+            target,
             button,
             click_count,
             modifiers,
-            ..
         } => {
-            let (display_id, x, y) = point.ok_or_else(missing_point)?;
+            let (display_id, x, y) = step_position(backend, target, point, budget_ms, control)?;
             backend
                 .click_mouse_controlled(
                     &MouseClickRequest {
@@ -1425,6 +1505,21 @@ fn run_step(
                         button: *button,
                         click_count: *click_count,
                         modifiers: modifiers.clone(),
+                        duration_ms: 0,
+                        observation,
+                    },
+                    control,
+                )
+                .map(|result| result.observation)
+        }
+        ActionStep::Move { target } => {
+            let (display_id, x, y) = step_position(backend, target, point, budget_ms, control)?;
+            backend
+                .move_mouse_controlled(
+                    &MouseMoveRequest {
+                        display_id,
+                        x,
+                        y,
                         duration_ms: 0,
                         observation,
                     },

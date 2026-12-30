@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 controlfreak-core.workspace = true
+controlfreak-win32.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -16,38 +17,17 @@ serde_json.workspace = true
 png.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
-    "Foundation_Numerics",
     "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
     "Storage_Streams",
     "System_UserProfile",
     "Win32_Foundation",
-    "Win32_Graphics_Direct2D",
-    "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_DirectWrite",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_Storage_Xps",
-    "Win32_System_Com",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_JobObjects",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Ole",
     "Win32_System_RemoteDesktop",
     "Win32_System_RestartManager",
-    "Win32_System_Pipes",
-    "Win32_System_Registry",
-    "Win32_System_StationsAndDesktops",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
 ] }
@@ -57,7 +37,8 @@ winreg = { version = "0.56.0", optional = true }
 workspace = true
 
 [features]
-packaging-tests = ["dep:winreg"]
+packaging-tests = ["dep:winreg", "controlfreak-win32/testing"]
 
 [dev-dependencies]
 base64.workspace = true
+controlfreak-win32 = { workspace = true, features = ["testing"] }

@@ -1,18 +1,25 @@
-#![allow(unsafe_code)]
-
-//! The session tab, its Stop and Allow again controls and the physical-Esc monitor.
+//! The session tab, its Stop and Allow again controls and the physical-Esc monitor. The tab is the
+//! words in the middle of the control line's top side, with the piece of line beside them.
 //!
 //! Two threads, so a slow paint can never delay a keystroke. The tab thread paints the tab and
 //! its controls and owns every window. The Esc thread owns the low-level keyboard hook, and only
 //! while a session is owned; it does nothing else.
 
 use controlfreak_core::StopController;
+use controlfreak_win32::{
+    com::{ComApartment, VirtualDesktops},
+    gdi::Surface,
+    hook::{KeyEvent, KeyFilter, KeyboardHook as NativeHook},
+    input, messages,
+    own_window::{OwnWindow, Procedure, Subclass, WindowClass, WindowSpec},
+    window,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     io,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -21,61 +28,44 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{
-            HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_TIMEOUT, WPARAM,
-        },
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         UI::{
-            Accessibility::NotifyWinEvent,
             Input::{
-                GetCurrentInputMessageSource, IMDT_MOUSE, IMDT_PEN, IMDT_TOUCH, IMDT_TOUCHPAD,
-                IMO_HARDWARE, INPUT_MESSAGE_ORIGIN_ID, INPUT_MESSAGE_SOURCE,
-                KeyboardAndMouse::{
-                    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TME_LEAVE,
-                    TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-                },
-            },
-            Shell::{
-                DefSubclassProc, IVirtualDesktopManager, RemoveWindowSubclass, SetWindowSubclass,
+                IMDT_MOUSE, IMDT_PEN, IMDT_TOUCH, IMDT_TOUCHPAD, IMO_HARDWARE,
+                INPUT_MESSAGE_ORIGIN_ID, INPUT_MESSAGE_SOURCE, KeyboardAndMouse::VK_ESCAPE,
             },
             WindowsAndMessaging::{
-                BM_CLICK, BS_OWNERDRAW, CHILDID_SELF, CallNextHookEx, CreateWindowExW,
-                DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_NAMECHANGE,
-                EVENT_SYSTEM_ALERT, GetClientRect, GetForegroundWindow, HHOOK, HTTRANSPARENT,
-                HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LoadCursorW,
-                MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW,
-                PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
-                SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-                UnregisterClassW, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WINDOW_STYLE, WM_APP,
-                WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
-                WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-                WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
-                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
-                WM_SYSKEYUP, WM_THEMECHANGED, WNDCLASSW, WS_DISABLED, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                BM_CLICK, BS_OWNERDRAW, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_ALERT, HTTRANSPARENT,
+                MA_NOACTIVATE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+                WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+                WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WS_DISABLED,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
-    core::{GUID, PCWSTR, w},
+    core::GUID,
 };
 
-use super::desktop::virtual_desktop_manager;
+use super::desktop::virtual_desktops;
 use super::indicator::{
-    Activity, ButtonState, DibSurface, FADE_IN, FADE_IN_FROM, Monitor, PaintedTab, Painter,
+    Activity, ButtonState, ControlLook, Doing, FADE_IN, FADE_IN_FROM, Monitor, PaintedTab, Painter,
     Palette, READING, StopStatus, TabInputs, TabKind, TabModel, TabView, animations_enabled,
     enumerate_monitors, read_monitors, spoken, text_scale, usable_monitors,
 };
-use super::win32::{ComApartment, windows_error};
+use super::mark::Mark;
+use super::win32::windows_error;
 
-const CLASS_NAME: windows::core::PCWSTR = w!("ControlFreakUserStop");
+const CLASS_NAME: &str = "ControlFreakUserStop";
 /// Longest the UI thread blocks while a tab is shown or about to change. Window messages, hook
 /// callbacks and every session, stop or observation change wake the wait immediately, so this
 /// only paces the tab's own timers (the waiting delay, the handback and the reading state).
 const POLL_INTERVAL_MS: u32 = 100;
 /// Frame interval while a tab fades in or out.
 const FADE_FRAME_MS: u32 = 16;
-/// The tab fades in with the lamp, and fades out over the same short time.
+/// The tab fades in with the line, and fades out over the same short time.
 const TAB_FADE: Duration = FADE_IN;
 /// While a tab is shown, display, contrast, text-size and animation settings and the foreground
 /// desktop are re-read at least this often, and at once when Windows announces a change.
@@ -83,16 +73,13 @@ const SETTINGS_INTERVAL: Duration = Duration::from_millis(500);
 /// With nothing shown the tab thread has nothing to follow: Windows announces display and
 /// setting changes as messages, and a session wakes the thread. This is only a safety net.
 const IDLE_SETTINGS_INTERVAL: Duration = Duration::from_secs(2);
-/// The label of the Stop button, which is also its accessible name.
-const STOP_BUTTON_LABEL: &str = "Stop agent";
+/// The accessible name of the Stop button. It stays the same while the painted label says whether
+/// Esc stops the agent too.
+const STOP_BUTTON_NAME: &str = "Stop agent";
 /// The window class of the Allow again control. Deliberately not `BUTTON`: see [`ButtonRole`].
-const ALLOW_AGAIN_CLASS: windows::core::PCWSTR = w!("ControlFreakAllowAgain");
-/// The words painted on the Allow again control.
-const ALLOW_AGAIN_LABEL: &str = "Allow again";
-/// Its accessible name, which says that assistive technology cannot press it.
+const ALLOW_AGAIN_CLASS: &str = "ControlFreakAllowAgain";
+/// The accessible name of the Allow again control, which says that assistive technology cannot press it.
 const ALLOW_AGAIN_NAME: &str = "Allow again, with a mouse, touch or pen only";
-/// Identifies this module's subclass on the Stop button.
-const BUTTON_SUBCLASS_ID: usize = 0x5354_4f50;
 /// Sent to a window when the pointer leaves it, after `TrackMouseEvent` asked for it.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -112,12 +99,18 @@ thread_local! {
     /// The look of every Stop button on this thread, by window handle. The tab loop paints the
     /// faces; the button's own messages (the pointer arriving, a press) pick which one shows.
     static BUTTON_LOOKS: RefCell<HashMap<isize, ButtonLook>> = RefCell::new(HashMap::new());
+    /// When each control on this thread appeared, by window handle (see [`ALLOW_AGAIN_ARMING`]).
+    static SHOWN_AT: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
 }
+
+/// Allow again appears where Stop was, so the second click of a double click on Stop would land on
+/// it. It ignores a press that begins this soon after it appears.
+const ALLOW_AGAIN_ARMING: Duration = Duration::from_secs(1);
 
 /// What one Stop button shows and where: its painted faces, in [`ButtonState::ALL`] order, and
 /// whether the pointer is over it or pressing it.
 struct ButtonLook {
-    faces: [DibSurface; 3],
+    faces: [Surface; 3],
     origin: POINT,
     hot: bool,
     pressed: bool,
@@ -148,7 +141,7 @@ fn present_button(button: HWND) -> io::Result<()> {
             return Ok(());
         };
         let face = &look.faces[look.state() as usize];
-        face.present(button, look.origin, 255)
+        Ok(face.present(button, look.origin, 255, None)?)
     })
 }
 
@@ -187,8 +180,14 @@ pub struct SessionSignals {
     announce_read: AtomicBool,
     /// The tab shows "Esc to stop". Written by the tab thread, read by the Esc hook.
     esc_hint: AtomicBool,
+    /// What the running action does, a [`Doing`]. Only words: nothing is decided by it.
+    doing: AtomicU8,
+    /// Draws a mark around what an action touched, while a glow helper runs.
+    marks: Mutex<Option<MarkSink>>,
     elevated: bool,
 }
+
+type MarkSink = Box<dyn Fn(Mark) + Send>;
 
 impl SessionSignals {
     pub fn new(elevated: bool) -> Self {
@@ -198,6 +197,8 @@ impl SessionSignals {
             ui_thread: AtomicU32::new(0),
             announce_read: AtomicBool::new(false),
             esc_hint: AtomicBool::new(false),
+            doing: AtomicU8::new(0),
+            marks: Mutex::new(None),
             elevated,
         }
     }
@@ -218,6 +219,36 @@ impl SessionSignals {
         self.activity
             .store(if acting { 2 } else { 1 }, Ordering::SeqCst);
         self.wake();
+    }
+
+    /// Sends every later mark to `sink`, which must return at once: it is called between the steps
+    /// of an action. It replaces the sink of an earlier helper.
+    pub fn draw_marks_with(&self, sink: impl Fn(Mark) + Send + 'static) {
+        *self.marks.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(sink));
+    }
+
+    /// Records what the action that now runs does, for the words on the line.
+    pub(super) fn begin(&self, doing: Doing) {
+        if self.doing.swap(doing as u8, Ordering::AcqRel) != doing as u8 {
+            self.wake();
+        }
+    }
+
+    /// Draws a mark around what an action touched. A mark is decoration: nothing waits for it and
+    /// nothing fails without it.
+    pub(super) fn mark(&self, mark: Mark) {
+        if let Some(sink) = self
+            .marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            sink(mark);
+        }
+    }
+
+    fn doing(&self) -> Doing {
+        Doing::from_code(self.doing.load(Ordering::Acquire))
     }
 
     /// Records that the indicator was hidden at the end of a session.
@@ -260,9 +291,7 @@ impl SessionSignals {
     fn wake(&self) {
         let thread = self.ui_thread.load(Ordering::SeqCst);
         if thread != 0 {
-            // SAFETY: Posts a value-only message to a thread ID; a thread that has exited only
-            // makes the call fail, which is harmless because its next poll picks up the change.
-            let _ = unsafe { PostThreadMessageW(thread, WM_APP, WPARAM(0), LPARAM(0)) };
+            messages::wake(thread);
         }
     }
 }
@@ -425,7 +454,7 @@ trait KeyboardHook {
 /// The real hook. Both calls must run on the Esc monitor thread, which pumps its messages.
 #[derive(Default)]
 struct SystemHook {
-    hook: Option<HHOOK>,
+    hook: Option<NativeHook>,
 }
 
 impl KeyboardHook for SystemHook {
@@ -433,34 +462,18 @@ impl KeyboardHook for SystemHook {
         if self.hook.is_some() {
             return Ok(());
         }
-        // SAFETY: The module handle call takes no pointers; the hook callback is a plain function
-        // and the calling thread pumps messages, as a low-level hook requires.
-        unsafe {
-            let instance: HINSTANCE = GetModuleHandleW(None)
-                .map_err(|error| windows_error("GetModuleHandleW", &error))?
-                .into();
-            // A key already held before monitoring must retain its matching release.
-            ESC_STATE.with(|state| {
-                state.set(if GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0 {
-                    EscapeState::PassedThrough
-                } else {
-                    EscapeState::Released
-                });
-            });
-            self.hook = Some(
-                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0)
-                    .map_err(|error| windows_error("SetWindowsHookExW", &error))?,
-            );
-        }
+        // A key already held before monitoring must retain its matching release.
+        ESC_STATE.set(if input::is_down(i32::from(VK_ESCAPE.0)) {
+            EscapeState::PassedThrough
+        } else {
+            EscapeState::Released
+        });
+        self.hook = Some(NativeHook::install::<EscapeFilter>()?);
         Ok(())
     }
 
     fn uninstall(&mut self) {
-        if let Some(hook) = self.hook.take() {
-            // SAFETY: The handle was returned by SetWindowsHookExW on this thread and is released
-            // exactly once.
-            let _ = unsafe { UnhookWindowsHookEx(hook) };
-        }
+        self.hook = None;
         ESC_STATE.with(|state| state.set(EscapeState::Released));
     }
 }
@@ -536,9 +549,7 @@ impl Drop for EscapeMonitor {
 /// Wakes a thread that sleeps in its message queue.
 fn post_wake(thread: u32) {
     if thread != 0 {
-        // SAFETY: Posts a value-only message to a thread ID; a thread that has exited only makes
-        // the call fail, which is harmless because it re-reads the state before it sleeps again.
-        let _ = unsafe { PostThreadMessageW(thread, WM_APP, WPARAM(0), LPARAM(0)) };
+        messages::wake(thread);
     }
 }
 
@@ -551,8 +562,7 @@ fn escape_loop(
     CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     // Create this thread's message queue before announcing it, so a wake-up is never lost.
     drain_messages();
-    // SAFETY: Takes no arguments and returns this thread's ID.
-    thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+    thread_id.store(messages::this_thread(), Ordering::SeqCst);
     escape_loop_with(controller, hook, exiting, drain_messages, || {
         wait_for_input(ESCAPE_SAFETY_MS).map(|_| ())
     });
@@ -642,59 +652,25 @@ fn hook_action(session_owned: bool, installed: bool, failed: bool) -> HookAction
 
 /// Dispatches every queued message so hook callbacks and window messages are answered.
 fn drain_messages() {
-    let mut message = MSG::default();
-    // SAFETY: `message` is writable for each synchronous dequeue on this thread's own queue.
-    while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-        // SAFETY: The message was just retrieved for a window owned by this thread, or has none.
-        unsafe { DispatchMessageW(&raw const message) };
-    }
+    // Neither thread is ever asked to quit this way; both end with their own flag.
+    let _ = messages::answer_waiting();
 }
 
 // Owned by the UI thread, including partially initialized failure paths.
 struct NativeStop {
-    instance: HINSTANCE,
+    // Declared first, so the windows go before their classes.
     tabs: Vec<TabWindow>,
+    class: WindowClass<TabMessages>,
+    allow_again_class: WindowClass<AllowAgainMessages>,
 }
 
 impl NativeStop {
     fn create() -> io::Result<Self> {
-        // SAFETY: This UI thread owns the class. The guard releases every successfully created
-        // resource if a later call fails.
-        unsafe {
-            let instance: HINSTANCE = GetModuleHandleW(None)
-                .map_err(|error| windows_error("GetModuleHandleW", &error))?
-                .into();
-            let descriptor = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: instance,
-                lpszClassName: CLASS_NAME,
-                ..Default::default()
-            };
-            if RegisterClassW(&raw const descriptor) == 0 {
-                return Err(windows_error(
-                    "RegisterClassW",
-                    &windows::core::Error::from_thread(),
-                ));
-            }
-            // The arrow is a shared system cursor, never destroyed; without a class cursor the
-            // pointer would keep whatever shape it had where it came from.
-            let allow_again = WNDCLASSW {
-                lpfnWndProc: Some(allow_again_proc),
-                hInstance: instance,
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: ALLOW_AGAIN_CLASS,
-                ..Default::default()
-            };
-            if RegisterClassW(&raw const allow_again) == 0 {
-                let error = windows::core::Error::from_thread();
-                let _ = UnregisterClassW(CLASS_NAME, Some(instance));
-                return Err(windows_error("RegisterClassW", &error));
-            }
-            Ok(Self {
-                instance,
-                tabs: Vec::new(),
-            })
-        }
+        Ok(Self {
+            tabs: Vec::new(),
+            class: WindowClass::register(CLASS_NAME)?,
+            allow_again_class: WindowClass::register(ALLOW_AGAIN_CLASS)?,
+        })
     }
 
     /// Keeps one tab window per display, rebuilding them when displays or their DPI change.
@@ -705,29 +681,21 @@ impl NativeStop {
         }
         self.tabs.clear();
         for monitor in monitors.iter().copied() {
-            self.tabs.push(TabWindow::create(self.instance, monitor)?);
+            let tab = TabWindow::create(&self.class, &self.allow_again_class, monitor)?;
+            self.tabs.push(tab);
         }
         Ok(true)
     }
 }
 
-impl Drop for NativeStop {
-    fn drop(&mut self) {
-        // Destroy the windows before their class.
-        self.tabs.clear();
-        // SAFETY: Both classes were registered on this thread and are released once.
-        unsafe {
-            let _ = UnregisterClassW(CLASS_NAME, Some(self.instance));
-            let _ = UnregisterClassW(ALLOW_AGAIN_CLASS, Some(self.instance));
-        }
-    }
-}
-
 /// The tab on one display: a click-through, capture-excluded layered window centred on the
-/// display's top edge, hanging from the lamp the glow helper draws there. Its Stop button is the
-/// one part that takes clicks.
+/// display's top edge, in the gap the glow helper leaves in its line there. Its control is the one
+/// part that takes clicks.
 struct TabWindow {
     hwnd: HWND,
+    // Declared before the controls: destroying the owner destroys their windows with it, and they
+    // then only release their faces.
+    window: OwnWindow,
     monitor: Monitor,
     tab: Option<PaintedTab>,
     origin: POINT,
@@ -736,52 +704,22 @@ struct TabWindow {
     name: String,
     button: TabButton,
     allow_again: TabButton,
-    text_scale: f32,
 }
 
-/// Size of a tab control (Stop or Allow again) in physical pixels for one display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ButtonMetrics {
-    width: i32,
-    height: i32,
-    /// Space between the tab body and the button.
-    gap: i32,
-}
-
-/// The button grows with the display's DPI and with the Windows text size, so its label never
-/// clips.
-fn button_metrics(dpi: u32, text_scale: f32) -> ButtonMetrics {
-    let dpi_scale = f64::from(dpi.max(96)) / 96.0;
-    let text = f64::from(text_scale.clamp(1.0, 2.25));
-    let px = |dip: f64, scale: f64| -> i32 {
-        // Small positive DIP values times a bounded scale.
-        #[allow(clippy::cast_possible_truncation)]
-        let value = (dip * scale).round() as i32;
-        value
-    };
-    ButtonMetrics {
-        width: px(104.0, dpi_scale * text),
-        height: px(32.0, dpi_scale * text),
-        gap: px(6.0, dpi_scale),
-    }
-}
-
-/// Where the button goes: centred under the tab body, kept inside the display. `None` when the
-/// display is too short to show it.
-fn button_origin(
+/// Where a control painted at `(left, top)` of its tab goes: beside the words, kept inside the
+/// display. `None` when the display is too small to show it.
+fn control_origin(
     monitor: Monitor,
-    tab_left: i32,
-    tab_width: i32,
-    body_bottom: i32,
-    metrics: ButtonMetrics,
+    tab: POINT,
+    (left, top): (i32, i32),
+    look: ControlLook,
 ) -> Option<POINT> {
-    let y = monitor.top + body_bottom + metrics.gap;
-    if y + metrics.height > monitor.bottom || metrics.width > monitor.width() {
+    let y = tab.y + top;
+    if y + look.height > monitor.bottom || look.width > monitor.width() {
         return None;
     }
-    let centred = tab_left + (tab_width - metrics.width) / 2;
     Some(POINT {
-        x: centred.clamp(monitor.left, monitor.right - metrics.width),
+        x: (tab.x + left).clamp(monitor.left, monitor.right - look.width),
         y,
     })
 }
@@ -815,17 +753,10 @@ fn pointer_is_from_a_person(source: windows::core::Result<INPUT_MESSAGE_SOURCE>)
     })
 }
 
-fn current_input_source() -> windows::core::Result<INPUT_MESSAGE_SOURCE> {
-    let mut source = INPUT_MESSAGE_SOURCE::default();
-    // SAFETY: `source` is writable for the synchronous call, which reads the calling thread's
-    // current message.
-    unsafe { GetCurrentInputMessageSource(&raw mut source) }.map(|()| source)
-}
-
 /// The current message's source. `BM_CLICK` and the other messages that do not come from the
 /// input queue report no origin; they are not input and are handled before this is asked.
 fn current_input_is_from_a_person() -> bool {
-    input_is_from_a_person(current_input_source())
+    input_is_from_a_person(input::message_source())
 }
 
 /// Which control a [`TabButton`] is.
@@ -840,16 +771,9 @@ enum ButtonRole {
 }
 
 impl ButtonRole {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Stop => STOP_BUTTON_LABEL,
-            Self::AllowAgain => ALLOW_AGAIN_LABEL,
-        }
-    }
-
     const fn accessible_name(self) -> &'static str {
         match self {
-            Self::Stop => STOP_BUTTON_LABEL,
+            Self::Stop => STOP_BUTTON_NAME,
             Self::AllowAgain => ALLOW_AGAIN_NAME,
         }
     }
@@ -866,98 +790,64 @@ impl ButtonRole {
 /// module's own class instead, so only a mouse, finger or pen can press it (see [`ButtonRole`]).
 ///
 /// The window text is the accessible name; the picture and the press are handled here. Both are
-/// layered and show faces the tab's painter made, so they have the tab's colours, type and
-/// rounded corners. The press is tracked here (see [`pointer_message`]), because a top-level
+/// layered and show faces the tab's painter made, so they have the tab's ink, hand and paper. The press is tracked here (see [`pointer_message`]), because a top-level
 /// button reports its click to the desktop window, where nothing of ours hears it.
 struct TabButton {
-    role: ButtonRole,
     hwnd: HWND,
-    /// The DPI, text scale and palette the faces were painted for.
-    fitted: Option<(u32, u32, Palette)>,
+    // Declared before the window, so it comes off first. Only the system button needs it: the Allow
+    // again class has its own procedure.
+    _subclass: Option<Subclass<StopMessages>>,
+    _window: OwnWindow,
+    /// The look and palette the faces were painted for.
+    fitted: Option<(ControlLook, Palette)>,
     shown: Option<(i32, i32, i32, i32)>,
 }
 
 impl TabButton {
-    fn create(instance: HINSTANCE, owner: HWND, role: ButtonRole) -> io::Result<Self> {
-        // The window text is the control's accessible name.
-        let name: Vec<u16> = role
-            .accessible_name()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let (class, style) = match role {
-            ButtonRole::Stop => (
-                w!("BUTTON"),
-                WS_POPUP | WINDOW_STYLE(BS_OWNERDRAW.cast_unsigned()),
-            ),
-            ButtonRole::AllowAgain => (ALLOW_AGAIN_CLASS, WS_POPUP),
+    fn create(
+        allow_again_class: &WindowClass<AllowAgainMessages>,
+        owner: HWND,
+        role: ButtonRole,
+    ) -> io::Result<Self> {
+        let spec = WindowSpec {
+            // The window text is the control's accessible name.
+            title: role.accessible_name(),
+            style: WS_POPUP,
+            extended: WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            width: 1,
+            height: 1,
+            owner: Some(owner),
+            ..Default::default()
         };
-        // SAFETY: The class is a system class or one this thread registered, the owner is a live
-        // window of this thread, `name` is NUL-terminated and copied by the call, and the
-        // returned HWND is owned by this value until Drop destroys it.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-                class,
-                PCWSTR(name.as_ptr()),
-                style,
-                0,
-                0,
-                1,
-                1,
-                Some(owner),
-                None,
-                Some(instance),
-                None,
-            )
-        }
-        .map_err(|error| windows_error("CreateWindowExW(tab control)", &error))?;
-        // SAFETY: This thread owns `hwnd`; capture affinity stores no Rust pointers.
-        if let Err(error) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
-            // SAFETY: Window creation succeeded and ownership has not escaped this function.
-            let _ = unsafe { DestroyWindow(hwnd) };
-            return Err(windows_error("SetWindowDisplayAffinity", &error));
-        }
-        // The Allow again class has its own window procedure; only the system button needs the
-        // subclass.
-        let subclassed = role != ButtonRole::Stop
-            // SAFETY: `hwnd` belongs to this thread; the callback is a plain function and keeps no
-            // reference data.
-            || unsafe { SetWindowSubclass(hwnd, Some(button_subclass), BUTTON_SUBCLASS_ID, 0) }
-                .as_bool();
-        if !subclassed {
-            // SAFETY: Window creation succeeded and ownership has not escaped this function.
-            let _ = unsafe { DestroyWindow(hwnd) };
-            return Err(windows_error(
-                "SetWindowSubclass",
-                &windows::core::Error::from_thread(),
-            ));
-        }
+        let (window, subclass) = match role {
+            ButtonRole::Stop => {
+                let window = OwnWindow::button(&WindowSpec {
+                    style: WS_POPUP | WINDOW_STYLE(BS_OWNERDRAW.cast_unsigned()),
+                    ..spec
+                })?;
+                let subclass = Subclass::new(&window)?;
+                (window, Some(subclass))
+            }
+            ButtonRole::AllowAgain => (OwnWindow::new(allow_again_class, &spec)?, None),
+        };
+        window.hide_from_capture()?;
         Ok(Self {
-            role,
-            hwnd,
+            hwnd: window.handle(),
+            _subclass: subclass,
+            _window: window,
             fitted: None,
             shown: None,
         })
     }
 
-    /// Paints the button's faces for this display's DPI, the Windows text size and the palette.
-    /// Returns whether they were painted anew.
-    fn fit(
-        &mut self,
-        painter: &Painter,
-        palette: &Palette,
-        dpi: u32,
-        text_scale: f32,
-        metrics: ButtonMetrics,
-    ) -> io::Result<bool> {
-        let key = (dpi, text_scale.to_bits(), *palette);
+    /// Paints the button's faces for its label, size and the palette. Returns whether they were
+    /// painted anew.
+    fn fit(&mut self, painter: &Painter, palette: &Palette, look: ControlLook) -> io::Result<bool> {
+        let key = (look, *palette);
         if self.fitted == Some(key) {
             return Ok(false);
         }
-        let size = (metrics.width, metrics.height);
-        let label = self.role.label();
-        let paint = |state| painter.paint_button(label, state, palette, dpi, text_scale, size);
+        let paint = |state| painter.paint_button(look, state, palette);
         let [rest, hot, pressed] = ButtonState::ALL;
         let faces = [paint(rest)?, paint(hot)?, paint(pressed)?];
         BUTTON_LOOKS.with(|looks| {
@@ -987,7 +877,7 @@ impl TabButton {
         if self.shown == Some(rect) && !repainted {
             return Ok(());
         }
-        let (x, y, width, height) = rect;
+        let (x, y, ..) = rect;
         BUTTON_LOOKS.with(|looks| {
             if let Some(look) = looks.borrow_mut().get_mut(&button_key(self.hwnd)) {
                 look.origin = POINT { x, y };
@@ -995,19 +885,14 @@ impl TabButton {
         });
         // A layered window shows what it was last given, so the face goes first.
         present_button(self.hwnd)?;
-        // SAFETY: This thread owns the HWND; the call only moves, sizes and shows it above other
-        // topmost windows, without activating it.
-        let _ = unsafe {
-            SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-        };
+        let _ = window::place(self.hwnd, rect, true);
+        if self.shown.is_none() {
+            SHOWN_AT.with(|shown| {
+                shown
+                    .borrow_mut()
+                    .insert(button_key(self.hwnd), Instant::now())
+            });
+        }
         self.shown = Some(rect);
         Ok(())
     }
@@ -1017,8 +902,8 @@ impl TabButton {
         if self.shown.take().is_none() {
             return;
         }
-        // SAFETY: Hiding a window owned by this thread retains no pointers.
-        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        window::hide(self.hwnd);
+        SHOWN_AT.with(|shown| shown.borrow_mut().remove(&button_key(self.hwnd)));
         BUTTON_LOOKS.with(|looks| {
             if let Some(look) = looks.borrow_mut().get_mut(&button_key(self.hwnd)) {
                 look.hot = false;
@@ -1030,18 +915,7 @@ impl TabButton {
     /// Keeps a shown button above windows that became topmost after it.
     fn raise(&self) {
         if self.shown.is_some() {
-            // SAFETY: This thread owns the HWND; the call changes only z-order.
-            let _ = unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                )
-            };
+            let _ = window::raise(self.hwnd, false);
         }
     }
 }
@@ -1050,14 +924,6 @@ impl Drop for TabButton {
     fn drop(&mut self) {
         // The faces go with the button; a thread that is already ending has dropped them.
         let _ = BUTTON_LOOKS.try_with(|looks| looks.borrow_mut().remove(&button_key(self.hwnd)));
-        // SAFETY: The window is owned by this value and released once. Destroying the owner
-        // earlier would already have destroyed the window, which only makes this fail.
-        unsafe {
-            if self.role == ButtonRole::Stop {
-                let _ = RemoveWindowSubclass(self.hwnd, Some(button_subclass), BUTTON_SUBCLASS_ID);
-            }
-            let _ = DestroyWindow(self.hwnd);
-        }
     }
 }
 
@@ -1107,10 +973,8 @@ fn pointer_is_on(window: HWND, lparam: LPARAM) -> bool {
         i32::from(lparam.0 as i16),
         i32::from((lparam.0 >> 16) as i16),
     );
-    let mut client = RECT::default();
-    // SAFETY: `client` is writable for this synchronous call; a failure leaves it empty, so no
-    // point is on the window.
-    let _ = unsafe { GetClientRect(window, &raw mut client) };
+    // Empty for a window that is gone, so no point is on it.
+    let client = window::client_rect(window);
     (client.left..client.right).contains(&x) && (client.top..client.bottom).contains(&y)
 }
 
@@ -1129,13 +993,11 @@ fn pointer_message(
     lparam: LPARAM,
     press: fn() -> bool,
 ) -> Option<LRESULT> {
-    // SAFETY: Reads which window of this thread holds the mouse capture; no pointers.
-    let pressing = || unsafe { GetCapture() } == window;
+    let pressing = || input::capture() == window;
     match message {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            // SAFETY: `window` belongs to this thread; capture keeps the release coming here
-            // even if the pointer has left the button by then.
-            unsafe { SetCapture(window) };
+            // The release comes here even if the pointer has left the button by then.
+            input::set_capture(window);
             change_button(window, |look| look.pressed = true);
             Some(LRESULT(0))
         }
@@ -1153,23 +1015,15 @@ fn pointer_message(
                 look.pressed = pressed;
             });
             if on_button && !was_hot {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(0),
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: window,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: `track` is a fully initialized local for this synchronous call. If it
-                // fails the button stays lit until it is next hidden, and still works.
-                let _ = unsafe { TrackMouseEvent(&raw mut track) };
+                // If it fails the button stays lit until it is next hidden, and still works.
+                input::tell_when_pointer_leaves(window);
             }
             None
         }
         WM_LBUTTONUP => {
             if pressing() {
                 let clicked = pointer_is_on(window, lparam);
-                // SAFETY: Releases the capture this thread took on the press.
-                let _ = unsafe { ReleaseCapture() };
+                input::release_capture();
                 change_button(window, |look| look.pressed = false);
                 if clicked {
                     press();
@@ -1189,43 +1043,30 @@ fn pointer_message(
     }
 }
 
-unsafe extern "system" fn button_subclass(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
-    match message {
-        // A click never activates the button's window, so it never takes focus from the user.
-        WM_MOUSEACTIVATE => return LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or(3)),
-        // Only the tab removes its controls; another process cannot close it.
-        WM_CLOSE => return LRESULT(0),
-        // UI Automation's Invoke pattern, and therefore assistive technology, clicks this way.
-        // It is not input, so it needs no origin.
-        BM_CLICK => {
-            invoke_stop();
-            return LRESULT(0);
-        }
-        message if is_person_only_message(message) && !current_input_is_from_a_person() => {
-            return LRESULT(0);
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
-        | WM_MOUSELEAVE => {
-            if let Some(result) = pointer_message(window, message, lparam, invoke_stop) {
-                return result;
+/// What the Stop button does with a message before the system's button sees it.
+struct StopMessages;
+
+impl Procedure for StopMessages {
+    fn answer(window: HWND, message: u32, _: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match message {
+            // A click never activates the button's window, so it never takes focus from the user.
+            WM_MOUSEACTIVATE => Some(LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or(3))),
+            // Only the tab removes its controls; another process cannot close it.
+            WM_CLOSE => Some(LRESULT(0)),
+            // UI Automation's Invoke pattern, and therefore assistive technology, clicks this way.
+            // It is not input, so it needs no origin.
+            BM_CLICK => {
+                invoke_stop();
+                Some(LRESULT(0))
             }
+            message if is_person_only_message(message) && !current_input_is_from_a_person() => {
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
+            | WM_MOUSELEAVE => pointer_message(window, message, lparam, invoke_stop),
+            _ => None,
         }
-        WM_NCDESTROY => {
-            // SAFETY: The window is being destroyed; this removes the subclass that is running.
-            let _ =
-                unsafe { RemoveWindowSubclass(window, Some(button_subclass), BUTTON_SUBCLASS_ID) };
-        }
-        _ => {}
     }
-    // SAFETY: Forward unchanged callback arguments to the next procedure in the chain.
-    unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
 
 /// What the Allow again control does with a message, or `None` to leave it to the default
@@ -1238,6 +1079,8 @@ unsafe extern "system" fn button_subclass(
 /// ignored, so no other process can remove it. A mouse message counts only when its origin is
 /// input hardware and its device a pointing device (see [`pointer_is_from_a_person`]), which a
 /// mouse, touch screen or pen gives and injected input, a posted message and a sent one do not.
+/// A press that begins before the control has been on screen for [`ALLOW_AGAIN_ARMING`] does not
+/// count either.
 fn allow_again_message(
     window: HWND,
     message: u32,
@@ -1250,75 +1093,68 @@ fn allow_again_message(
             Some(LRESULT(0))
         }
         message if is_person_only_message(message) && !from_a_person() => Some(LRESULT(0)),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !shown_long_enough(window, Instant::now()) => {
+            Some(LRESULT(0))
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
         | WM_MOUSELEAVE => pointer_message(window, message, lparam, invoke_rearm),
         _ => None,
     }
 }
 
-unsafe extern "system" fn allow_again_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if let Some(result) = allow_again_message(window, message, lparam, || {
-        pointer_is_from_a_person(current_input_source())
-    }) {
-        return result;
+/// Whether the control has been on screen for at least [`ALLOW_AGAIN_ARMING`].
+fn shown_long_enough(window: HWND, now: Instant) -> bool {
+    SHOWN_AT.with(|shown| {
+        shown
+            .borrow()
+            .get(&button_key(window))
+            .is_some_and(|at| now.saturating_duration_since(*at) >= ALLOW_AGAIN_ARMING)
+    })
+}
+
+struct AllowAgainMessages;
+
+impl Procedure for AllowAgainMessages {
+    fn answer(window: HWND, message: u32, _: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        allow_again_message(window, message, lparam, || {
+            pointer_is_from_a_person(input::message_source())
+        })
     }
-    // SAFETY: Forward unchanged Win32 callback arguments to the default procedure.
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
 impl TabWindow {
-    fn create(instance: HINSTANCE, monitor: Monitor) -> io::Result<Self> {
-        // SAFETY: The registered class, module and constant strings remain valid; Windows owns the
-        // returned HWND until Drop destroys it.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOPMOST
+    fn create(
+        class: &WindowClass<TabMessages>,
+        allow_again_class: &WindowClass<AllowAgainMessages>,
+        monitor: Monitor,
+    ) -> io::Result<Self> {
+        let window = OwnWindow::new(
+            class,
+            &WindowSpec {
+                title: "ControlFreak session",
+                // The tab is purely informational. WindowFromPoint skips disabled windows, so
+                // point-integrity checks resolve the application beneath the tab instead of this
+                // process, and physical clicks pass through the transparent layered window.
+                style: WS_POPUP | WS_DISABLED,
+                extended: WS_EX_TOPMOST
                     | WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE
                     | WS_EX_LAYERED
                     | WS_EX_TRANSPARENT,
-                CLASS_NAME,
-                w!("ControlFreak session"),
-                // The tab is purely informational. WindowFromPoint skips disabled windows, so
-                // point-integrity checks resolve the application beneath the tab instead of this
-                // process, and physical clicks pass through the transparent layered window.
-                WS_POPUP | WS_DISABLED,
-                monitor.left,
-                monitor.top,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        }
-        .map_err(|error| windows_error("CreateWindowExW", &error))?;
-        // SAFETY: This thread owns `hwnd`; capture affinity stores no Rust pointers.
-        if let Err(error) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
-            // SAFETY: Window creation succeeded and ownership has not escaped this function.
-            let _ = unsafe { DestroyWindow(hwnd) };
-            return Err(windows_error("SetWindowDisplayAffinity", &error));
-        }
-        let controls = TabButton::create(instance, hwnd, ButtonRole::Stop).and_then(|button| {
-            TabButton::create(instance, hwnd, ButtonRole::AllowAgain)
-                .map(|allow_again| (button, allow_again))
-        });
-        let (button, allow_again) = match controls {
-            Ok(controls) => controls,
-            Err(error) => {
-                // SAFETY: Window creation succeeded and ownership has not escaped this function.
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return Err(error);
-            }
-        };
+                left: monitor.left,
+                top: monitor.top,
+                width: 1,
+                height: 1,
+                ..Default::default()
+            },
+        )?;
+        window.hide_from_capture()?;
+        let hwnd = window.handle();
+        let control = |role| TabButton::create(allow_again_class, hwnd, role);
+        let (button, allow_again) = (control(ButtonRole::Stop)?, control(ButtonRole::AllowAgain)?);
         Ok(Self {
             hwnd,
+            window,
             monitor,
             tab: None,
             origin: POINT {
@@ -1329,12 +1165,11 @@ impl TabWindow {
             name: String::new(),
             button,
             allow_again,
-            text_scale: 1.0,
         })
     }
 
-    /// Shows or hides the Stop button and the Allow again control under the tab body, in the
-    /// same place; `(stop, allow_again)` says which is offered, and at most one is. Each is shown
+    /// Shows or hides the Stop button and the Allow again control beside the words, in the same
+    /// place; `(stop, allow_again)` says which is offered, and at most one is. Each is shown
     /// only while it is offered, the tab is fully shown and the display has room for it.
     fn place_controls(
         &mut self,
@@ -1342,24 +1177,22 @@ impl TabWindow {
         painter: &Painter,
         palette: &Palette,
     ) -> io::Result<()> {
-        let metrics = button_metrics(self.monitor.dpi, self.text_scale);
-        let rect = self.tab.as_ref().filter(|_| self.visible).and_then(|tab| {
-            button_origin(
-                self.monitor,
-                self.origin.x,
-                tab.width,
-                tab.body_bottom,
-                metrics,
-            )
-            .map(|origin| (origin.x, origin.y, metrics.width, metrics.height))
-        });
-        let (dpi, text_scale) = (self.monitor.dpi, self.text_scale);
+        let placed = self
+            .tab
+            .as_ref()
+            .filter(|_| self.visible)
+            .and_then(|tab| tab.control)
+            .and_then(|control| {
+                let place = (control.left, control.top);
+                control_origin(self.monitor, self.origin, place, control.look)
+                    .map(|origin| (origin, control.look))
+            });
         // Hide first, so the two never stand in the same place at once.
         for (control, offered) in [
             (&mut self.button, stop),
             (&mut self.allow_again, allow_again),
         ] {
-            if !offered || rect.is_none() {
+            if !offered || placed.is_none() {
                 control.hide();
             }
         }
@@ -1367,9 +1200,9 @@ impl TabWindow {
             (&mut self.button, stop),
             (&mut self.allow_again, allow_again),
         ] {
-            if let Some(rect) = rect.filter(|_| offered) {
-                let repainted = control.fit(painter, palette, dpi, text_scale, metrics)?;
-                control.place(rect, repainted)?;
+            if let Some((origin, look)) = placed.filter(|_| offered) {
+                let repainted = control.fit(painter, palette, look)?;
+                control.place((origin.x, origin.y, look.width, look.height), repainted)?;
             }
         }
         Ok(())
@@ -1377,21 +1210,8 @@ impl TabWindow {
 
     /// Paints `view` for this display and names the window with its words, so a window rebuilt
     /// after a display change is named as soon as it has something to show.
-    fn paint(
-        &mut self,
-        painter: &Painter,
-        view: TabView,
-        settings: &Settings,
-        with_lamp: bool,
-    ) -> io::Result<()> {
-        let tab = painter.paint_with_lamp(
-            view,
-            &settings.palette,
-            self.monitor.dpi,
-            self.monitor.tab_space(),
-            settings.text_scale,
-            with_lamp,
-        )?;
+    fn paint(&mut self, painter: &Painter, view: TabView, settings: &Settings) -> io::Result<()> {
+        let tab = painter.paint(view, &settings.palette, self.monitor, settings.text_scale)?;
         // Name the window with the words actually painted, which a narrow display or a large
         // text size can change. A possibly held key keeps every recovery step in its name.
         let name = if view.kind == TabKind::InputHeld {
@@ -1400,7 +1220,6 @@ impl TabWindow {
             tab.spoken.clone()
         };
         self.origin = tab_origin(self.monitor, tab.width);
-        self.text_scale = settings.text_scale;
         self.tab = Some(tab);
         self.set_name(&name);
         Ok(())
@@ -1413,33 +1232,14 @@ impl TabWindow {
             return;
         }
         text.clone_into(&mut self.name);
-        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: `wide` is a NUL-terminated buffer that outlives this synchronous call, and this
-        // thread owns the window.
-        let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) };
-        // SAFETY: Value-only notification about a window this thread owns.
-        unsafe {
-            NotifyWinEvent(
-                EVENT_OBJECT_NAMECHANGE,
-                self.hwnd,
-                OBJID_WINDOW.0,
-                i32::try_from(CHILDID_SELF).unwrap_or(0),
-            );
-        }
+        self.window.set_title(text);
+        self.window.notify(EVENT_OBJECT_NAMECHANGE);
     }
 
     /// Raises a system alert for the window, which screen readers announce without the window
     /// taking focus.
     fn alert(&self) {
-        // SAFETY: Value-only notification about a window this thread owns.
-        unsafe {
-            NotifyWinEvent(
-                EVENT_SYSTEM_ALERT,
-                self.hwnd,
-                OBJID_WINDOW.0,
-                i32::try_from(CHILDID_SELF).unwrap_or(0),
-            );
-        }
+        self.window.notify(EVENT_SYSTEM_ALERT);
     }
 
     /// Keeps a visible tab above windows that became topmost after it.
@@ -1447,19 +1247,7 @@ impl TabWindow {
         self.button.raise();
         self.allow_again.raise();
         if self.visible {
-            // SAFETY: This thread owns the HWND; the call changes only z-order, without
-            // activating the window or changing its size or position.
-            let _ = unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                )
-            };
+            let _ = window::raise(self.hwnd, false);
         }
     }
 
@@ -1467,22 +1255,11 @@ impl TabWindow {
         let Some(tab) = self.tab.as_ref() else {
             return Ok(());
         };
-        tab.surface.present(self.hwnd, self.origin, alpha)?;
+        tab.surface.present(self.hwnd, self.origin, alpha, None)?;
         if !self.visible {
-            // SAFETY: This thread owns the HWND; the call shows it above other topmost windows
-            // without activating it and keeps the size and position UpdateLayeredWindow set.
-            unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                )
-            }
-            .map_err(|error| windows_error("SetWindowPos", &error))?;
+            // The size and position are the ones it was just presented with.
+            window::raise(self.hwnd, true)
+                .map_err(|error| windows_error("SetWindowPos", &error))?;
             self.visible = true;
         }
         Ok(())
@@ -1492,19 +1269,9 @@ impl TabWindow {
         self.button.hide();
         self.allow_again.hide();
         if self.visible {
-            // SAFETY: Hiding a window owned by this thread retains no pointers.
-            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            window::hide(self.hwnd);
             self.visible = false;
         }
-    }
-}
-
-impl Drop for TabWindow {
-    fn drop(&mut self) {
-        // Destroying the owner destroys the controls' windows with it; they then only release
-        // their faces.
-        // SAFETY: `hwnd` is owned by this value and is destroyed exactly once.
-        let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 }
 
@@ -1551,7 +1318,7 @@ impl Fade {
         if !animated || progress >= 1.0 {
             return self.to;
         }
-        // The same smoothstep easing the helper uses for the lamp.
+        // The same smoothstep easing the helper uses for the line.
         let eased = progress * progress * (3.0 - 2.0 * progress);
         self.from + (self.to - self.from) * eased
     }
@@ -1575,10 +1342,10 @@ enum Phase {
     FadingOut(Fade),
 }
 
-/// Paints and presents the tab on every display. Every change of message, including between two
-/// lines and one row, is painted at once at full strength. Only appearing and disappearing fade,
-/// over [`TAB_FADE`], and only with Windows animations on. While a fade runs the tab leaves its
-/// lamp rows clear, so its copy of the lamp never doubles the helper's lamp.
+/// Paints and presents the tab on every display. Every change of message is painted at once at full
+/// strength. Only appearing and disappearing fade, over [`TAB_FADE`], and only with Windows
+/// animations on. The tab and the helper never draw the same column of the line, so a fade never
+/// doubles it.
 struct Presenter {
     painter: Painter,
     shown: Option<TabView>,
@@ -1609,14 +1376,14 @@ impl Presenter {
         !matches!(self.phase, Phase::Steady)
     }
 
-    /// Whether the Stop button is shown: only under a steady tab that says an agent owns the PC.
+    /// Whether the Stop button is shown: only with a steady tab that says an agent owns the PC.
     /// Stopping, a possibly held key, a handback and reading the screen never offer it, because
     /// there is nothing left to stop or no session to stop.
     fn stop_button_offered(&self) -> bool {
         !self.fading() && self.shown.is_some_and(|view| stop_button_for(view.kind))
     }
 
-    /// Whether the steady tab is the user's stop, under which Allow again may hang. The caller
+    /// Whether the steady tab is the user's stop, which Allow again may go with. The caller
     /// also asks the latch whether a re-arm would succeed now.
     fn allow_again_offered(&self) -> bool {
         !self.fading() && self.shown.is_some_and(|view| view.kind == TabKind::Stopped)
@@ -1631,15 +1398,9 @@ impl Presenter {
             && !matches!(self.phase, Phase::FadingOut(_))
     }
 
-    fn paint(
-        &self,
-        tabs: &mut [TabWindow],
-        view: TabView,
-        settings: &Settings,
-        with_lamp: bool,
-    ) -> io::Result<()> {
+    fn paint(&self, tabs: &mut [TabWindow], view: TabView, settings: &Settings) -> io::Result<()> {
         for tab in tabs {
-            tab.paint(&self.painter, view, settings, with_lamp)?;
+            tab.paint(&self.painter, view, settings)?;
         }
         Ok(())
     }
@@ -1672,36 +1433,34 @@ impl Presenter {
             match view {
                 None => {
                     self.alert_pending = false;
-                    if let Some(shown) = self.shown {
-                        self.paint(tabs, shown, settings, !animated)?;
+                    if self.shown.is_some() {
                         self.phase = Phase::FadingOut(fade(self.alpha, 0.0));
                     }
                 }
                 // Stopping and a possibly held key show at once at full strength, cancelling any
                 // fade in progress; with animations off, everything does.
                 Some(next) if urgent(next) || !animated => {
-                    self.paint(tabs, next, settings, true)?;
+                    self.paint(tabs, next, settings)?;
                     self.shown = Some(next);
                     self.alpha = 1.0;
                     self.phase = Phase::Steady;
                 }
                 Some(next) if self.shown.is_none() || matches!(self.phase, Phase::FadingOut(_)) => {
-                    self.paint(tabs, next, settings, false)?;
+                    self.paint(tabs, next, settings)?;
                     self.shown = Some(next);
-                    // The first frame presented is already at the lamp's starting opacity.
+                    // The first frame presented is already at the line's starting opacity.
                     self.alpha = self.alpha.max(FADE_IN_FROM);
                     self.phase = Phase::FadingIn(fade(self.alpha, 1.0));
                 }
                 // A new message replaces the old one at once, at the current strength.
                 Some(next) => {
-                    let steady = matches!(self.phase, Phase::Steady);
-                    self.paint(tabs, next, settings, steady)?;
+                    self.paint(tabs, next, settings)?;
                     self.shown = Some(next);
                 }
             }
             self.present(tabs)?;
         } else if repaint && let Some(shown) = self.shown {
-            self.paint(tabs, shown, settings, !self.fading())?;
+            self.paint(tabs, shown, settings)?;
             self.present(tabs)?;
         }
         match self.phase {
@@ -1710,9 +1469,6 @@ impl Presenter {
                 self.alpha = fade.alpha(now, animated);
                 if fade.done(now, animated) {
                     self.phase = Phase::Steady;
-                    if let Some(shown) = self.shown {
-                        self.paint(tabs, shown, settings, true)?;
-                    }
                 }
                 self.present(tabs)?;
             }
@@ -1784,20 +1540,17 @@ fn announces(previous: Option<TabView>, next: TabView) -> bool {
 }
 
 /// Moves the tab windows to the virtual desktop of the foreground window, as the glow helper does
-/// for the lamp, so a desktop switch never leaves the lamp without its stop instruction.
+/// for the line, so a desktop switch never leaves the line without its stop instruction.
 fn follow_foreground_desktop(
-    manager: &IVirtualDesktopManager,
+    desktops: &VirtualDesktops<'_>,
     current: &mut Option<GUID>,
     tabs: &[TabWindow],
 ) {
-    // SAFETY: Takes no pointers and returns a Windows-owned handle or null.
-    let foreground = unsafe { GetForegroundWindow() };
+    let foreground = window::foreground();
     if foreground.is_invalid() {
         return;
     }
-    // SAFETY: COM is initialized on this thread and `foreground` is a Windows-owned handle; a
-    // window that closed in between only makes the call fail.
-    let Ok(desktop) = (unsafe { manager.GetWindowDesktopId(foreground) }) else {
+    let Ok(desktop) = desktops.desktop_of(foreground) else {
         return;
     };
     if *current == Some(desktop) || desktop == GUID::zeroed() {
@@ -1805,8 +1558,7 @@ fn follow_foreground_desktop(
     }
     let mut moved = true;
     for tab in tabs {
-        // SAFETY: The manager is live and `tab.hwnd` is owned by this thread and process.
-        moved &= unsafe { manager.MoveWindowToDesktop(tab.hwnd, &raw const desktop) }.is_ok();
+        moved &= desktops.move_window(tab.hwnd, &desktop).is_ok();
     }
     // Remember the desktop only once every tab is on it, so a failed move is retried.
     if moved {
@@ -1821,18 +1573,17 @@ fn run(
     ready: &mpsc::SyncSender<Result<(), String>>,
     started: &Cell<bool>,
 ) -> io::Result<()> {
-    let _com =
+    let com =
         ComApartment::multithreaded().map_err(|error| windows_error("CoInitializeEx", &error))?;
     // Without the shell's manager the tab still works; it just cannot follow desktop switches.
-    let desktops = virtual_desktop_manager().ok();
+    let desktops = virtual_desktops(&com).ok();
     let presenter = Presenter::new(Painter::new()?);
     let mut native = NativeStop::create()?;
     native.sync_monitors(&enumerate_monitors()?)?;
     // Indicator changes post to this thread so the tab answers them at once, not at its next poll.
-    // SAFETY: Takes no arguments and returns this thread's ID.
     signals
         .ui_thread
-        .store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+        .store(messages::this_thread(), Ordering::SeqCst);
     started.set(true);
     let _ = ready.send(Ok(()));
     let result = tab_loop(
@@ -1853,7 +1604,7 @@ fn tab_loop(
     exiting: &AtomicBool,
     mut native: NativeStop,
     mut presenter: Presenter,
-    desktops: Option<&IVirtualDesktopManager>,
+    desktops: Option<&VirtualDesktops<'_>>,
 ) -> io::Result<()> {
     let mut desktop = None;
     let mut model = TabModel::default();
@@ -1886,6 +1637,7 @@ fn tab_loop(
         repaint |= presenter
             .painter
             .set_esc_hint(controller.esc_stop_available());
+        repaint |= presenter.painter.set_doing(signals.doing());
         if now >= next_settings
             || SETTINGS_CHANGED.with(|flag| flag.replace(false))
             || displays.must_read_now(session_owned)
@@ -1935,7 +1687,7 @@ fn tab_loop(
         presenter.update(&mut native.tabs, view, &settings, repaint, now)?;
         signals.show_esc_hint(presenter.shows_esc_hint());
         // The Stop button is offered with a tab that says an agent owns the PC, once it is fully
-        // on screen, and never with any other message. Allow again hangs under the user's stop
+        // on screen, and never with any other message. Allow again stands beside the user's stop
         // once its work has drained, when a press can succeed.
         let offered = (
             presenter.stop_button_offered(),
@@ -1999,16 +1751,11 @@ enum WaitOutcome {
 /// only for session, state and fade polling, so an idle thread wakes `1000 / timeout_ms` times
 /// per second.
 fn wait_for_input(timeout_ms: u32) -> windows::core::Result<WaitOutcome> {
-    // SAFETY: No handles are passed; the call only waits on this thread's message queue.
-    let result =
-        unsafe { MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
-    if result == WAIT_TIMEOUT {
-        Ok(WaitOutcome::TimedOut)
-    } else if result == WAIT_FAILED {
-        Err(windows::core::Error::from_thread())
+    Ok(if messages::wait(timeout_ms)? {
+        WaitOutcome::Input
     } else {
-        Ok(WaitOutcome::Input)
-    }
+        WaitOutcome::TimedOut
+    })
 }
 
 /// Decides one key event: `true` swallows it. A physical Esc press stops the owned session and
@@ -2043,59 +1790,52 @@ fn consume_escape(
     false
 }
 
-unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == 0 {
-        // SAFETY: HC_ACTION for WH_KEYBOARD_LL supplies a valid KBDLLHOOKSTRUCT
-        // for this callback only. Read key/flags without retaining keyboard data.
-        let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+/// Asks [`consume_escape`] about every key while the hook is on.
+struct EscapeFilter;
+
+impl KeyFilter for EscapeFilter {
+    fn swallows(event: KeyEvent) -> bool {
         // Without the tab's signals the hook keeps the stricter rule: Esc stops.
         let stops = SIGNALS.with(|slot| {
             slot.borrow()
                 .as_ref()
                 .is_none_or(|signals| signals.escape_stops())
         });
-        let handled = CONTROLLER.with(|slot| {
+        CONTROLLER.with(|slot| {
             slot.borrow().as_ref().is_some_and(|controller| {
                 ESC_STATE.with(|state| {
                     consume_escape(
                         controller,
-                        key.vkCode,
-                        key.flags.contains(LLKHF_INJECTED),
-                        (
-                            wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize,
-                            wparam.0 == WM_KEYUP as usize || wparam.0 == WM_SYSKEYUP as usize,
-                        ),
+                        event.key,
+                        event.injected,
+                        (event.down, event.up),
                         stops,
                         state,
                     )
                 })
             })
-        });
-        if handled {
-            return LRESULT(1);
-        }
+        })
     }
-    // SAFETY: Forward unchanged callback arguments for unhandled/injected keys.
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-unsafe extern "system" fn window_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_CLOSE => return LRESULT(0),
-        // Colours, text size and displays are read on the UI loop; ask it to re-read them now.
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE
-        | WM_DPICHANGED => SETTINGS_CHANGED.with(|flag| flag.set(true)),
-        WM_NCHITTEST => return LRESULT(isize::try_from(HTTRANSPARENT).unwrap_or(-1)),
-        WM_MOUSEACTIVATE => return LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or(3)),
-        _ => {}
+/// What the tab does with a message: nothing takes the pointer or the focus, and nothing closes it.
+struct TabMessages;
+
+impl Procedure for TabMessages {
+    fn answer(_: HWND, message: u32, _: WPARAM, _: LPARAM) -> Option<LRESULT> {
+        match message {
+            WM_CLOSE => Some(LRESULT(0)),
+            // Colours, text size and displays are read on the UI loop; ask it to re-read them now.
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE
+            | WM_DPICHANGED => {
+                SETTINGS_CHANGED.set(true);
+                None
+            }
+            WM_NCHITTEST => Some(LRESULT(isize::try_from(HTTRANSPARENT).unwrap_or(-1))),
+            WM_MOUSEACTIVATE => Some(LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or(3))),
+            _ => None,
+        }
     }
-    // SAFETY: Forward unchanged Win32 callback arguments to the default procedure.
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
 #[cfg(test)]
@@ -2103,13 +1843,7 @@ mod tests {
     use super::super::indicator::{TabKind, TabView};
     use super::*;
     use controlfreak_core::EscHook;
-    use windows::Win32::{
-        System::Threading::GetCurrentThreadId,
-        UI::WindowsAndMessaging::{
-            GetWindowDisplayAffinity, GetWindowRect, PM_NOREMOVE, PostThreadMessageW, SendMessageW,
-            WM_APP, WindowFromPoint,
-        },
-    };
+    use controlfreak_win32::{testing, uia::Automation};
 
     /// Tests that create the tab windows register their window class, which a process can hold
     /// only once at a time; the server never creates two.
@@ -2117,6 +1851,23 @@ mod tests {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn marks_and_words_reach_their_listeners_and_need_none() {
+        let signals = SessionSignals::new(false);
+        signals.mark(Mark::Press);
+        signals.begin(Doing::Typing);
+        assert_eq!(signals.doing(), Doing::Typing);
+        let (sender, marks) = mpsc::channel();
+        signals.draw_marks_with(move |mark| {
+            let _ = sender.send(mark);
+        });
+        signals.mark(Mark::Unchanged);
+        assert_eq!(marks.try_recv(), Ok(Mark::Unchanged));
+        assert!(marks.try_recv().is_err(), "nothing is kept for later");
+        signals.clear();
+        assert_eq!(signals.activity(), Activity::Idle);
     }
 
     #[test]
@@ -2223,7 +1974,7 @@ mod tests {
         assert!(presenter.fading(), "a new tab fades in");
         assert!(
             (presenter.alpha - FADE_IN_FROM).abs() < f32::EPSILON,
-            "from the lamp's starting opacity, so they arrive together"
+            "from the line's starting opacity, so they arrive together"
         );
         assert!(
             presenter.alert_pending,
@@ -2305,13 +2056,10 @@ mod tests {
     #[test]
     fn short_actions_and_session_changes_wake_the_tab_thread() {
         let signals = SessionSignals::new(false);
-        // SAFETY: Takes no arguments and returns this thread's ID.
         signals
             .ui_thread
-            .store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-        let mut message = MSG::default();
-        // SAFETY: `message` is writable and this test thread owns its queue.
-        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {}
+            .store(messages::this_thread(), Ordering::Release);
+        drain_messages();
         signals.set_acting(true);
         signals.set_acting(false);
         assert_eq!(
@@ -2326,8 +2074,8 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "woken, not polled"
         );
-        // SAFETY: Remove the wake-up messages so the queue is left empty.
-        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {}
+        // Remove the wake-up messages so the queue is left empty.
+        drain_messages();
         signals.ui_thread.store(0, Ordering::SeqCst);
     }
 
@@ -2352,25 +2100,18 @@ mod tests {
     #[test]
     fn input_wait_blocks_for_the_interval_then_wakes_for_pending_messages() {
         // Create this thread's queue and make sure nothing is pending.
-        let mut message = MSG::default();
-        // SAFETY: `message` is writable and this test thread owns its queue.
-        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {}
+        drain_messages();
 
         let started = std::time::Instant::now();
         assert_eq!(wait_for_input(60).unwrap(), WaitOutcome::TimedOut);
         assert!(started.elapsed() >= std::time::Duration::from_millis(40));
 
-        // SAFETY: Posting a plain-value message to this thread's own queue.
-        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0)) }.unwrap();
-        // A peek without removal marks the message as seen. A plain wait would sleep through
-        // it; MWMO_INPUTAVAILABLE must still return at once.
-        // SAFETY: Same writable message and owned queue; PM_NOREMOVE leaves it queued.
-        assert!(unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_NOREMOVE) }.as_bool());
+        messages::wake(messages::this_thread());
         let started = std::time::Instant::now();
         assert_eq!(wait_for_input(5_000).unwrap(), WaitOutcome::Input);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        // SAFETY: Remove the test message so the queue is left empty.
-        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {}
+        // Remove the test message so the queue is left empty.
+        drain_messages();
     }
 
     #[test]
@@ -2394,22 +2135,16 @@ mod tests {
                 text_scale: 1.0,
                 animated: false,
             },
-            true,
         )
         .unwrap();
         tab.present(255).unwrap();
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        // SAFETY: `rect` is writable for the synchronous call and the window is live.
-        unsafe { GetWindowRect(tab.hwnd, &raw mut rect) }.unwrap();
+        let rect = window::rect(tab.hwnd).unwrap();
         assert_eq!(
             rect.top, monitor.top,
-            "the tab hangs from the display's top edge"
+            "the tab starts at the display's top edge"
         );
-        let mut affinity = 0_u32;
-        // SAFETY: `affinity` is writable for the synchronous call and the window is live.
-        unsafe { GetWindowDisplayAffinity(tab.hwnd, &raw mut affinity) }.unwrap();
-        assert_eq!(
-            affinity, WDA_EXCLUDEFROMCAPTURE.0,
+        assert!(
+            testing::is_hidden_from_capture(tab.hwnd),
             "screenshots never show the tab"
         );
         for point in [
@@ -2422,27 +2157,15 @@ mod tests {
                 y: i32::midpoint(rect.top, rect.bottom),
             },
         ] {
-            // SAFETY: `point` is a plain value and the returned HWND is only compared.
-            let target = unsafe { WindowFromPoint(point) };
-            assert_ne!(target, tab.hwnd);
-            // SAFETY: Same value-only hit test; the tab must also answer as transparent.
-            let hit = unsafe {
-                SendMessageW(
-                    tab.hwnd,
-                    WM_NCHITTEST,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(
-                        (isize::try_from(point.y).unwrap() << 16)
-                            | isize::try_from(point.x).unwrap(),
-                    )),
-                )
-            };
-            assert_eq!(hit.0, isize::try_from(HTTRANSPARENT).unwrap());
+            assert_ne!(window::at_point(point), Some(tab.hwnd));
+            // The tab must also answer the hit test as transparent.
+            let place = testing::place_in(point.x, point.y);
+            let hit = testing::send(tab.hwnd, WM_NCHITTEST, 0, place);
+            assert_eq!(hit, isize::try_from(HTTRANSPARENT).unwrap());
         }
-        // SAFETY: Same live window; MA_NOACTIVATE keeps a physical click from focusing the tab.
-        let activate =
-            unsafe { SendMessageW(tab.hwnd, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
-        assert_eq!(activate.0, isize::try_from(MA_NOACTIVATE).unwrap());
+        // A physical click does not focus the tab.
+        let activate = testing::send(tab.hwnd, WM_MOUSEACTIVATE, 0, 0);
+        assert_eq!(activate, isize::try_from(MA_NOACTIVATE).unwrap());
     }
 
     const DOWN: (bool, bool) = (true, false);
@@ -2756,13 +2479,25 @@ mod tests {
 
     #[test]
     fn the_stop_button_fits_the_display_and_text_size_and_stays_on_the_display() {
-        let at_100 = button_metrics(96, 1.0);
-        assert_eq!((at_100.width, at_100.height), (104, 32));
-        let at_200 = button_metrics(192, 1.0);
-        assert_eq!((at_200.width, at_200.height), (208, 64));
-        let big_text = button_metrics(96, 2.0);
-        assert_eq!((big_text.width, big_text.height), (208, 64));
-        assert_eq!(button_metrics(96, 9.0), button_metrics(96, 2.25));
+        let painter = Painter::new().unwrap();
+        let control = |dpi, scale| {
+            let monitor = Monitor::synthetic(3840, 2064, dpi);
+            let view = TabView {
+                kind: TabKind::Waiting,
+                admin: false,
+                expanded: false,
+            };
+            let tab = painter.paint(view, &Palette::STANDARD, monitor, scale);
+            tab.unwrap().control.unwrap().look
+        };
+        let at_100 = control(96, 1.0);
+        assert_eq!(at_100.height, 32);
+        assert!(at_100.width >= 48, "wide enough to hit: {}", at_100.width);
+        for grown in [control(192, 1.0), control(96, 2.0)] {
+            assert_eq!(grown.height, 64);
+            assert!(grown.width > at_100.width * 3 / 2);
+        }
+        assert_eq!(control(96, 9.0), control(96, 2.25));
 
         let monitor = Monitor {
             left: -1920,
@@ -2771,24 +2506,20 @@ mod tests {
             bottom: 780,
             dpi: 96,
         };
-        let origin = button_origin(monitor, -1260, 600, 80, at_100).unwrap();
-        assert_eq!(
-            origin.y,
-            monitor.top + 80 + at_100.gap,
-            "under the tab body"
-        );
-        assert_eq!(origin.x, -1260 + (600 - 104) / 2, "centred under the tab");
-        let edge = button_origin(monitor, -40, 600, 80, at_100).unwrap();
+        let tab = |x| POINT { x, y: monitor.top };
+        let origin = control_origin(monitor, tab(-1260), (400, 2), at_100).unwrap();
+        assert_eq!((origin.x, origin.y), (-860, monitor.top + 2), "in the tab");
+        let edge = control_origin(monitor, tab(-40), (400, 2), at_100).unwrap();
         assert_eq!(
             edge.x,
             monitor.right - at_100.width,
             "never off the display"
         );
         let short = Monitor {
-            bottom: monitor.top + 100,
+            bottom: monitor.top + 20,
             ..monitor
         };
-        assert!(button_origin(short, -1260, 600, 80, at_100).is_none());
+        assert!(control_origin(short, tab(-1260), (400, 2), at_100).is_none());
     }
 
     #[test]
@@ -2856,7 +2587,7 @@ mod tests {
             !show(&mut presenter, TabKind::Stopped),
             "the user already stopped"
         );
-        assert!(presenter.allow_again_offered(), "Allow again hangs there");
+        assert!(presenter.allow_again_offered(), "Allow again goes there");
         assert!(
             !show(&mut presenter, TabKind::Reading),
             "reading the screen owns nothing to stop"
@@ -2877,7 +2608,12 @@ mod tests {
         };
         let paint = |painter: &Painter| {
             painter
-                .paint(view, &Palette::STANDARD, 96, 3840, 1.0)
+                .paint(
+                    view,
+                    &Palette::STANDARD,
+                    Monitor::synthetic(1920, 1032, 96),
+                    1.0,
+                )
                 .unwrap()
         };
         assert!(
@@ -2888,17 +2624,13 @@ mod tests {
         assert!(!painter.set_esc_hint(false), "no change, no repaint");
         let without = paint(&painter);
         assert!(!without.spoken.contains("Esc"), "{}", without.spoken);
-        assert!(without.body_bottom > 0);
+        assert_eq!(without.control.unwrap().look.label, "stop");
         assert!(painter.set_esc_hint(true));
         assert!(paint(&painter).spoken.contains("Esc to stop"));
     }
 
     #[test]
     fn the_stop_button_is_a_real_enabled_button_that_stops_only_an_owned_session() {
-        use windows::Win32::UI::{
-            Input::KeyboardAndMouse::IsWindowEnabled,
-            WindowsAndMessaging::{GWL_EXSTYLE, GetParent, GetWindowLongPtrW},
-        };
         let _windows = window_class_lock();
         super::super::ensure_dpi_awareness().unwrap();
         let mut native = NativeStop::create().unwrap();
@@ -2908,29 +2640,24 @@ mod tests {
         let button = tab.button.hwnd;
 
         // Enabled and not transparent, unlike the tab, so hit-testing resolves to this process.
-        // SAFETY: Both windows are live and owned by this thread.
-        unsafe {
-            assert!(IsWindowEnabled(button).as_bool());
-            assert!(!IsWindowEnabled(tab.hwnd).as_bool());
-            let style = u32::try_from(GetWindowLongPtrW(button, GWL_EXSTYLE)).unwrap();
-            assert_eq!(style & WS_EX_TRANSPARENT.0, 0);
-            assert_ne!(style & WS_EX_NOACTIVATE.0, 0, "never takes focus");
-            assert_eq!(GetParent(button).unwrap(), tab.hwnd, "owned by its tab");
-        }
-        let mut affinity = 0_u32;
-        // SAFETY: `affinity` is writable for the synchronous call and the window is live.
-        unsafe { GetWindowDisplayAffinity(button, &raw mut affinity) }.unwrap();
-        assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0, "never in screenshots");
+        assert!(testing::is_enabled(button));
+        assert!(!testing::is_enabled(tab.hwnd));
+        let style = u32::try_from(window::extended_style(button)).unwrap();
+        assert_eq!(style & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(style & WS_EX_NOACTIVATE.0, 0, "never takes focus");
+        assert_eq!(testing::parent(button), Some(tab.hwnd), "owned by its tab");
+        assert!(
+            testing::is_hidden_from_capture(button),
+            "never in screenshots"
+        );
 
         // UI Automation's Invoke pattern clicks with BM_CLICK.
         let controller = StopController::default();
         CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
-        // SAFETY: Same live window; BM_CLICK carries no pointers.
-        unsafe { SendMessageW(button, BM_CLICK, Some(WPARAM(0)), Some(LPARAM(0))) };
+        testing::send(button, BM_CLICK, 0, 0);
         assert!(!controller.is_stopped(), "no session, nothing to stop");
         controller.set_session_active(true);
-        // SAFETY: Same live window; BM_CLICK carries no pointers.
-        unsafe { SendMessageW(button, BM_CLICK, Some(WPARAM(0)), Some(LPARAM(0))) };
+        testing::send(button, BM_CLICK, 0, 0);
         assert!(controller.user_stopped(), "invoked, so stopped by the user");
 
         // A press sent as a message has no hardware origin, so the button drops it: only a
@@ -2939,8 +2666,7 @@ mod tests {
         again.set_session_active(true);
         CONTROLLER.with(|slot| *slot.borrow_mut() = Some(again.clone()));
         for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
-            // SAFETY: Same live window; the message carries a point, no pointers.
-            unsafe { SendMessageW(button, message, Some(WPARAM(1)), Some(LPARAM(0))) };
+            testing::send(button, message, 1, 0);
         }
         assert!(!again.is_stopped(), "a sent click is not a person's click");
         CONTROLLER.with(|slot| *slot.borrow_mut() = None);
@@ -2956,51 +2682,55 @@ mod tests {
         })
     }
 
-    /// Paints the first display's Stop button and shows it under a tab-sized space.
-    fn show_stop_button(native: &mut NativeStop) -> (HWND, ButtonMetrics, POINT) {
+    /// How a control looks on `monitor`, with the size the tab gives it.
+    fn control_look(monitor: Monitor, label: &'static str) -> ControlLook {
+        let dpi = i32::try_from(monitor.dpi).unwrap();
+        ControlLook {
+            label,
+            admin: false,
+            dpi: monitor.dpi,
+            text_scale: 1.0,
+            width: 120 * dpi / 96,
+            height: 32 * dpi / 96,
+        }
+    }
+
+    /// Paints the first display's Stop button and shows it near the top of the display.
+    fn show_stop_button(native: &mut NativeStop) -> (HWND, ControlLook, POINT) {
         let painter = Painter::new().unwrap();
         let monitor = enumerate_monitors().unwrap().remove(0);
         native.sync_monitors(&[monitor]).unwrap();
         let button = &mut native.tabs[0].button;
-        let metrics = button_metrics(monitor.dpi, 1.0);
-        let fit = |button: &mut TabButton| {
-            button
-                .fit(&painter, &Palette::STANDARD, monitor.dpi, 1.0, metrics)
-                .unwrap()
-        };
+        let look = control_look(monitor, "esc to stop");
+        let fit = |button: &mut TabButton| button.fit(&painter, &Palette::STANDARD, look).unwrap();
         assert_eq!(look_of(button.hwnd), None, "not painted until offered");
         assert!(fit(button));
-        assert!(!fit(button), "painted once per DPI, text size and palette");
-        let origin = button_origin(monitor, monitor.left, monitor.width(), 40, metrics).unwrap();
+        assert!(!fit(button), "painted once per label, size and palette");
+        let origin = POINT {
+            x: monitor.left + (monitor.width() - look.width) / 2,
+            y: monitor.top + 40,
+        };
         button
-            .place((origin.x, origin.y, metrics.width, metrics.height), true)
+            .place((origin.x, origin.y, look.width, look.height), true)
             .unwrap();
-        (button.hwnd, metrics, origin)
+        (button.hwnd, look, origin)
     }
 
     #[test]
     fn the_stop_button_is_the_system_button_wearing_the_tabs_look() {
-        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW};
         let _windows = window_class_lock();
         super::super::ensure_dpi_awareness().unwrap();
         let mut native = NativeStop::create().unwrap();
         let (button, metrics, origin) = show_stop_button(&mut native);
 
         // Still the system button class; its picture is a layered face of ours.
-        // SAFETY: The window is live and owned by this thread.
-        let (style, ex_style) = unsafe {
-            (
-                u32::try_from(GetWindowLongPtrW(button, GWL_STYLE) & 0xffff_ffff).unwrap(),
-                u32::try_from(GetWindowLongPtrW(button, GWL_EXSTYLE)).unwrap(),
-            )
-        };
+        let style = u32::try_from(window::style(button) & 0xffff_ffff).unwrap();
+        let ex_style = u32::try_from(window::extended_style(button)).unwrap();
         assert_eq!(style & 0xf, BS_OWNERDRAW.cast_unsigned());
         assert_ne!(ex_style & WS_EX_LAYERED.0, 0);
         assert_eq!(look_of(button), Some(ButtonState::Rest));
 
-        let mut rect = RECT::default();
-        // SAFETY: `rect` is writable for the synchronous call and the window is live.
-        unsafe { GetWindowRect(button, &raw mut rect) }.unwrap();
+        let rect = window::rect(button).unwrap();
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
             (
@@ -3039,8 +2769,7 @@ mod tests {
         };
         let (on, off) = (at(4, 4), at(metrics.width + 40, 4));
         let mouse = |message, point| pointer_message(button, message, point, invoke_stop);
-        // SAFETY: Reads this thread's capture; no pointers.
-        let captured = || unsafe { GetCapture() } == button;
+        let captured = || input::capture() == button;
 
         mouse(WM_MOUSEMOVE, on);
         assert_eq!(
@@ -3082,8 +2811,7 @@ mod tests {
         // Losing the capture ends a press without a click.
         mouse(WM_MOUSEMOVE, on);
         mouse(WM_LBUTTONDOWN, on);
-        // SAFETY: Releases the capture the press above took on this thread.
-        let _ = unsafe { ReleaseCapture() };
+        input::release_capture();
         assert_eq!(
             look_of(button),
             Some(ButtonState::Hot),
@@ -3115,17 +2843,9 @@ mod tests {
         native.sync_monitors(&[monitor]).unwrap();
         let tab = &native.tabs[0];
         // A point inside the (still tiny, hidden) button window, in screen coordinates.
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        // SAFETY: `rect` is writable for the synchronous call and the window is live.
-        unsafe { GetWindowRect(tab.button.hwnd, &raw mut rect) }.unwrap();
-        let centre = LPARAM(
-            (isize::try_from(rect.top).unwrap() << 16)
-                | (isize::try_from(rect.left).unwrap() & 0xffff),
-        );
-        let hit_test = |window| {
-            // SAFETY: Value-only hit test sent to a live window of this thread.
-            unsafe { SendMessageW(window, WM_NCHITTEST, Some(WPARAM(0)), Some(centre)) }.0
-        };
+        let rect = window::rect(tab.button.hwnd).unwrap();
+        let place = testing::place_in(rect.left, rect.top);
+        let hit_test = |window| testing::send(window, WM_NCHITTEST, 0, place);
         assert_eq!(
             hit_test(tab.hwnd),
             isize::try_from(HTTRANSPARENT).unwrap(),
@@ -3151,12 +2871,7 @@ mod tests {
 
     #[test]
     fn the_allow_again_control_is_its_own_window_class_owned_by_the_tab() {
-        use windows::Win32::UI::{
-            Input::KeyboardAndMouse::IsWindowEnabled,
-            WindowsAndMessaging::{
-                GWL_EXSTYLE, GetClassNameW, GetParent, GetWindowLongPtrW, GetWindowTextW, HTCLIENT,
-            },
-        };
+        use windows::Win32::UI::WindowsAndMessaging::HTCLIENT;
         let _windows = window_class_lock();
         super::super::ensure_dpi_awareness().unwrap();
         let mut native = NativeStop::create().unwrap();
@@ -3164,43 +2879,33 @@ mod tests {
         native.sync_monitors(&[monitor]).unwrap();
         let tab = &native.tabs[0];
         let control = tab.allow_again.hwnd;
-        let mut class = [0_u16; 64];
-        let mut name = [0_u16; 128];
-        // SAFETY: Both windows are live and owned by this thread; the buffers are writable for
-        // these synchronous calls.
-        unsafe {
-            let length = usize::try_from(GetClassNameW(control, &mut class)).unwrap();
-            assert_eq!(
-                String::from_utf16_lossy(&class[..length]),
-                "ControlFreakAllowAgain",
-                "not a BUTTON, so nothing offers it an Invoke pattern"
-            );
-            let length = usize::try_from(GetWindowTextW(control, &mut name)).unwrap();
-            assert_eq!(
-                String::from_utf16_lossy(&name[..length]),
-                ALLOW_AGAIN_NAME,
-                "its accessible name says who can press it"
-            );
-            assert!(IsWindowEnabled(control).as_bool());
-            let style = u32::try_from(GetWindowLongPtrW(control, GWL_EXSTYLE)).unwrap();
-            assert_eq!(style & WS_EX_TRANSPARENT.0, 0);
-            assert_ne!(style & WS_EX_NOACTIVATE.0, 0, "never takes focus");
-            assert_eq!(GetParent(control).unwrap(), tab.hwnd, "owned by its tab");
-            let hit = SendMessageW(control, WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(0)));
-            assert_eq!(hit.0, isize::try_from(HTCLIENT).unwrap(), "takes clicks");
-            let activate =
-                SendMessageW(control, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0)));
-            assert_eq!(activate.0, isize::try_from(MA_NOACTIVATE).unwrap());
-        }
-        let mut affinity = 0_u32;
-        // SAFETY: `affinity` is writable for the synchronous call and the window is live.
-        unsafe { GetWindowDisplayAffinity(control, &raw mut affinity) }.unwrap();
-        assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0, "never in screenshots");
+        assert_eq!(
+            window::class_name(control).as_deref(),
+            Some("ControlFreakAllowAgain"),
+            "not a BUTTON, so nothing offers it an Invoke pattern"
+        );
+        assert_eq!(
+            window::title(control, 128).as_deref(),
+            Some(ALLOW_AGAIN_NAME),
+            "its accessible name says who can press it"
+        );
+        assert!(testing::is_enabled(control));
+        let style = u32::try_from(window::extended_style(control)).unwrap();
+        assert_eq!(style & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(style & WS_EX_NOACTIVATE.0, 0, "never takes focus");
+        assert_eq!(testing::parent(control), Some(tab.hwnd), "owned by its tab");
+        let hit = testing::send(control, WM_NCHITTEST, 0, 0);
+        assert_eq!(hit, isize::try_from(HTCLIENT).unwrap(), "takes clicks");
+        let activate = testing::send(control, WM_MOUSEACTIVATE, 0, 0);
+        assert_eq!(activate, isize::try_from(MA_NOACTIVATE).unwrap());
+        assert!(
+            testing::is_hidden_from_capture(control),
+            "never in screenshots"
+        );
     }
 
     #[test]
     fn only_a_hardware_press_allows_input_again() {
-        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
         let _windows = window_class_lock();
         super::super::ensure_dpi_awareness().unwrap();
         let mut native = NativeStop::create().unwrap();
@@ -3216,6 +2921,11 @@ mod tests {
                 assert!(allow_again_message(control, message, on, || from_a_person).is_some());
             }
         };
+        let shown_at = |at: Instant| {
+            SHOWN_AT.with(|shown| shown.borrow_mut().insert(button_key(control), at));
+        };
+        let armed = Instant::now().checked_sub(ALLOW_AGAIN_ARMING).unwrap();
+        shown_at(armed);
 
         // BM_CLICK is how UI Automation invokes a button, and any process can send it: never a
         // press, whatever the origin. Keys never press it either, and nothing can close it.
@@ -3231,16 +2941,12 @@ mod tests {
         assert!(controller.is_stopped(), "only a person allows input again");
 
         // The same through the window itself: sent, posted, and BM_CLICK.
-        // SAFETY: Value-only messages to a live window of this thread; the posted ones are
-        // dispatched below on this thread.
-        unsafe {
-            SendMessageW(control, BM_CLICK, Some(WPARAM(0)), Some(LPARAM(0)));
-            for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
-                SendMessageW(control, message, Some(WPARAM(1)), Some(on));
-            }
-            for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
-                PostMessageW(Some(control), message, WPARAM(1), on).unwrap();
-            }
+        testing::send(control, BM_CLICK, 0, 0);
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            testing::send(control, message, 1, on.0);
+        }
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            assert!(testing::post(control, message, 1, on.0));
         }
         drain_messages();
         assert!(
@@ -3249,7 +2955,17 @@ mod tests {
         );
         assert_eq!(controller.stop_epoch(), 0);
 
+        // Allow again stands where Stop was: the second click of a double click on Stop finds it
+        // just shown, and does nothing.
+        shown_at(Instant::now());
+        press(true);
+        assert!(
+            controller.is_stopped(),
+            "a press as it appears is the end of a double click"
+        );
+
         // A press from input hardware, released on the control: input is allowed again.
+        shown_at(armed);
         press(true);
         assert!(!controller.is_stopped(), "a person's press re-arms");
         assert_eq!(controller.stop_epoch(), 1);
@@ -3299,7 +3015,6 @@ mod tests {
 
     #[test]
     fn no_other_process_can_close_a_tab_control() {
-        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         let _windows = window_class_lock();
         super::super::ensure_dpi_awareness().unwrap();
         let mut native = NativeStop::create().unwrap();
@@ -3307,10 +3022,8 @@ mod tests {
         native.sync_monitors(&[monitor]).unwrap();
         let tab = &native.tabs[0];
         for control in [tab.button.hwnd, tab.allow_again.hwnd] {
-            // SAFETY: A value-only message to a live window of this thread.
-            unsafe { SendMessageW(control, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
-            // SAFETY: Only asks whether the handle still names a window.
-            assert!(unsafe { IsWindow(Some(control)) }.as_bool());
+            testing::send(control, WM_CLOSE, 0, 0);
+            assert!(window::exists(control));
         }
     }
 
@@ -3319,15 +3032,7 @@ mod tests {
     /// accessibility default action.
     #[test]
     fn ui_automation_can_press_stop_but_not_allow_again() {
-        use windows::Win32::{
-            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-            UI::Accessibility::{
-                CUIAutomation, IUIAutomation, IUIAutomationInvokePattern,
-                IUIAutomationLegacyIAccessiblePattern, UIA_InvokePatternId,
-                UIA_LegacyIAccessiblePatternId,
-            },
-        };
-        use windows::core::Interface;
+        use windows::Win32::UI::Accessibility::UIA_NamePropertyId;
         let _windows = window_class_lock();
         let controller = StopController::default();
         controller.set_session_active(true);
@@ -3344,11 +3049,9 @@ mod tests {
                 let (stop, _, origin) = show_stop_button(&mut native);
                 let painter = Painter::new().unwrap();
                 let monitor = native.tabs[0].monitor;
-                let metrics = button_metrics(monitor.dpi, 1.0);
+                let metrics = control_look(monitor, "allow again");
                 let allow = &mut native.tabs[0].allow_again;
-                allow
-                    .fit(&painter, &Palette::STANDARD, monitor.dpi, 1.0, metrics)
-                    .unwrap();
+                allow.fit(&painter, &Palette::STANDARD, metrics).unwrap();
                 allow
                     .place(
                         (
@@ -3376,45 +3079,26 @@ mod tests {
         // UI Automation runs on a thread of its own, so a hang fails the test instead of
         // stalling it.
         thread::spawn(move || {
-            let _com = ComApartment::multithreaded().unwrap();
-            // SAFETY: COM is initialized on this thread; the class ID is the system's.
-            let automation: IUIAutomation =
-                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.unwrap();
-            let element = |hwnd: isize| {
-                // SAFETY: The handle names a live window of this process.
-                unsafe { automation.ElementFromHandle(HWND(hwnd as *mut _)) }.unwrap()
-            };
-            let stop = element(stop);
-            // SAFETY: Calls on live UI Automation elements of this process.
-            unsafe {
-                stop.GetCurrentPattern(UIA_InvokePatternId)
-                    .and_then(|pattern| pattern.cast::<IUIAutomationInvokePattern>())
-                    .expect("the Stop button offers Invoke")
-                    .Invoke()
-                    .unwrap();
-            }
+            let apartment = ComApartment::multithreaded().unwrap();
+            let automation =
+                Automation::new(apartment, [UIA_NamePropertyId], 5_000, 5_000).unwrap();
+            let element = |hwnd: isize| automation.window(HWND(hwnd as *mut _)).unwrap();
+            element(stop)
+                .invoke_pattern()
+                .expect("the Stop button offers Invoke")
+                .act(true)
+                .unwrap();
             eventually("the invoked Stop button to stop", || checked.user_stopped());
             checked.set_session_active(false);
             assert!(checked.can_rearm());
 
             let allow = element(allow);
-            // SAFETY: Calls on a live UI Automation element of this process.
-            unsafe {
-                assert_eq!(
-                    allow.CurrentName().unwrap().display().to_string(),
-                    ALLOW_AGAIN_NAME
-                );
-                assert!(
-                    allow.GetCurrentPattern(UIA_InvokePatternId).is_err(),
-                    "Allow again offers no Invoke pattern"
-                );
-                if let Ok(legacy) = allow
-                    .GetCurrentPattern(UIA_LegacyIAccessiblePatternId)
-                    .and_then(|pattern| pattern.cast::<IUIAutomationLegacyIAccessiblePattern>())
-                {
-                    let _ = legacy.DoDefaultAction();
-                }
-            }
+            assert_eq!(allow.name().unwrap(), ALLOW_AGAIN_NAME);
+            assert!(
+                allow.invoke_pattern().is_err(),
+                "Allow again offers no Invoke pattern"
+            );
+            let _ = allow.do_default_action();
             thread::sleep(Duration::from_millis(300));
             done.send(checked.is_stopped()).unwrap();
         });
