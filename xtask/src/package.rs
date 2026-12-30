@@ -137,6 +137,18 @@ pub fn archive_name(version: &str) -> String {
 pub fn installer_name(version: &str) -> String {
     format!("ControlFreak-{version}.exe")
 }
+/// The bare server executable, for clients pointed at it without installing anything.
+pub fn portable_name(version: &str) -> String {
+    format!("ControlFreak-{version}-portable.exe")
+}
+/// Every published file that has its own checksum.
+pub fn artifact_names(version: &str) -> [String; 3] {
+    [
+        archive_name(version),
+        installer_name(version),
+        portable_name(version),
+    ]
+}
 
 pub fn build(
     metadata: &Metadata,
@@ -213,17 +225,17 @@ pub fn build(
     let mut zip = ZipWriter::new(File::create(&archive)?);
     zip_directory(&mut zip, &payload, &payload)?;
     zip.finish()?;
-    for artifact in [archive, output.join(installer_name(version))] {
-        let name = artifact
-            .file_name()
-            .ok_or("Missing artifact name")?
-            .to_string_lossy();
+    fs::copy(
+        payload.join("controlfreak.exe"),
+        output.join(portable_name(version)),
+    )?;
+    for name in artifact_names(version) {
         fs::write(
             output.join(format!("{name}.sha256")),
-            format!("{}  {name}\n", hash(&artifact)?),
+            format!("{}  {name}\n", hash(&output.join(&name))?),
         )?;
     }
-    println!("Windows installer, portable ZIP and checksums built.");
+    println!("Windows installer, portable EXE, portable ZIP and checksums built.");
     Ok(())
 }
 
@@ -280,7 +292,7 @@ pub fn publish(directory: &Path, tag: &str, metadata: &Metadata) -> Result<()> {
     fs::write(
         &notes_path,
         format!(
-            "{notes}\nWindows x64: download the EXE installer for installation and optional MCP client configuration, or the ZIP for portable use. These binaries are unsigned. SHA-256 checksums are included; each package contains license information and SBOMs.\n"
+            "{notes}\nWindows x64: `ControlFreak-{version}.exe` installs ControlFreak and can connect MCP clients. `ControlFreak-{version}-portable.exe` is the MCP server itself: save it anywhere and point your client at it, with nothing to install. The ZIP holds the same server with the setup helper, license information and SBOMs. These binaries are unsigned. SHA-256 checksums are included.\n"
         ),
     )?;
     let mut command = Command::new("gh");
@@ -298,7 +310,7 @@ pub fn publish(directory: &Path, tag: &str, metadata: &Metadata) -> Result<()> {
     if version.contains('-') {
         command.arg("--prerelease");
     }
-    for name in [archive_name(version), installer_name(version)] {
+    for name in artifact_names(version) {
         let artifact = directory.join(&name);
         let checksum = directory.join(format!("{name}.sha256"));
         if fs::read_to_string(&checksum)?.trim() != format!("{}  {name}", hash(&artifact)?) {

@@ -13,7 +13,14 @@ pub enum PlatformError {
     /// This action was refused, but the target is unchanged and the session keeps it. The next
     /// action checks again, so the agent can recover (for example with `focus_window`).
     #[error("approved target cannot take this action right now: {reason}")]
-    TargetRefused { cause: RefusalCause, reason: String },
+    TargetRefused {
+        cause: RefusalCause,
+        reason: String,
+        /// The window in front when the approved one was not, so the agent can act on it
+        /// without listing windows first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground: Option<ForegroundHolder>,
+    },
     #[error(
         "foreground activation failed: {reason} after {attempts} attempts and {elapsed_ms} ms; Windows can refuse focus changes requested by a background process, so ask the user to click the target window, then try again"
     )]
@@ -72,6 +79,25 @@ pub enum PlatformError {
     Unavailable { reason: String },
 }
 
+/// The window that held the foreground when an action was refused with
+/// [`RefusalCause::NotForeground`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundHolder {
+    /// A reference to the window, as `list_windows` issues it, when one could be issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub process_id: u32,
+    /// The session's approved window is in the window's owner chain, and they belong to
+    /// different processes: for example the file dialog a browser shows from a helper process.
+    pub owned_by_target: bool,
+    /// The session can send input to the window by naming its `target_ref`, without a new
+    /// session: the approved window owns it, it is on the same virtual desktop, and its process
+    /// has the approved process's integrity level and no UI Access.
+    pub addressable: bool,
+}
+
 /// Why an action was refused while the session's target stayed valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +119,13 @@ pub enum RefusalCause {
     /// The session keeps it with its new bounds; observe again so that coordinates match where
     /// it is now, then act.
     TargetMoved,
+    /// The action named a window other than the session's approved window, and that window may
+    /// not take the session's input: the approved window is not in its owner chain, or it is on
+    /// another virtual desktop, or its process runs at another integrity level or with UI Access.
+    NotOwnedWindow,
+    /// The action named a window that the approved window owns, and that window closed or
+    /// changed. The session keeps its approved window.
+    OwnedWindowClosed,
 }
 
 impl RefusalCause {
@@ -106,14 +139,20 @@ impl RefusalCause {
             Self::OwnIndicator => "own_indicator",
             Self::DestinationUnidentified => "destination_unidentified",
             Self::TargetMoved => "target_moved",
+            Self::NotOwnedWindow => "not_owned_window",
+            Self::OwnedWindowClosed => "owned_window_closed",
         }
     }
 
     /// Whether the same request can succeed after the recovery its message names. Pointing at
-    /// The server's own Stop button is never retryable: the request itself must change.
+    /// the server's own Stop button, or naming a window the session cannot address, is never
+    /// retryable: the request itself must change.
     #[must_use]
     const fn retryable(self) -> bool {
-        !matches!(self, Self::OwnIndicator)
+        !matches!(
+            self,
+            Self::OwnIndicator | Self::NotOwnedWindow | Self::OwnedWindowClosed
+        )
     }
 }
 
@@ -257,6 +296,7 @@ impl PlatformError {
         Self::TargetRefused {
             cause,
             reason: reason.into(),
+            foreground: None,
         }
     }
 
@@ -432,6 +472,12 @@ mod tests {
             ),
             (RefusalCause::OwnIndicator, "own_indicator", false),
             (RefusalCause::TargetMoved, "target_moved", true),
+            (RefusalCause::NotOwnedWindow, "not_owned_window", false),
+            (
+                RefusalCause::OwnedWindowClosed,
+                "owned_window_closed",
+                false,
+            ),
         ] {
             let error = PlatformError::refused(cause, "x");
             assert_eq!(error.reason_code(), Some(reason), "{error}");

@@ -55,6 +55,18 @@ ControlFreak-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLIENTS=cla
 - Exit code `10` means ControlFreak installed but at least one CLI command failed (for example, the CLI was not on `PATH`). See `setup-results.txt`.
 - Silent uninstall keeps client entries unless you add `/REMOVECONFIG=1`.
 
+## Portable EXE
+
+`ControlFreak-<version>-portable.exe` is the MCP server itself, with nothing to install.
+
+1. Save it to a folder that will not move, such as `%LOCALAPPDATA%\ControlFreak`. You can rename it, for example to `controlfreak.exe`, so the path in your client stays the same across updates.
+2. Add its full path to your client as shown in [Configure a client by hand](#configure-a-client-by-hand), for example `claude mcp add --scope user controlfreak -- '<path>\controlfreak.exe'`.
+3. Restart the client.
+
+- It is the same file as `controlfreak.exe` in the installer and the ZIP. It needs no other file beside it. `controlfreak --licenses` prints its license and the third-party notices.
+- It writes no settings, files or registry entries and does not register clients. To remove it, remove the client entry and delete the file.
+- To update, quit the clients that run it, because Windows locks a running EXE, then replace the file under the same name.
+
 ## Portable ZIP
 
 Extract `controlfreak-v<version>-x86_64-pc-windows-msvc.zip` to a folder that will not move, then
@@ -64,7 +76,7 @@ not the MCP server.
 ## Verify a download
 
 Every release file has a `.sha256` checksum. From 0.1.0, the installer, the ZIP and both
-executables inside the ZIP also have GitHub build provenance attestations:
+executables inside the ZIP also have GitHub build provenance attestations, as does the portable EXE from the release that adds it:
 
 ```powershell
 gh attestation verify ControlFreak-<version>.exe --repo Subhransu-De/ControlFreak

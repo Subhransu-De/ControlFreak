@@ -644,7 +644,7 @@ fn describe_popup(
         popup_style,
         owned_by_target: owned_by(hwnd, target),
     };
-    if !is_popup_kind(&traits) || !super::target::window_serves_target(target_id, hwnd) {
+    if !is_popup_kind(&traits) || !super::target::window_serves_target(target_id, false, hwnd) {
         return None;
     }
     let rect = visible_window_bounds(hwnd).ok()?;

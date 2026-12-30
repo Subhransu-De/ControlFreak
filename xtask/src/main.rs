@@ -44,7 +44,7 @@ enum Task {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Package existing release binaries as an EXE and ZIP.
+    /// Package existing release binaries as an installer, a portable EXE and a ZIP.
     Package {
         #[arg(long)]
         compiler: PathBuf,

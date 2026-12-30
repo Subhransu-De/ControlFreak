@@ -227,7 +227,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release changelog is missing or empty.' }
 
       - name: Install cargo-auditable and cargo-cyclonedx
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-auditable@0.7.8,cargo-cyclonedx@0.5.10
           fallback: none
@@ -247,7 +247,7 @@ jobs:
       - name: Install pinned portable compiler
         run: cargo xtask compiler --output "$env:RUNNER_TEMP/inno"
 
-      - name: Build installer and portable archive
+      - name: Build installer, portable EXE and portable archive
         run: cargo xtask package --compiler "$env:RUNNER_TEMP/inno/compiler/ISCC.exe" --output dist --tag $env:RELEASE_TAG --require-sbom
 
       - name: Verify packaged executable and checksums
@@ -266,7 +266,7 @@ jobs:
       - name: Verify the production installer in a synthetic profile
         run: cargo xtask test-installer --package dist --output "$env:RUNNER_TEMP/installer-test" --production-installer
 
-      # The installer, the ZIP and the executables inside it, so an extracted
+      # The installer, the portable EXE, the ZIP and the executables inside it, so an extracted
       # controlfreak.exe can be verified on its own. The source is the tagged
       # release commit on main.
       - name: Attest build provenance

@@ -1592,8 +1592,10 @@ fn tool_list_stays_compact() {
     // pasted into every tool does. Main had grown to 69,323 bytes when find_elements (#11) added
     // 1,649 for a 28th tool, so the limit moved from 70,000 to keep that headroom.
     // act_on_element (#11), the 29th tool, added 3,428 (75,478 in all), most of it the shared
-    // action observation options, so the limit moved from 72,500.
-    assert!(list.len() < 78_000, "tools/list is {} bytes", list.len());
+    // action observation options, so the limit moved from 72,500. Main was at about 77,600 when
+    // owned-window addressing added `owned_window` to the input report of 11 tools (78,001 in
+    // all), so the limit moved from 78,000.
+    assert!(list.len() < 80_500, "tools/list is {} bytes", list.len());
     for tool in tools() {
         let output = Value::Object((*tool.output_schema.unwrap()).clone()).to_string();
         assert!(

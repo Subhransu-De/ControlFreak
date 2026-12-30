@@ -18,6 +18,10 @@ pub struct MutationControl {
     progress: Arc<Mutex<MutationProgress>>,
     target: Arc<Mutex<Option<String>>>,
     target_invalidated: Arc<AtomicBool>,
+    /// The window this operation's input goes to when the operation named another window than
+    /// the session's approved one: a window that the approved window owns. One operation's
+    /// choice, never the session's: every operation starts without one.
+    addressed: Arc<Mutex<Option<String>>>,
     /// When the request or operation this control belongs to began.
     started: Instant,
 }
@@ -30,6 +34,7 @@ impl Default for MutationControl {
             progress: Arc::default(),
             target: Arc::default(),
             target_invalidated: Arc::default(),
+            addressed: Arc::default(),
             started: Instant::now(),
         }
     }
@@ -75,6 +80,7 @@ impl MutationControl {
             cancelled: Arc::clone(&self.cancelled),
             parents,
             progress: Arc::clone(&self.progress),
+            addressed: Arc::default(),
             started: self.started,
         }
     }
@@ -105,6 +111,30 @@ impl MutationControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Sends this operation's input to `target`, a window that the session's approved window owns,
+    /// after the backend admitted it. The session keeps its approved window, and the next
+    /// operation starts addressed to it again. Recorded in the progress as `owned_window`.
+    pub fn address(&self, target: &str) {
+        *self
+            .addressed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target.to_owned());
+        self.update_progress(|progress| progress.owned_window = true);
+    }
+
+    /// The window that this operation addresses in place of the approved one, if any.
+    pub fn addressed_target(&self) -> Option<String> {
+        self.addressed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The window this operation's input goes to: the addressed window, else the approved one.
+    pub fn input_target(&self) -> Option<String> {
+        self.addressed_target().or_else(|| self.approved_target())
     }
 
     pub fn target_foreground(&self, remained: bool) {
@@ -146,6 +176,7 @@ impl MutationControl {
     pub fn for_operation(&self) -> Self {
         Self {
             progress: Arc::default(),
+            addressed: Arc::default(),
             started: Instant::now(),
             ..self.clone()
         }
@@ -315,6 +346,25 @@ mod tests {
         let fresh = indicator.with_cancellation(MutationControl::default());
         fresh.bind_target("different").unwrap();
         fresh.check_target().unwrap();
+    }
+
+    #[test]
+    fn an_addressed_window_belongs_to_one_operation_and_keeps_the_session_target() {
+        let session = MutationControl::default();
+        let indicator = MutationControl::default();
+        let first = indicator.with_cancellation(session.clone()).for_operation();
+        first.bind_target("approved").unwrap();
+        first.address("owned");
+        assert_eq!(first.input_target().as_deref(), Some("owned"));
+        assert_eq!(first.approved_target().as_deref(), Some("approved"));
+        assert!(first.progress().owned_window);
+        // A clone is the same operation; the next operation addresses the approved window.
+        assert_eq!(first.clone().addressed_target().as_deref(), Some("owned"));
+        let next = indicator.with_cancellation(session.clone()).for_operation();
+        assert_eq!(next.addressed_target(), None);
+        assert_eq!(next.input_target().as_deref(), Some("approved"));
+        assert!(!next.progress().owned_window);
+        assert_eq!(first.for_operation().addressed_target(), None);
     }
 
     #[test]

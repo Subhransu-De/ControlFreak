@@ -13,6 +13,10 @@ const BUILTIN: &[(&str, &str)] = &[
     ("clipped", include_str!("../scenes/clipped.toml")),
     ("with-popup", include_str!("../scenes/with-popup.toml")),
     (
+        "owned-by-another-process",
+        include_str!("../scenes/owned-by-another-process.toml"),
+    ),
+    (
         "empty-desktop",
         include_str!("../scenes/empty-desktop.toml"),
     ),
@@ -54,6 +58,9 @@ pub struct WindowSpec {
     /// A press of the fixture's button opens an untitled popup that takes the foreground.
     #[serde(default)]
     pub(crate) popup_on_ping: bool,
+    /// The key of an earlier window of the scene that owns this one, from another process.
+    #[serde(default)]
+    pub(crate) owner: Option<String>,
 }
 
 fn default_color() -> String {
@@ -102,6 +109,15 @@ impl Scene {
             if !valid_key {
                 return Err(format!(
                     "window key {:?} must be lowercase letters, digits and dashes",
+                    window.key
+                ));
+            }
+            // Windows open in order, so an owner must be open already.
+            if let Some(owner) = &window.owner
+                && !keys.contains(owner.as_str())
+            {
+                return Err(format!(
+                    "window {}: owner {owner:?} is not an earlier window of the scene",
                     window.key
                 ));
             }
@@ -154,6 +170,7 @@ mod tests {
         assert_eq!(window.busy_drain_ms, 0);
         assert!(!window.clip_cursor);
         assert!(!window.popup_on_ping);
+        assert_eq!(window.owner, None);
     }
 
     #[test]
@@ -183,6 +200,14 @@ mod tests {
             (
                 "description = \"d\"\n[[window]]\nkey = \"a\"\nsize = 3\n",
                 "unknown field",
+            ),
+            (
+                "description = \"d\"\n[[window]]\nkey = \"a\"\nowner = \"b\"\n[[window]]\nkey = \"b\"\n",
+                "earlier window",
+            ),
+            (
+                "description = \"d\"\n[[window]]\nkey = \"a\"\nowner = \"a\"\n",
+                "earlier window",
             ),
         ];
         for (text, wanted) in cases {
