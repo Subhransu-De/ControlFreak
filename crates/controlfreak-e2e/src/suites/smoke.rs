@@ -34,6 +34,8 @@ pub(crate) fn suite() -> Suite {
                 .scene("single")
                 .requires(&[Capability::Ocr]),
             task("owned-dialog-accepted", owned_dialog).scene("with-dialog"),
+            task("owned-window-addressed", owned_window_addressed)
+                .scene("owned-by-another-process"),
             task("untitled-popup-described", untitled_popup_described).scene("with-popup"),
             task("foreign-window-refused", foreign_refused).scene("two-processes"),
             task("focus-after-user-input", focus_after_user_input).scene("two-processes"),
@@ -741,6 +743,75 @@ fn owned_dialog(cx: &mut Ctx<'_>) -> Result<(), Failure> {
     cx.expect("owner", "the button press", |e| {
         events::button_pressed(e, "ping")
     })?;
+    cx.end()
+}
+
+/// A window owned by the approved window from another process, as a browser's file dialog is,
+/// takes input in the same session when an action names it. Input named for the owner is refused
+/// while the owned window is in front, and the refusal names it. Once it closes, the owner takes
+/// input again without a new session.
+fn owned_window_addressed(cx: &mut Ctx<'_>) -> Result<(), Failure> {
+    let approved = cx.target("owner")?;
+    let dialog = cx.target("owned")?;
+    cx.begin(&approved)?;
+    let focused = cx.ok(
+        "focus_window",
+        json!({"window_id": dialog, "observation": {"mode": "none"}}),
+    )?;
+    ensure!(focused["input"]["owned_window"] == true, "{focused}");
+
+    let refused = cx.refused(
+        "type_text",
+        json!({"target_ref": approved, "text": "no", "observation": {"mode": "none"}}),
+    )?;
+    let foreground = &refused.structured["error"]["details"]["foreground"];
+    ensure!(
+        refused.error_reason() == Some("not_foreground")
+            && refused.structured["next_step"] == "switch_target"
+            && refused.structured["input"]["input_outcome"] == "not_started"
+            && foreground["target_ref"] == dialog.as_str()
+            && foreground["owned_by_target"] == true
+            && foreground["addressable"] == true,
+        "wrong refusal: {}",
+        refused.structured
+    );
+
+    let typed = cx.ok(
+        "type_text",
+        json!({"target_ref": dialog, "text": "B2", "observation": {"mode": "none"}}),
+    )?;
+    ensure!(typed["input"]["owned_window"] == true, "{typed}");
+    cx.expect("owned", "the text typed into it", |e| {
+        events::typed(e) == "B2"
+    })?;
+
+    let title = cx.window("owned")?.title.clone();
+    let output = cx.helper(&["--close-window", &title])?;
+    ensure!(
+        output.status.success(),
+        "the owned window could not be closed"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cx.ok("list_windows", json!({}))?["windows"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|window| window["id"] == dialog.as_str()))
+    {
+        ensure!(Instant::now() < deadline, "the owned window did not close");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // The same session: no new begin.
+    cx.focus(&approved)?;
+    cx.type_text(&approved, "A1")?;
+    cx.expect(
+        "owner",
+        "the text typed after the owned window closed",
+        |e| events::typed(e) == "A1",
+    )?;
+    let status = cx.ok("get_server_status", json!({}))?;
+    ensure!(
+        status["session"]["approved_target_ref"] == approved.as_str(),
+        "the session changed its window: {status}"
+    );
     cx.end()
 }
 

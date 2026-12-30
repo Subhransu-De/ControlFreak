@@ -152,7 +152,7 @@ pub(super) fn observe_display(
 ) -> Result<ActionObservation, PlatformError> {
     control.check("post_action_observation")?;
     validate_max_width(options.max_width)?;
-    let target_process = super::target::approved_process_id(control);
+    let target_process = super::target::target_process_id(control);
     if options.mode == ObservationMode::None {
         return Ok(ActionObservation {
             foreground_window: foreground_window(target_process),
@@ -183,7 +183,7 @@ pub(super) fn observe_foreground(
 ) -> Result<ActionObservation, PlatformError> {
     control.check("post_action_observation")?;
     validate_max_width(options.max_width)?;
-    let target_process = super::target::approved_process_id(control);
+    let target_process = super::target::target_process_id(control);
     if options.mode == ObservationMode::None {
         return Ok(ActionObservation {
             foreground_window: foreground_window(target_process),
@@ -198,7 +198,7 @@ pub(super) fn observe_foreground(
         enumerate_displays()?,
         foreground_window.as_ref(),
         || window_display_id(hwnd),
-        || super::target::approved_window_handle(control).and_then(window_display_id),
+        || super::target::target_window_handle(control).and_then(window_display_id),
     )
     .ok_or_else(|| PlatformError::OperationFailed {
         operation: "post_action_observation".to_owned(),

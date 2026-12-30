@@ -373,6 +373,26 @@ async fn an_allowlist_without_type_text_refuses_a_batch_with_a_type_step_before_
     assert_refused(RUN_ACTIONS, &scroll, "invalid_argument");
     assert!(desktop.received().is_empty());
 
+    // So does a move step, which needs move_mouse.
+    let hover = server
+        .call(
+            RUN_ACTIONS,
+            json!({"target_ref": target, "steps": [
+                {"action": "move", "x": 5, "y": 5},
+                {"action": "wait", "wait_ms": 1},
+            ]}),
+        )
+        .await;
+    assert_refused(RUN_ACTIONS, &hover, "invalid_argument");
+    assert!(
+        hover["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("move_mouse"),
+        "{hover}"
+    );
+    assert!(desktop.received().is_empty());
+
     // The tool itself is hidden, and a batch of allowed steps runs.
     let typed = server
         .call(TYPE_TEXT, json!({"target_ref": target, "text": "a"}))

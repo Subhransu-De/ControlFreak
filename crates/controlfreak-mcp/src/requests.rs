@@ -868,15 +868,13 @@ pub(super) struct RunActionsInput {
 #[derive(Debug)]
 pub(super) enum ActionStepInput {
     Click {
-        display_id: Option<String>,
-        x: Option<u32>,
-        y: Option<u32>,
-        observation_id: Option<String>,
-        image_x: Option<u32>,
-        image_y: Option<u32>,
+        point: StepPointInput,
         button: MouseButton,
         click_count: u8,
         modifiers: Vec<Key>,
+    },
+    Move {
+        point: StepPointInput,
     },
     Scroll {
         display_id: Option<String>,
@@ -922,6 +920,8 @@ struct StepFields {
     image_x: Given<u32>,
     #[serde(default, deserialize_with = "present")]
     image_y: Given<u32>,
+    #[serde(default, deserialize_with = "present")]
+    element_ref: Given<String>,
     #[serde(default, deserialize_with = "not_null")]
     button: Option<MouseButton>,
     #[serde(default, deserialize_with = "not_null")]
@@ -986,6 +986,7 @@ where
 #[serde(rename_all = "snake_case")]
 enum StepAction {
     Click,
+    Move,
     Scroll,
     TypeText,
     PressKeys,
@@ -1003,9 +1004,19 @@ impl StepFields {
                 "observation_id",
                 "image_x",
                 "image_y",
+                "element_ref",
                 "button",
                 "click_count",
                 "modifiers",
+            ],
+            StepAction::Move => &[
+                "display_id",
+                "x",
+                "y",
+                "observation_id",
+                "image_x",
+                "image_y",
+                "element_ref",
             ],
             StepAction::Scroll => &[
                 "display_id",
@@ -1034,6 +1045,7 @@ impl StepFields {
             ("observation_id", self.observation_id.is_given()),
             ("image_x", self.image_x.is_given()),
             ("image_y", self.image_y.is_given()),
+            ("element_ref", self.element_ref.is_given()),
             ("button", self.button.is_some()),
             ("click_count", self.click_count.is_some()),
             ("modifiers", self.modifiers.is_some()),
@@ -1052,15 +1064,29 @@ impl StepFields {
         }
         Ok(match self.action {
             StepAction::Click => ActionStepInput::Click {
-                display_id: self.display_id.value(),
-                x: self.x.value(),
-                y: self.y.value(),
-                observation_id: self.observation_id.value(),
-                image_x: self.image_x.value(),
-                image_y: self.image_y.value(),
+                point: StepPointInput {
+                    display_id: self.display_id.value(),
+                    x: self.x.value(),
+                    y: self.y.value(),
+                    observation_id: self.observation_id.value(),
+                    image_x: self.image_x.value(),
+                    image_y: self.image_y.value(),
+                    element_ref: self.element_ref.value(),
+                },
                 button: self.button.unwrap_or_else(default_left_button),
                 click_count: self.click_count.unwrap_or_else(default_click_count),
                 modifiers: self.modifiers.unwrap_or_default(),
+            },
+            StepAction::Move => ActionStepInput::Move {
+                point: StepPointInput {
+                    display_id: self.display_id.value(),
+                    x: self.x.value(),
+                    y: self.y.value(),
+                    observation_id: self.observation_id.value(),
+                    image_x: self.image_x.value(),
+                    image_y: self.image_y.value(),
+                    element_ref: self.element_ref.value(),
+                },
             },
             StepAction::Scroll => ActionStepInput::Scroll {
                 display_id: self.display_id.value(),
@@ -1100,10 +1126,13 @@ impl<'de> Deserialize<'de> for ActionStepInput {
 #[derive(Debug, Clone)]
 pub(super) enum ActionStep {
     Click {
-        target: PointerTarget,
+        target: StepPoint,
         button: MouseButton,
         click_count: u8,
         modifiers: Vec<Key>,
+    },
+    Move {
+        target: StepPoint,
     },
     Scroll {
         target: PointerTarget,
@@ -1126,6 +1155,7 @@ impl ActionStep {
     pub(super) const fn kind(&self) -> &'static str {
         match self {
             Self::Click { .. } => "click",
+            Self::Move { .. } => "move",
             Self::Scroll { .. } => "scroll",
             Self::TypeText { .. } => "type_text",
             Self::PressKeys { .. } => "press_keys",
@@ -1138,11 +1168,65 @@ impl ActionStep {
     pub(super) const fn tool(&self) -> Option<&'static str> {
         match self {
             Self::Click { .. } => Some(super::CLICK_MOUSE),
+            Self::Move { .. } => Some(super::MOVE_MOUSE),
             Self::Scroll { .. } => Some(super::SCROLL_MOUSE),
             Self::TypeText { .. } => Some(super::TYPE_TEXT),
             Self::PressKeys { .. } => Some(super::PRESS_KEYS),
             Self::Wait { .. } => None,
         }
+    }
+}
+
+/// Where a click or move step points: a position, or the centre of an element that the server
+/// finds again when the step runs.
+#[derive(Debug, Clone)]
+pub(super) enum StepPoint {
+    Pointer(PointerTarget),
+    Element(controlfreak_core::LocateElementRequest),
+}
+
+/// The point fields of a click or move step, as they arrive.
+#[derive(Debug)]
+pub(super) struct StepPointInput {
+    display_id: Option<String>,
+    x: Option<u32>,
+    y: Option<u32>,
+    observation_id: Option<String>,
+    image_x: Option<u32>,
+    image_y: Option<u32>,
+    element_ref: Option<String>,
+}
+
+impl StepPointInput {
+    /// Exactly one of x/y, an image point or `element_ref`. An element reference is bound to
+    /// the batch's `target_ref`.
+    fn checked(&self, target_ref: &str) -> Result<StepPoint, String> {
+        let one_point = "provide x and y (display_id is optional), observation_id with image_x and image_y, or element_ref";
+        let display = (self.display_id.clone(), self.x, self.y);
+        let image = (self.observation_id.as_deref(), self.image_x, self.image_y);
+        let Some(element_ref) = self.element_ref.as_deref() else {
+            return point(display, image)
+                .map(StepPoint::Pointer)
+                .map_err(|_| one_point.to_owned());
+        };
+        let positioned = display.0.is_some()
+            || display.1.is_some()
+            || display.2.is_some()
+            || image.0.is_some()
+            || image.1.is_some()
+            || image.2.is_some();
+        if positioned {
+            return Err(one_point.to_owned());
+        }
+        if element_ref.is_empty() {
+            return Err("element_ref must not be empty".to_owned());
+        }
+        Ok(StepPoint::Element(
+            controlfreak_core::LocateElementRequest {
+                target_ref: target_ref.to_owned(),
+                element_ref: element_ref.to_owned(),
+            },
+        ))
     }
 }
 
@@ -1170,16 +1254,12 @@ fn validate_modifiers(modifiers: &[Key]) -> Result<(), String> {
 }
 
 impl ActionStepInput {
-    /// Checks one step with the same limits as its single-action tool.
-    fn validate(&self) -> Result<ActionStep, String> {
+    /// Checks one step with the same limits as its single-action tool. An element reference is
+    /// bound to the batch's `target_ref`.
+    fn validate(&self, target_ref: &str) -> Result<ActionStep, String> {
         match self {
             Self::Click {
-                display_id,
-                x,
-                y,
-                observation_id,
-                image_x,
-                image_y,
+                point,
                 button,
                 click_count,
                 modifiers,
@@ -1189,15 +1269,15 @@ impl ActionStepInput {
                 }
                 validate_modifiers(modifiers)?;
                 Ok(ActionStep::Click {
-                    target: point(
-                        (display_id.clone(), *x, *y),
-                        (observation_id.as_deref(), *image_x, *image_y),
-                    )?,
+                    target: point.checked(target_ref)?,
                     button: *button,
                     click_count: *click_count,
                     modifiers: modifiers.clone(),
                 })
             }
+            Self::Move { point } => Ok(ActionStep::Move {
+                target: point.checked(target_ref)?,
+            }),
             Self::Scroll {
                 display_id,
                 x,
@@ -1279,7 +1359,7 @@ impl RunActionsInput {
             .iter()
             .enumerate()
             .map(|(index, step)| {
-                step.validate()
+                step.validate(&self.target_ref)
                     .map_err(|reason| PlatformError::InvalidArgument {
                         argument: format!("steps[{index}]"),
                         reason,
