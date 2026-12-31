@@ -1,0 +1,23 @@
+name: Auto-merge Dependabot pull requests
+
+on:
+  pull_request:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # GitHub squash-merges once the checks the main ruleset requires pass; a pull request with a
+      # failing check stays open. GITHUB_TOKEN cannot do this: it may not merge changes to workflow
+      # files, and its merges start no CI on main, which a release requires.
+      - name: Merge when the required checks pass
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_MERGE_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge "$PR_URL" --auto --squash
