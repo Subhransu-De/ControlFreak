@@ -86,6 +86,15 @@ impl ToolSpec {
         matches!(self.route, Route::Input(_))
     }
 
+    /// Repeatedly polls the screen until a condition is met or a timeout expires.
+    pub(super) fn watches_screen(&self) -> bool {
+        self.reads_screen
+            && matches!(
+                self.name,
+                WAIT_FOR_VISUAL_CHANGE | WAIT_FOR_CHANGE_SINCE | WAIT_FOR_TEXT
+            )
+    }
+
     /// The kind docs/tools.md shows for the tool.
     #[cfg(test)]
     pub(super) const fn documented_kind(&self) -> &'static str {

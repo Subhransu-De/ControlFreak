@@ -52,8 +52,8 @@ use windows::{
 use super::desktop::virtual_desktops;
 use super::indicator::{
     Activity, ButtonState, ControlLook, Doing, FADE_IN, FADE_IN_FROM, Monitor, PaintedTab, Painter,
-    Palette, READING, StopStatus, TabInputs, TabKind, TabModel, TabView, animations_enabled,
-    enumerate_monitors, read_monitors, spoken, text_scale, usable_monitors,
+    Palette, READING, ReadingKind, StopStatus, TabInputs, TabKind, TabModel, TabView,
+    animations_enabled, enumerate_monitors, read_monitors, spoken, text_scale, usable_monitors,
 };
 use super::mark::Mark;
 use super::win32::windows_error;
@@ -212,6 +212,9 @@ impl SessionSignals {
     /// Records an acknowledged indicator level: `true` while an input action runs.
     pub fn set_acting(&self, acting: bool) {
         if acting {
+            // Reset the verb at the start of every new action so a previous tool's verb never
+            // bleeds into OCR, validation or a generic action.
+            self.doing.store(Doing::Working as u8, Ordering::Release);
             self.actions.fetch_add(1, Ordering::AcqRel);
         }
         // Sequentially consistent with the Esc hint, which the hook reads before it (see
@@ -254,6 +257,7 @@ impl SessionSignals {
     /// Records that the indicator was hidden at the end of a session.
     pub fn clear(&self) {
         self.activity.store(0, Ordering::Release);
+        self.doing.store(Doing::Working as u8, Ordering::Release);
         self.wake();
     }
 
@@ -1096,6 +1100,7 @@ fn allow_again_message(
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !shown_long_enough(window, Instant::now()) => {
             Some(LRESULT(0))
         }
+        WM_MOUSEMOVE if !shown_long_enough(window, Instant::now()) => None,
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
         | WM_MOUSELEAVE => pointer_message(window, message, lparam, invoke_rearm),
         _ => None,
@@ -1503,12 +1508,12 @@ impl Presenter {
 
 /// The tab messages that go with a Stop button.
 const fn stop_button_for(kind: TabKind) -> bool {
-    matches!(kind, TabKind::Working | TabKind::Waiting)
+    matches!(kind, TabKind::Working | TabKind::Waiting { .. })
 }
 
 /// Stopping and a possibly held key never wait behind a fade.
 fn urgent(view: TabView) -> bool {
-    matches!(view.kind, TabKind::Stopping | TabKind::InputHeld)
+    matches!(view.kind, TabKind::Stopping { .. } | TabKind::InputHeld)
 }
 
 /// Whether a change of view is worth a screen-reader announcement: a session starting, stopping,
@@ -1519,19 +1524,19 @@ fn announces(previous: Option<TabView>, next: TabView) -> bool {
     match next.kind {
         // A session announces itself only when it also introduces itself on screen, so a run of
         // one-shot actions within a minute of each other is not announced again and again.
-        TabKind::Working | TabKind::Waiting => {
+        TabKind::Working | TabKind::Waiting { .. } => {
             next.expanded
                 && matches!(
                     previous,
-                    None | Some(TabKind::HandedBack { .. } | TabKind::Reading)
+                    None | Some(TabKind::HandedBack { .. } | TabKind::Reading { .. })
                 )
         }
-        TabKind::Stopping => previous != Some(TabKind::Stopping),
+        TabKind::Stopping { .. } => !matches!(previous, Some(TabKind::Stopping { .. })),
         TabKind::InputHeld => previous != Some(TabKind::InputHeld),
         // The user's stop is announced, so a screen-reader user hears how to get input back.
         TabKind::Stopped => previous != Some(TabKind::Stopped),
-        // Reading the screen is a quiet rename: it claims nothing and takes nothing.
-        TabKind::Reading => false,
+        // Reading or watching the screen is a quiet rename: it claims nothing and takes nothing.
+        TabKind::Reading { .. } => false,
         // A normal end is a quiet rename; the handback after a stop is announced.
         TabKind::HandedBack { after_stop } => {
             after_stop && !matches!(previous, Some(TabKind::HandedBack { .. }))
@@ -1631,7 +1636,13 @@ fn tab_loop(
             seen_observations = observations;
             reading_until = Some(now + READING);
         }
-        let reading = reading_until.is_some_and(|until| now < until);
+        let reading = if controller.watching_active() {
+            Some(ReadingKind::Watching)
+        } else if controller.reading_active() || reading_until.is_some_and(|until| now < until) {
+            Some(ReadingKind::Reading)
+        } else {
+            None
+        };
         let session_owned = controller.session_active();
         // The Esc hint is offered only while the hook is confirmed installed.
         repaint |= presenter
@@ -1663,9 +1674,16 @@ fn tab_loop(
             now,
             TabInputs {
                 session_active: session_owned,
-                // A stop the user can reverse shows its own card, with Allow again.
-                stop: if controller.user_may_rearm() {
-                    StopStatus::ByUser
+                // A stop the user can reverse shows Stopping until fully drained and re-armable,
+                // then shows its own card with Allow again.
+                stop: if controller.status() == "cleanup_failed" {
+                    StopStatus::CleanupFailed
+                } else if controller.user_may_rearm() {
+                    if controller.can_rearm() {
+                        StopStatus::ByUser
+                    } else {
+                        StopStatus::ByUserDraining
+                    }
                 } else {
                     StopStatus::parse(controller.status())
                 },
@@ -1868,6 +1886,18 @@ mod tests {
         assert!(marks.try_recv().is_err(), "nothing is kept for later");
         signals.clear();
         assert_eq!(signals.activity(), Activity::Idle);
+        assert_eq!(
+            signals.doing(),
+            Doing::Working,
+            "ending a session resets the verb"
+        );
+        signals.begin(Doing::Typing);
+        signals.set_acting(true);
+        assert_eq!(
+            signals.doing(),
+            Doing::Working,
+            "every new action starts with a clean verb"
+        );
     }
 
     #[test]
@@ -1907,7 +1937,7 @@ mod tests {
             expanded,
         };
         let working = view(TabKind::Working, true);
-        let waiting = view(TabKind::Waiting, false);
+        let waiting = view(TabKind::Waiting { reading: None }, false);
         assert!(announces(None, working), "a session starting");
         assert!(!announces(Some(working), waiting), "working and waiting");
         assert!(!announces(Some(waiting), view(TabKind::Working, false)));
@@ -1915,15 +1945,10 @@ mod tests {
             !announces(Some(working), view(TabKind::Working, false)),
             "one row"
         );
-        assert!(announces(Some(waiting), view(TabKind::Stopping, true)));
-        assert!(!announces(
-            Some(view(TabKind::Stopping, true)),
-            view(TabKind::Stopping, true)
-        ));
-        assert!(announces(
-            Some(view(TabKind::Stopping, true)),
-            view(TabKind::InputHeld, true)
-        ));
+        let stopping = view(TabKind::Stopping { releasing: true }, true);
+        assert!(announces(Some(waiting), stopping));
+        assert!(!announces(Some(stopping), stopping));
+        assert!(announces(Some(stopping), view(TabKind::InputHeld, true)));
         assert!(!announces(
             Some(view(TabKind::InputHeld, true)),
             view(TabKind::InputHeld, false)
@@ -1933,8 +1958,12 @@ mod tests {
             !announces(Some(waiting), back),
             "a normal end is a quiet rename"
         );
-        let stopped_back = view(TabKind::HandedBack { after_stop: true }, true);
-        assert!(announces(Some(view(TabKind::Stopping, true)), stopped_back));
+        let stopped_back = view(TabKind::HandedBack { after_stop: true }, false);
+        assert!(announces(Some(stopping), stopped_back));
+        assert!(
+            announces(Some(view(TabKind::Stopped, true)), stopped_back),
+            "a client stop revoking a user stop is announced"
+        );
         assert!(
             !announces(Some(back), view(TabKind::Working, false)),
             "a one-shot run within a minute is not announced again"
@@ -1988,7 +2017,11 @@ mod tests {
             "one row replaces two lines in place, without a dip"
         );
 
-        update(&mut presenter, view(TabKind::Stopping, true), midway);
+        update(
+            &mut presenter,
+            view(TabKind::Stopping { releasing: true }, true),
+            midway,
+        );
         assert!(!presenter.fading(), "stopping cancels the fade");
         assert!(
             (presenter.alpha - 1.0).abs() < f32::EPSILON,
@@ -2000,7 +2033,7 @@ mod tests {
         );
         assert!(native.tabs[0].name.starts_with("Stopping desktop control"));
         assert!(urgent(view(TabKind::InputHeld, false)));
-        assert!(!urgent(view(TabKind::Waiting, false)));
+        assert!(!urgent(view(TabKind::Waiting { reading: None }, false)));
     }
 
     #[test]
@@ -2044,7 +2077,11 @@ mod tests {
         assert!((presenter.alpha - 1.0).abs() < f32::EPSILON);
         assert_eq!(presenter.alerts, 1, "announced once fully shown");
         update(&mut presenter, view(TabKind::Working, false), 3_000);
-        update(&mut presenter, view(TabKind::Waiting, false), 4_000);
+        update(
+            &mut presenter,
+            view(TabKind::Waiting { reading: None }, false),
+            4_000,
+        );
         update(&mut presenter, view(TabKind::Working, false), 4_100);
         assert_eq!(
             presenter.alerts, 1,
@@ -2275,8 +2312,14 @@ mod tests {
         };
         assert!(!show(&mut presenter, None));
         assert!(show(&mut presenter, Some(TabKind::Working)));
-        assert!(!show(&mut presenter, Some(TabKind::Waiting)));
-        assert!(!show(&mut presenter, Some(TabKind::Stopping)));
+        assert!(!show(
+            &mut presenter,
+            Some(TabKind::Waiting { reading: None })
+        ));
+        assert!(!show(
+            &mut presenter,
+            Some(TabKind::Stopping { releasing: true })
+        ));
         assert!(!show(&mut presenter, Some(TabKind::Stopped)));
         presenter.painter.set_esc_hint(false);
         assert!(
@@ -2483,7 +2526,7 @@ mod tests {
         let control = |dpi, scale| {
             let monitor = Monitor::synthetic(3840, 2064, dpi);
             let view = TabView {
-                kind: TabKind::Waiting,
+                kind: TabKind::Waiting { reading: None },
                 admin: false,
                 expanded: false,
             };
@@ -2576,8 +2619,14 @@ mod tests {
         assert!(!presenter.stop_button_offered(), "nothing shown");
         assert!(show(&mut presenter, TabKind::Working));
         assert!(!presenter.allow_again_offered());
-        assert!(show(&mut presenter, TabKind::Waiting));
-        assert!(!show(&mut presenter, TabKind::Stopping));
+        assert!(show(&mut presenter, TabKind::Waiting { reading: None }));
+        assert!(show(
+            &mut presenter,
+            TabKind::Waiting {
+                reading: Some(ReadingKind::Reading)
+            }
+        ));
+        assert!(!show(&mut presenter, TabKind::Stopping { releasing: true }));
         assert!(!show(&mut presenter, TabKind::InputHeld));
         assert!(!show(
             &mut presenter,
@@ -2589,7 +2638,7 @@ mod tests {
         );
         assert!(presenter.allow_again_offered(), "Allow again goes there");
         assert!(
-            !show(&mut presenter, TabKind::Reading),
+            !show(&mut presenter, TabKind::Reading { watching: false }),
             "reading the screen owns nothing to stop"
         );
         presenter

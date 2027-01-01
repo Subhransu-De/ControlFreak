@@ -21,6 +21,8 @@ struct Inner {
     state: Mutex<State>,
     listeners: Mutex<Vec<Listener>>,
     observations: AtomicU64,
+    active_reads: AtomicU64,
+    active_watches: AtomicU64,
     esc_stop: AtomicBool,
     /// The session generation the hook was last confirmed for. A confirmation for an earlier
     /// session does not count, so a hook that is about to be removed cannot admit the next one.
@@ -289,8 +291,35 @@ impl StopController {
         self.notify();
     }
 
+    /// Marks an in-flight observation that reads or watches the screen. The returned guard keeps
+    /// the reading/watching state active until the operation finishes or is cancelled, while the
+    /// observation counter also guarantees a minimum dwell for fast captures. Never claims a
+    /// session.
+    pub fn begin_observation(&self, watching: bool) -> ObservationGuard {
+        self.0.observations.fetch_add(1, Ordering::AcqRel);
+        self.0.active_reads.fetch_add(1, Ordering::AcqRel);
+        if watching {
+            self.0.active_watches.fetch_add(1, Ordering::AcqRel);
+        }
+        self.notify();
+        ObservationGuard {
+            controller: self.clone(),
+            watching,
+        }
+    }
+
     pub fn observation_count(&self) -> u64 {
         self.0.observations.load(Ordering::Acquire)
+    }
+
+    /// Whether at least one screen-reading observation is currently running.
+    pub fn reading_active(&self) -> bool {
+        self.0.active_reads.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether at least one continuous screen-watching observation (`wait_for_*`) is running.
+    pub fn watching_active(&self) -> bool {
+        self.0.active_watches.load(Ordering::Acquire) > 0
     }
 
     /// Whether a physical Esc is currently being watched for. It is `true` only while a session
@@ -525,6 +554,28 @@ impl StopController {
             id,
             control,
         })
+    }
+}
+
+/// Keeps an in-flight screen observation visible on the indicator until it ends.
+pub struct ObservationGuard {
+    controller: StopController,
+    watching: bool,
+}
+
+impl Drop for ObservationGuard {
+    fn drop(&mut self) {
+        self.controller
+            .0
+            .active_reads
+            .fetch_sub(1, Ordering::AcqRel);
+        if self.watching {
+            self.controller
+                .0
+                .active_watches
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        self.controller.notify();
     }
 }
 
@@ -932,12 +983,29 @@ mod tests {
     fn observations_are_counted_without_claiming_a_session() {
         let stop = StopController::default();
         assert_eq!(stop.observation_count(), 0);
+        assert!(!stop.reading_active());
+        assert!(!stop.watching_active());
         stop.note_observation();
         stop.note_observation();
         assert_eq!(stop.observation_count(), 2);
         assert!(!stop.session_active());
         assert!(!stop.stop_by_user(), "reading the screen is not ownership");
         assert!(!stop.esc_stop_available());
+
+        let read = stop.begin_observation(false);
+        assert_eq!(stop.observation_count(), 3);
+        assert!(stop.reading_active());
+        assert!(!stop.watching_active());
+        let watch = stop.begin_observation(true);
+        assert_eq!(stop.observation_count(), 4);
+        assert!(stop.reading_active());
+        assert!(stop.watching_active());
+        drop(read);
+        assert!(stop.reading_active());
+        assert!(stop.watching_active());
+        drop(watch);
+        assert!(!stop.reading_active());
+        assert!(!stop.watching_active());
     }
 
     #[test]

@@ -45,6 +45,10 @@ pub trait BackendMetadata: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Resets the activity indicator's action verb during a pause step inside `run_actions`, so
+    /// the previous step's verb does not stay on screen while waiting.
+    fn note_batch_wait(&self) {}
+
     fn validate_target_reference(&self, _target: &str) -> Result<(), PlatformError> {
         Err(PlatformError::unsupported(
             "approve_target",

@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use controlfreak_core::{
-    MutationControl, PlatformError, StopController, StopRegistration, timing::StageTiming,
+    MutationControl, ObservationGuard, PlatformError, StopController, StopRegistration,
+    timing::StageTiming,
 };
 
 tokio::task_local! {
@@ -12,6 +13,8 @@ tokio::task_local! {
 pub(super) struct Work {
     pub(super) control: MutationControl,
     registration: Option<Arc<StopRegistration>>,
+    /// Screen-reading observation hook, armed once arguments validate and the worker starts.
+    observation: Option<(StopController, bool)>,
     /// Stage timings reported by blocking workers that ran for this request.
     stages: Arc<Mutex<Vec<StageTiming>>>,
 }
@@ -22,8 +25,24 @@ impl Work {
         Ok(Self {
             registration: Some(Arc::new(stop.register(control.clone())?)),
             control,
+            observation: None,
             stages: Arc::default(),
         })
+    }
+
+    /// Marks this request as a screen read or watch, to be armed once arguments validate.
+    pub(super) fn with_observation(self, stop: StopController, watching: bool) -> Self {
+        Self {
+            observation: Some((stop, watching)),
+            ..self
+        }
+    }
+
+    /// Starts the screen-reading observation guard for the blocking worker.
+    pub(super) fn begin_observation(&self) -> Option<ObservationGuard> {
+        self.observation
+            .as_ref()
+            .map(|(stop, watching)| stop.begin_observation(*watching))
     }
 
     /// Reports this request's worker stage timings into a slot owned by the caller.

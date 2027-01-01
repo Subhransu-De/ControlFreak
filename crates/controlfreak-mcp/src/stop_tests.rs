@@ -264,12 +264,36 @@ async fn screen_reading_tools_are_counted_for_the_indicator_without_claiming_a_s
     outcome_tests::exchange(&mut client, call(2, LIST_DISPLAYS, json!({}))).await;
     outcome_tests::exchange(&mut client, call(3, GET_SERVER_STATUS, json!({}))).await;
     assert_eq!(stop.observation_count(), 0);
+    // An invalid screen-reading call must not flash "reading the screen".
     outcome_tests::exchange(
         &mut client,
-        call(4, CAPTURE_DISPLAY, json!({"display_id": "fixture"})),
+        call(4, CAPTURE_REGION, json!({"display_id": "fixture"})),
+    )
+    .await;
+    outcome_tests::exchange(
+        &mut client,
+        call(
+            5,
+            CAPTURE_DISPLAY,
+            json!({"display_id": "fixture", "max_width": 1280, "native": true}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        stop.observation_count(),
+        0,
+        "invalid capture arguments do not flash reading"
+    );
+    outcome_tests::exchange(
+        &mut client,
+        call(6, CAPTURE_DISPLAY, json!({"display_id": "fixture"})),
     )
     .await;
     assert_eq!(stop.observation_count(), 1, "a capture reads the screen");
+    assert!(
+        !stop.reading_active() && !stop.watching_active(),
+        "observation guard releases once the call finishes"
+    );
     assert!(
         !stop.session_active(),
         "reading the screen never claims a session"
@@ -279,6 +303,76 @@ async fn screen_reading_tools_are_counted_for_the_indicator_without_claiming_a_s
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn screen_watch_keeps_watching_active_until_it_finishes() {
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (cancelled, finished) = tokio::sync::oneshot::channel();
+    let backend = Arc::new(WaitingBackend {
+        started: Mutex::new(Some(started)),
+        cancelled: Mutex::new(Some(cancelled)),
+    });
+    let server = ControlFreakServer::with_indicator(backend, SafetyIndicator::dormant(), None);
+    let stop = server.stop.clone();
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(server_io)
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap()
+    });
+    let mut client = BufReader::new(client_io);
+    outcome_tests::exchange(
+        &mut client,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"watch-test","version":"1"}
+        }}),
+    )
+    .await;
+    client
+        .get_mut()
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let watch = json!({
+        "jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":WAIT_FOR_TEXT,"arguments":{"display_id":"fixture","x":0,"y":0,"width":10,"height":10,"query":"done"}}
+    });
+    client
+        .get_mut()
+        .write_all(format!("{watch}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stop.watching_active() && stop.reading_active(),
+        "continuous watch stays active on the indicator while blocked"
+    );
+    client
+        .get_mut()
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2}}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !stop.watching_active() && !stop.reading_active(),
+        "watch clears once the call finishes"
+    );
 }
 
 #[tokio::test]

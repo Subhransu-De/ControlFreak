@@ -423,17 +423,22 @@ impl ControlFreakServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let tool_name = request.name.to_string();
         let route = spec.route;
-        if spec.reads_screen {
-            // Lets the indicator show a brief "reading" state; it claims no session.
-            self.stop.note_observation();
-        }
         let admission = match route {
             Route::Observe(_) => Ok(stop::Work::default()),
             Route::Watch(_) => Ok(stop::Work::new(&self.stop).unwrap_or_default()),
             _ => stop::Work::new(&self.stop),
         };
         let work = match admission {
-            Ok(work) => work.with_stages(stages),
+            Ok(work) => {
+                let work = work.with_stages(stages);
+                if spec.reads_screen {
+                    // Armed inside the blocking worker after argument validation, so invalid
+                    // calls never flash "reading" and long watches stay visible until they end.
+                    work.with_observation(self.stop.clone(), spec.watches_screen())
+                } else {
+                    work
+                }
+            }
             Err(error) => return Ok(self.refused(&tool_name, &error)),
         };
         let cancellation = stop::CancelOnDrop(work.control.clone());

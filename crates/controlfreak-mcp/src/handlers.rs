@@ -72,6 +72,7 @@ where
         if let Some(control) = control {
             control.check("observation_worker")?;
         }
+        let _observation = work.as_ref().and_then(super::stop::Work::begin_observation);
         controlfreak_core::timing::reset();
         controlfreak_core::timing::record("worker_queue", queue_time);
         let result = operation();
@@ -1248,6 +1249,7 @@ fn run_steps(
             u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX)
         });
         if let ActionStep::Wait { wait_ms } = step {
+            backend.note_batch_wait();
             if let Err(error) = run_wait(*wait_ms, remaining_ms, index, control) {
                 report(
                     json!({ "index": index, "action": "wait", "status": "failed", "sent_events": 0, "cleanup": CleanupStatus::NotNeeded, "error": error.to_string() }),

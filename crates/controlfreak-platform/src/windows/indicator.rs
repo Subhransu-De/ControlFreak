@@ -349,17 +349,17 @@ pub(crate) const FADE_IN_FROM: f32 = 0.18;
 // What the tab says
 // ---------------------------------------------------------------------------------------------
 
-/// How long the tab introduces a new session before it says what the agent is doing.
+/// How long the tab introduces a new session before it settles to waiting.
 const INTRO: Duration = Duration::from_secs(3);
 /// Waiting shows only after this long without an action, so quick actions never flicker.
 const WAITING_DELAY: Duration = Duration::from_secs(1);
-/// How long "This PC is yours again" stays, with or without animations.
-const HANDBACK_AFTER_STOP: Duration = Duration::from_millis(2_500);
+/// How long the restart notice stays after a permanent stop, with or without animations.
+const HANDBACK_AFTER_STOP: Duration = Duration::from_secs(4);
 /// A normal end of a session hands the PC back quietly and quickly, so the tab is dormant again
 /// soon after `end_control_session`.
 const HANDBACK: Duration = Duration::from_secs(1);
-/// How long "reading the screen" stays after the last observation, so a quick capture is still
-/// seen.
+/// Minimum time "reading the screen" stays after a quick observation, so a fast capture is still
+/// seen. Long reads and watches stay visible for their whole run.
 pub(crate) const READING: Duration = Duration::from_millis(1_500);
 /// A session that starts this soon after the last one ended skips the introduction, so
 /// an agent working through one-shot actions does not keep re-announcing itself.
@@ -378,8 +378,9 @@ pub(crate) enum StopStatus {
     Ready,
     Draining,
     Stopped,
-    /// The user's own stop, draining or drained, which the user may reverse (see
-    /// `StopController::user_may_rearm`).
+    /// The user's own stop while work or the session is still draining (`!can_rearm()`).
+    ByUserDraining,
+    /// The user's own stop, drained and ready for Allow again (`can_rearm()`).
     ByUser,
     CleanupFailed,
 }
@@ -395,11 +396,22 @@ impl StopStatus {
     }
 }
 
+/// Whether an observation is a one-shot screen read or a continuous watch (`wait_for_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadingKind {
+    Reading,
+    Watching,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabKind {
     Working,
-    Waiting,
-    Stopping,
+    Waiting {
+        reading: Option<ReadingKind>,
+    },
+    Stopping {
+        releasing: bool,
+    },
     InputHeld,
     HandedBack {
         after_stop: bool,
@@ -407,8 +419,11 @@ pub(crate) enum TabKind {
     /// The user stopped the agent and can let it use the PC again with the Allow again button.
     /// It stays until the user does, or until the server exits.
     Stopped,
-    /// An observation tool is reading the screen. No session is owned and no input is sent.
-    Reading,
+    /// An observation tool is reading or watching the screen. No session is owned and no input
+    /// is sent.
+    Reading {
+        watching: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,25 +442,36 @@ pub(crate) struct TabInputs {
     /// that started and finished between two polls.
     pub(crate) actions: u64,
     pub(crate) elevated: bool,
-    /// An observation tool read the screen within [`READING`].
-    pub(crate) reading: bool,
+    /// An observation tool is reading or watching the screen, or finished reading within
+    /// [`READING`].
+    pub(crate) reading: Option<ReadingKind>,
 }
 
 /// Decides what the tab shows. Precedence, highest first: input may be held (until the server
-/// exits); stopping (at once on Esc or a client stop); working (at once when an action starts);
-/// waiting (only after [`WAITING_DELAY`] without an action); stopped by the user (after the
-/// session ends, until the user allows input again); handed back (after a session ends, for
-/// [`HANDBACK`], cleared at once by a new session); reading the screen (an observation with no
-/// session, for [`READING`]).
+/// exits); stopping (at once on Esc or a client stop, staying until drained and ready to re-arm);
+/// working (at once when an action starts); waiting (after [`WAITING_DELAY`] without an action,
+/// showing reading/watching if an observation runs during the session); stopped by the user (once
+/// drained, until the user allows input again or the server stops permanently); handed back (after
+/// a session ends, or after a client stop revokes a user stop); reading or watching the screen
+/// (an observation with no session).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TabPhase {
+    #[default]
+    Idle,
+    Active,
+    StoppedByUser,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TabModel {
     session_started: Option<Instant>,
     introduce: bool,
+    acted_in_session: bool,
     last_working: Option<Instant>,
     last_session_end: Option<Instant>,
     handback: Option<(Instant, bool)>,
     seen_actions: u64,
-    was_active: bool,
+    phase: TabPhase,
 }
 
 impl TabModel {
@@ -455,7 +481,11 @@ impl TabModel {
         // too short for the full card shortens it (see `Painter::layout`).
         if input.stop == StopStatus::CleanupFailed {
             self.handback = None;
-            self.was_active = input.session_active;
+            self.phase = if input.session_active {
+                TabPhase::Active
+            } else {
+                TabPhase::Idle
+            };
             return Some(TabView {
                 kind: TabKind::InputHeld,
                 admin,
@@ -463,63 +493,52 @@ impl TabModel {
             });
         }
         if input.session_active {
-            if !self.was_active {
-                self.session_started = Some(now);
-                self.last_working = None;
-                self.introduce = self
-                    .last_session_end
-                    .is_none_or(|end| now.saturating_duration_since(end) >= RETURN_GRACE);
+            // Wait until the first indicator level is acknowledged before showing a new session,
+            // so a refused admission never flashes "waiting" or "all yours again".
+            if self.phase != TabPhase::Active
+                && input.activity == Activity::Idle
+                && input.stop == StopStatus::Ready
+            {
+                return self.idle_view(now, input);
             }
-            self.was_active = true;
-            self.handback = None;
-            if matches!(
-                input.stop,
-                StopStatus::Draining | StopStatus::Stopped | StopStatus::ByUser
-            ) {
-                return Some(TabView {
-                    kind: TabKind::Stopping,
-                    admin,
-                    expanded: true,
-                });
-            }
-            if input.activity == Activity::Working || input.actions != self.seen_actions {
-                self.last_working = Some(now);
-            }
-            self.seen_actions = input.actions;
-            let working = self
-                .last_working
-                .is_some_and(|at| now.saturating_duration_since(at) < WAITING_DELAY);
-            let expanded = self.introduce
-                && self
-                    .session_started
-                    .is_some_and(|at| now.saturating_duration_since(at) < INTRO);
-            return Some(TabView {
-                kind: if working {
-                    TabKind::Working
-                } else {
-                    TabKind::Waiting
-                },
-                admin,
-                expanded,
-            });
+            return Some(self.active_view(now, input));
         }
-        if input.stop == StopStatus::ByUser {
-            // The user's stop stays on screen with its Allow again button, instead of a handback
-            // that would disappear and leave no way back but a restart.
-            if self.was_active {
-                self.was_active = false;
-                self.last_session_end = Some(now);
-            }
-            self.handback = None;
+        // Keep the stopping message until everything registered before the stop has drained
+        // (including concurrent watches) so "Allow again" never appears before it can succeed.
+        if self.phase != TabPhase::Idle
+            && matches!(
+                input.stop,
+                StopStatus::ByUserDraining | StopStatus::Draining
+            )
+        {
             return Some(TabView {
-                kind: TabKind::Stopped,
-                admin: false,
+                kind: TabKind::Stopping { releasing: false },
+                admin,
                 expanded: true,
             });
         }
-        if self.was_active {
-            self.was_active = false;
-            self.last_session_end = Some(now);
+        if input.stop == StopStatus::ByUser {
+            // The user's stop stays on screen with its Allow again button, keeping administrator
+            // styling when elevated so the user knows what they are re-allowing.
+            if self.phase == TabPhase::Active {
+                self.last_session_end = Some(now);
+            }
+            self.phase = TabPhase::StoppedByUser;
+            self.handback = None;
+            return Some(TabView {
+                kind: TabKind::Stopped,
+                admin,
+                expanded: true,
+            });
+        }
+        let was_active = self.phase == TabPhase::Active;
+        let revoked_user_stop =
+            self.phase == TabPhase::StoppedByUser && input.stop == StopStatus::Stopped;
+        self.phase = TabPhase::Idle;
+        if was_active || revoked_user_stop {
+            if was_active {
+                self.last_session_end = Some(now);
+            }
             let after_stop = input.stop != StopStatus::Ready;
             let hold = if after_stop {
                 HANDBACK_AFTER_STOP
@@ -528,18 +547,81 @@ impl TabModel {
             };
             self.handback = Some((now + hold, after_stop));
         }
+        self.idle_view(now, input)
+    }
+
+    fn active_view(&mut self, now: Instant, input: TabInputs) -> TabView {
+        let admin = input.elevated;
+        if self.phase != TabPhase::Active {
+            self.session_started = Some(now);
+            self.last_working = None;
+            self.acted_in_session = false;
+            self.introduce = self
+                .last_session_end
+                .is_none_or(|end| now.saturating_duration_since(end) >= RETURN_GRACE);
+        }
+        self.phase = TabPhase::Active;
+        self.handback = None;
+        if matches!(
+            input.stop,
+            StopStatus::Draining
+                | StopStatus::Stopped
+                | StopStatus::ByUserDraining
+                | StopStatus::ByUser
+        ) {
+            let releasing = input.stop == StopStatus::Draining
+                || input.activity == Activity::Working
+                || self
+                    .last_working
+                    .is_some_and(|at| now.saturating_duration_since(at) < WAITING_DELAY);
+            return TabView {
+                kind: TabKind::Stopping { releasing },
+                admin,
+                expanded: true,
+            };
+        }
+        if input.activity == Activity::Working || input.actions != self.seen_actions {
+            self.last_working = Some(now);
+            self.acted_in_session = true;
+        }
+        self.seen_actions = input.actions;
+        let working = self
+            .last_working
+            .is_some_and(|at| now.saturating_duration_since(at) < WAITING_DELAY);
+        let in_intro = self.introduce
+            && self
+                .session_started
+                .is_some_and(|at| now.saturating_duration_since(at) < INTRO);
+        if working {
+            TabView {
+                kind: TabKind::Working,
+                admin,
+                expanded: in_intro,
+            }
+        } else {
+            TabView {
+                kind: TabKind::Waiting {
+                    reading: input.reading,
+                },
+                admin,
+                expanded: in_intro && !self.acted_in_session && input.reading.is_none(),
+            }
+        }
+    }
+
+    fn idle_view(&mut self, now: Instant, input: TabInputs) -> Option<TabView> {
         match self.handback {
-            // A normal end is one quiet row; after a stop, the second line explains that
-            // ControlFreak stays stopped.
             Some((until, after_stop)) if now < until => Some(TabView {
                 kind: TabKind::HandedBack { after_stop },
                 admin: false,
-                expanded: after_stop,
+                expanded: false,
             }),
             _ => {
                 self.handback = None;
-                input.reading.then_some(TabView {
-                    kind: TabKind::Reading,
+                input.reading.map(|reading| TabView {
+                    kind: TabKind::Reading {
+                        watching: reading == ReadingKind::Watching,
+                    },
                     admin: false,
                     expanded: false,
                 })
@@ -607,6 +689,7 @@ const TITLE_ACTIVE: &str = "An agent is using this PC";
 const WORKING_STATUS: &str = "ControlFreak is working";
 const WAITING_STATUS: &str = "ControlFreak is waiting for the next action";
 const READING_TITLE: &str = "ControlFreak is reading the screen";
+const WATCHING_TITLE: &str = "ControlFreak is watching the screen";
 const READING_STATUS: &str = "It is not using the keyboard or mouse";
 const HELD_TITLE: &str = "A key or mouse button may still be held";
 const STOPPED_TITLE: &str = "You stopped the agent";
@@ -630,10 +713,21 @@ fn content(view: TabView) -> Content {
         TabKind::Working => plain(TITLE_ACTIVE, WORKING_STATUS, true),
         // While the agent waits, Esc belongs to the application: the hook passes it through, so
         // the tab does not offer it. The Stop button still works.
-        TabKind::Waiting => plain(TITLE_ACTIVE, WAITING_STATUS, false),
-        TabKind::Stopping => plain(
+        TabKind::Waiting {
+            reading: Some(ReadingKind::Reading),
+        } => plain(TITLE_ACTIVE, READING_TITLE, false),
+        TabKind::Waiting {
+            reading: Some(ReadingKind::Watching),
+        } => plain(TITLE_ACTIVE, WATCHING_TITLE, false),
+        TabKind::Waiting { reading: None } => plain(TITLE_ACTIVE, WAITING_STATUS, false),
+        TabKind::Stopping { releasing: true } => plain(
             "Stopping desktop control",
             "ControlFreak is releasing held keys and mouse buttons",
+            false,
+        ),
+        TabKind::Stopping { releasing: false } => plain(
+            "Stopping desktop control",
+            "ControlFreak is closing the session",
             false,
         ),
         // Shorter forms for short displays are cut from this card in `Painter::layout`.
@@ -649,7 +743,7 @@ fn content(view: TabView) -> Content {
             false,
         ),
         TabKind::HandedBack { after_stop: true } => plain(
-            "This PC is yours again",
+            "Desktop control stopped",
             "Restart your agent app to use ControlFreak",
             false,
         ),
@@ -659,8 +753,9 @@ fn content(view: TabView) -> Content {
             steps: &STOPPED_STEPS,
             esc: false,
         },
-        // No session, so no Esc: reading never swallows a key.
-        TabKind::Reading => plain(READING_TITLE, READING_STATUS, false),
+        // No session, so no Esc: reading and watching never swallow a key.
+        TabKind::Reading { watching: false } => plain(READING_TITLE, READING_STATUS, false),
+        TabKind::Reading { watching: true } => plain(WATCHING_TITLE, READING_STATUS, false),
     }
 }
 
@@ -672,19 +767,29 @@ pub(crate) enum Doing {
     Working,
     Clicking,
     Typing,
+    PressingKeys,
     Scrolling,
     Dragging,
     Pointing,
+    FindingText,
+    FocusingWindow,
+    SwitchingDesktop,
+    UsingControl,
 }
 
 impl Doing {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 11] = [
         Self::Working,
         Self::Clicking,
         Self::Typing,
+        Self::PressingKeys,
         Self::Scrolling,
         Self::Dragging,
         Self::Pointing,
+        Self::FindingText,
+        Self::FocusingWindow,
+        Self::SwitchingDesktop,
+        Self::UsingControl,
     ];
 
     pub(crate) fn from_code(code: u8) -> Self {
@@ -699,31 +804,44 @@ impl Doing {
             Self::Working => "agent is working",
             Self::Clicking => "agent is clicking",
             Self::Typing => "agent is typing",
+            Self::PressingKeys => "agent is pressing keys",
             Self::Scrolling => "agent is scrolling",
             Self::Dragging => "agent is dragging",
-            Self::Pointing => "agent is pointing",
+            Self::Pointing => "agent is moving pointer",
+            Self::FindingText => "agent is finding text",
+            Self::FocusingWindow => "agent is focusing window",
+            Self::SwitchingDesktop => "agent is switching desktop",
+            Self::UsingControl => "agent is using a control",
         }
     }
 }
 
 const INTRO_WORDS: &str = "an agent is using this PC";
-const WAITING_WORDS: &str = "agent is waiting";
+const WAITING_WORDS: &str = "waiting for next action";
+const READING_WORDS: &str = "agent is reading the screen";
+const WATCHING_WORDS: &str = "agent is watching the screen";
 const ESC_LABEL: &str = "esc to stop";
 
 /// The few words written on the line. The whole message is in [`content`], for the window name.
 const fn line_words(view: TabView, doing: Doing) -> &'static str {
     match view.kind {
-        // A session usually begins waiting for the agent's first action, so the introduction
-        // covers both.
-        TabKind::Working | TabKind::Waiting if view.expanded => INTRO_WORDS,
         TabKind::Working => doing.words(),
-        TabKind::Waiting => WAITING_WORDS,
-        TabKind::Stopping => "stopping, letting go of every key",
+        TabKind::Waiting {
+            reading: Some(ReadingKind::Reading),
+        }
+        | TabKind::Reading { watching: false } => READING_WORDS,
+        TabKind::Waiting {
+            reading: Some(ReadingKind::Watching),
+        }
+        | TabKind::Reading { watching: true } => WATCHING_WORDS,
+        TabKind::Waiting { reading: None } if view.expanded => INTRO_WORDS,
+        TabKind::Waiting { reading: None } => WAITING_WORDS,
+        TabKind::Stopping { releasing: true } => "stopping, releasing input",
+        TabKind::Stopping { releasing: false } => "stopping desktop control",
         TabKind::InputHeld => "a key or mouse button may be stuck",
         TabKind::HandedBack { after_stop: false } => "all yours again",
-        TabKind::HandedBack { after_stop: true } => "agent stopped, restart your agent app",
+        TabKind::HandedBack { after_stop: true } => "control stopped, restart your agent app",
         TabKind::Stopped => "you stopped the agent",
-        TabKind::Reading => "agent is reading the screen",
     }
 }
 
@@ -731,7 +849,7 @@ const fn line_words(view: TabView, doing: Doing) -> &'static str {
 const fn control_label(kind: TabKind, esc: bool) -> Option<&'static str> {
     match kind {
         TabKind::Working if esc => Some(ESC_LABEL),
-        TabKind::Working | TabKind::Waiting => Some("stop"),
+        TabKind::Working | TabKind::Waiting { .. } => Some("stop"),
         TabKind::Stopped => Some("allow again"),
         _ => None,
     }
@@ -748,11 +866,11 @@ const fn pen_tone(view: TabView) -> PenTone {
 /// the PC any more, or something only reads the screen.
 const fn line_style(view: TabView, palette: &Palette) -> Option<LineStyle> {
     match view.kind {
-        TabKind::Working | TabKind::Waiting | TabKind::Stopping => {
+        TabKind::Working | TabKind::Waiting { .. } | TabKind::Stopping { .. } => {
             Some(session_style(view.admin, palette))
         }
         TabKind::InputHeld => Some(LineStyle::Double),
-        TabKind::HandedBack { .. } | TabKind::Stopped | TabKind::Reading => None,
+        TabKind::HandedBack { .. } | TabKind::Stopped | TabKind::Reading { .. } => None,
     }
 }
 
@@ -1065,7 +1183,7 @@ impl Painter {
         } else {
             None
         };
-        let session = matches!(view.kind, TabKind::Working | TabKind::Waiting);
+        let session = matches!(view.kind, TabKind::Working | TabKind::Waiting { .. });
         let control = match control_label(view.kind, esc) {
             Some(label) => Some(ControlLook {
                 label,
@@ -1090,20 +1208,22 @@ impl Painter {
                 .as_ref()
                 .map_or(between, |control| after(to_f(control.width)));
         // The Stop button keeps its size and place while the words of a session change, so it never
-        // moves away from a pointer on its way to it: "agent is working" is centred with it, and
-        // other words reach further or less far to the left. Every message of the session claims
-        // the room of the longest one, so a narrow display makes all of them equally small.
+        // moves away from a pointer on its way to it: the anchor centres a typical session row,
+        // and other words reach further or less far to the left. Every message of the session
+        // claims the room of the longest one, so a narrow display makes all of them equally small.
         let (title_end, reach) = if session {
-            let usual = hand(Doing::Working.words())?.width;
-            let whole = usual + after(width - title.width - between - space);
-            let mut longest = usual;
-            for words in Doing::ALL
-                .map(Doing::words)
-                .into_iter()
-                .chain([INTRO_WORDS, WAITING_WORDS])
-            {
+            let tail = after(width - title.width - between - space);
+            let mut longest = 0.0_f32;
+            for words in Doing::ALL.map(Doing::words).into_iter().chain([
+                INTRO_WORDS,
+                WAITING_WORDS,
+                READING_WORDS,
+                WATCHING_WORDS,
+            ]) {
                 longest = longest.max(hand(words)?.width);
             }
+            let usual = hand(Doing::PressingKeys.words())?.width;
+            let whole = usual + tail;
             let title_end = usual - whole / 2.0;
             (title_end, (longest - title_end).max(whole / 2.0))
         } else {
@@ -1503,19 +1623,27 @@ mod tests {
             activity,
             actions: 0,
             elevated: false,
-            reading: false,
+            reading: None,
         }
     }
 
-    const ALL_KINDS: [TabKind; 8] = [
+    const ALL_KINDS: [TabKind; 12] = [
         TabKind::Working,
-        TabKind::Waiting,
-        TabKind::Stopping,
+        TabKind::Waiting { reading: None },
+        TabKind::Waiting {
+            reading: Some(ReadingKind::Reading),
+        },
+        TabKind::Waiting {
+            reading: Some(ReadingKind::Watching),
+        },
+        TabKind::Stopping { releasing: true },
+        TabKind::Stopping { releasing: false },
         TabKind::InputHeld,
         TabKind::HandedBack { after_stop: false },
         TabKind::HandedBack { after_stop: true },
         TabKind::Stopped,
-        TabKind::Reading,
+        TabKind::Reading { watching: false },
+        TabKind::Reading { watching: true },
     ];
 
     const SCALES: [u32; 5] = [96, 120, 144, 168, 192];
@@ -1585,7 +1713,7 @@ mod tests {
         let first = model
             .view(start, input(true, StopStatus::Ready, Activity::Waiting))
             .unwrap();
-        assert_eq!(first.kind, TabKind::Waiting);
+        assert_eq!(first.kind, TabKind::Waiting { reading: None });
         assert!(first.expanded);
         assert_eq!(line_words(first, Doing::Working), INTRO_WORDS);
         let later = model
@@ -1595,6 +1723,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(line_words(later, Doing::Working), WAITING_WORDS);
+    }
+
+    #[test]
+    fn an_action_shows_its_verb_immediately_and_does_not_revert_to_intro() {
+        let start = Instant::now();
+        let mut model = TabModel::default();
+        // Starting directly with an action shows the live verb right away while keeping
+        // `expanded` true for the initial screen-reader announcement.
+        let working = model
+            .view(start, input(true, StopStatus::Ready, Activity::Working))
+            .unwrap();
+        assert_eq!(working.kind, TabKind::Working);
+        assert!(working.expanded);
+        assert_eq!(line_words(working, Doing::Clicking), "agent is clicking");
+        // After the 1 s waiting delay (still inside the 3 s intro window), it settles straight
+        // to waiting instead of jumping back to "an agent is using this PC".
+        let settled = model
+            .view(
+                at(start, 1_100),
+                input(true, StopStatus::Ready, Activity::Waiting),
+            )
+            .unwrap();
+        assert_eq!(settled.kind, TabKind::Waiting { reading: None });
+        assert!(!settled.expanded);
+        assert_eq!(line_words(settled, Doing::Clicking), WAITING_WORDS);
+    }
+
+    #[test]
+    fn a_refused_session_start_never_flashes_waiting_or_handback() {
+        let start = Instant::now();
+        let mut model = TabModel::default();
+        // Admission sets `session_active` before indicator/hook acknowledgement (`Activity::Idle`).
+        assert_eq!(
+            model.view(start, input(true, StopStatus::Ready, Activity::Idle)),
+            None,
+            "unacknowledged admission does not flash waiting"
+        );
+        // Admission fails and releases ownership.
+        assert_eq!(
+            model.view(
+                at(start, 50),
+                input(false, StopStatus::Ready, Activity::Idle)
+            ),
+            None,
+            "failed admission does not flash all yours again"
+        );
     }
 
     #[test]
@@ -1619,7 +1793,7 @@ mod tests {
                 input(true, StopStatus::Ready, Activity::Waiting),
             )
             .unwrap();
-        assert_eq!(idle.kind, TabKind::Waiting);
+        assert_eq!(idle.kind, TabKind::Waiting { reading: None });
         let again = model
             .view(
                 at(start, 1_060),
@@ -1644,7 +1818,7 @@ mod tests {
                 input(true, StopStatus::Draining, Activity::Working),
             )
             .unwrap();
-        assert_eq!(stopping.kind, TabKind::Stopping);
+        assert_eq!(stopping.kind, TabKind::Stopping { releasing: true });
         assert!(stopping.expanded);
         let held = model
             .view(
@@ -1663,6 +1837,24 @@ mod tests {
             after.kind,
             TabKind::InputHeld,
             "the warning stays until the server exits"
+        );
+    }
+
+    #[test]
+    fn stopping_an_idle_session_does_not_claim_keys_are_being_released() {
+        let start = Instant::now();
+        let mut model = TabModel::default();
+        model.view(start, input(true, StopStatus::Ready, Activity::Waiting));
+        let stopping = model
+            .view(
+                at(start, 100),
+                input(true, StopStatus::ByUserDraining, Activity::Waiting),
+            )
+            .unwrap();
+        assert_eq!(stopping.kind, TabKind::Stopping { releasing: false });
+        assert_eq!(
+            line_words(stopping, Doing::Working),
+            "stopping desktop control"
         );
     }
 
@@ -1776,12 +1968,18 @@ mod tests {
                 .unwrap()
                 .kind
         };
-        assert_eq!(poll(&mut model, 0, 0), TabKind::Waiting);
-        assert_eq!(poll(&mut model, 1_500, 0), TabKind::Waiting);
+        assert_eq!(poll(&mut model, 0, 0), TabKind::Waiting { reading: None });
+        assert_eq!(
+            poll(&mut model, 1_500, 0),
+            TabKind::Waiting { reading: None }
+        );
         // Between these polls an action started and finished; only the counter shows it.
         assert_eq!(poll(&mut model, 1_600, 1), TabKind::Working);
         assert_eq!(poll(&mut model, 2_500, 1), TabKind::Working);
-        assert_eq!(poll(&mut model, 2_700, 1), TabKind::Waiting);
+        assert_eq!(
+            poll(&mut model, 2_700, 1),
+            TabKind::Waiting { reading: None }
+        );
     }
 
     #[test]
@@ -1907,8 +2105,14 @@ mod tests {
                 };
                 let first = place(TabKind::Working, true);
                 let case = format!("{width} wide, admin {admin}");
-                assert_eq!(place(TabKind::Waiting, true), first, "{case}");
-                assert_eq!(place(TabKind::Waiting, false), first, "{case}");
+                for reading in [
+                    None,
+                    Some(ReadingKind::Reading),
+                    Some(ReadingKind::Watching),
+                ] {
+                    assert_eq!(place(TabKind::Waiting { reading }, true), first, "{case}");
+                    assert_eq!(place(TabKind::Waiting { reading }, false), first, "{case}");
+                }
                 for doing in Doing::ALL {
                     painter.set_doing(doing);
                     assert_eq!(place(TabKind::Working, false), first, "{case} {doing:?}");
@@ -2048,7 +2252,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(back.kind, TabKind::HandedBack { after_stop: true });
-        assert!(back.expanded, "the restart note needs the second line");
+        assert!(!back.expanded);
+        assert_eq!(
+            line_words(back, Doing::Working),
+            "control stopped, restart your agent app"
+        );
     }
 
     #[test]
@@ -2063,8 +2271,8 @@ mod tests {
         );
         let back = model.view(at(start, 200), stopped).unwrap();
         assert_eq!(back.kind, TabKind::HandedBack { after_stop: true });
-        assert!(model.view(at(start, 2_500), stopped).is_some());
-        assert!(model.view(at(start, 2_800), stopped).is_none());
+        assert!(model.view(at(start, 4_000), stopped).is_some());
+        assert!(model.view(at(start, 4_300), stopped).is_none());
     }
 
     #[test]
@@ -2075,10 +2283,24 @@ mod tests {
         let stopping = model
             .view(
                 at(start, 100),
-                input(true, StopStatus::ByUser, Activity::Idle),
+                input(true, StopStatus::ByUserDraining, Activity::Idle),
             )
             .unwrap();
-        assert_eq!(stopping.kind, TabKind::Stopping, "while the session drains");
+        assert_eq!(
+            stopping.kind,
+            TabKind::Stopping { releasing: true },
+            "while the session drains"
+        );
+        // Even once the session itself closes, concurrent watches still draining keep Stopping on
+        // screen instead of showing "Press Allow again" without a button.
+        let still_draining = model
+            .view(
+                at(start, 150),
+                input(false, StopStatus::ByUserDraining, Activity::Idle),
+            )
+            .unwrap();
+        assert_eq!(still_draining.kind, TabKind::Stopping { releasing: false });
+
         let stopped = input(false, StopStatus::ByUser, Activity::Idle);
         for after in [200, 2_800, 600_000] {
             let view = model.view(at(start, after), stopped).unwrap();
@@ -2087,7 +2309,7 @@ mod tests {
         }
         // A screen read does not hide it.
         let read = TabInputs {
-            reading: true,
+            reading: Some(ReadingKind::Reading),
             ..stopped
         };
         assert_eq!(
@@ -2119,6 +2341,32 @@ mod tests {
     }
 
     #[test]
+    fn client_stop_after_a_user_stop_shows_the_restart_notice_instead_of_vanishing() {
+        let start = Instant::now();
+        let mut model = TabModel::default();
+        model.view(start, input(true, StopStatus::Ready, Activity::Working));
+        let stopped = model
+            .view(
+                at(start, 100),
+                input(false, StopStatus::ByUser, Activity::Idle),
+            )
+            .unwrap();
+        assert_eq!(stopped.kind, TabKind::Stopped);
+        // Client calls `stop_desktop_work`, revoking Allow again.
+        let revoked = model
+            .view(
+                at(start, 200),
+                input(false, StopStatus::Stopped, Activity::Idle),
+            )
+            .unwrap();
+        assert_eq!(revoked.kind, TabKind::HandedBack { after_stop: true });
+        assert_eq!(
+            line_words(revoked, Doing::Working),
+            "control stopped, restart your agent app"
+        );
+    }
+
+    #[test]
     fn the_stopped_card_says_how_to_allow_input_and_who_cannot() {
         let stopped = view(TabKind::Stopped, false, true);
         let words = spoken(stopped);
@@ -2137,17 +2385,30 @@ mod tests {
     }
 
     #[test]
-    fn reading_the_screen_shows_briefly_without_a_session_and_yields_to_everything() {
+    fn reading_and_watching_show_both_outside_and_inside_a_session() {
         let start = Instant::now();
         let mut model = TabModel::default();
-        let reading = |active| TabInputs {
-            reading: true,
-            ..input(active, StopStatus::Ready, Activity::Idle)
+        let obs = |active, activity, reading| TabInputs {
+            reading: Some(reading),
+            ..input(active, StopStatus::Ready, activity)
         };
-        let view = model.view(start, reading(false)).unwrap();
-        assert_eq!(view.kind, TabKind::Reading);
+        let view = model
+            .view(start, obs(false, Activity::Idle, ReadingKind::Reading))
+            .unwrap();
+        assert_eq!(view.kind, TabKind::Reading { watching: false });
         assert!(!view.admin);
         assert!(!view.expanded, "one quiet row");
+        assert_eq!(line_words(view, Doing::Working), READING_WORDS);
+
+        let watching = model
+            .view(
+                at(start, 5),
+                obs(false, Activity::Idle, ReadingKind::Watching),
+            )
+            .unwrap();
+        assert_eq!(watching.kind, TabKind::Reading { watching: true });
+        assert_eq!(line_words(watching, Doing::Working), WATCHING_WORDS);
+
         assert!(
             model
                 .view(
@@ -2157,20 +2418,56 @@ mod tests {
                 .is_none()
         );
 
-        // An owned session outranks it, so reading never hides ownership or the Stop button.
-        let owned = model.view(at(start, 20), reading(true)).unwrap();
-        assert_eq!(owned.kind, TabKind::Waiting);
+        // Inside an owned waiting session, reading and watching show on the session tab while
+        // keeping ownership and the Stop button.
+        let owned_read = model
+            .view(
+                at(start, 20),
+                obs(true, Activity::Waiting, ReadingKind::Reading),
+            )
+            .unwrap();
+        assert_eq!(
+            owned_read.kind,
+            TabKind::Waiting {
+                reading: Some(ReadingKind::Reading)
+            }
+        );
+        assert_eq!(line_words(owned_read, Doing::Working), READING_WORDS);
+        let owned_watch = model
+            .view(
+                at(start, 25),
+                obs(true, Activity::Waiting, ReadingKind::Watching),
+            )
+            .unwrap();
+        assert_eq!(
+            owned_watch.kind,
+            TabKind::Waiting {
+                reading: Some(ReadingKind::Watching)
+            }
+        );
+        assert_eq!(line_words(owned_watch, Doing::Working), WATCHING_WORDS);
+
         // A handback shows first, then reading resumes if the agent is still looking.
-        let back = model.view(at(start, 30), reading(false)).unwrap();
+        let back = model
+            .view(
+                at(start, 30),
+                obs(false, Activity::Idle, ReadingKind::Reading),
+            )
+            .unwrap();
         assert_eq!(back.kind, TabKind::HandedBack { after_stop: false });
-        let after = model.view(at(start, 1_100), reading(false)).unwrap();
-        assert_eq!(after.kind, TabKind::Reading);
+        let after = model
+            .view(
+                at(start, 1_100),
+                obs(false, Activity::Idle, ReadingKind::Reading),
+            )
+            .unwrap();
+        assert_eq!(after.kind, TabKind::Reading { watching: false });
         // Input that may still be held outranks reading.
         let held = model
             .view(
                 at(start, 1_200),
                 TabInputs {
-                    reading: true,
+                    reading: Some(ReadingKind::Reading),
                     ..input(false, StopStatus::CleanupFailed, Activity::Idle)
                 },
             )
@@ -2180,20 +2477,22 @@ mod tests {
 
     #[test]
     fn reading_never_offers_esc_and_says_it_is_not_using_input() {
-        let words = content(TabView {
-            kind: TabKind::Reading,
-            admin: false,
-            expanded: false,
-        });
-        assert!(!words.esc);
-        assert!(words.title.contains("reading the screen"));
-        assert!(words.status.contains("not using the keyboard or mouse"));
+        for (watching, expected) in [(false, "reading the screen"), (true, "watching the screen")] {
+            let words = content(TabView {
+                kind: TabKind::Reading { watching },
+                admin: false,
+                expanded: false,
+            });
+            assert!(!words.esc);
+            assert!(words.title.contains(expected));
+            assert!(words.status.contains("not using the keyboard or mouse"));
+        }
     }
 
     #[test]
     fn the_waiting_tab_says_what_it_waits_for() {
         let waiting = content(TabView {
-            kind: TabKind::Waiting,
+            kind: TabKind::Waiting { reading: None },
             admin: false,
             expanded: false,
         });
@@ -2201,25 +2500,30 @@ mod tests {
     }
 
     #[test]
-    fn administrator_status_is_kept_while_the_session_holds_the_pc() {
+    fn administrator_status_is_kept_across_session_stopping_stopped_and_held() {
         let start = Instant::now();
         let mut model = TabModel::default();
-        let elevated = |stop| TabInputs {
-            session_active: true,
+        let elevated = |session_active, stop| TabInputs {
+            session_active,
             stop,
             activity: Activity::Working,
             actions: 0,
             elevated: true,
-            reading: false,
+            reading: None,
         };
-        for (stop, kind) in [
-            (StopStatus::Ready, TabKind::Working),
-            (StopStatus::Draining, TabKind::Stopping),
-            (StopStatus::CleanupFailed, TabKind::InputHeld),
+        for (session_active, stop, kind) in [
+            (true, StopStatus::Ready, TabKind::Working),
+            (
+                true,
+                StopStatus::Draining,
+                TabKind::Stopping { releasing: true },
+            ),
+            (false, StopStatus::ByUser, TabKind::Stopped),
+            (true, StopStatus::CleanupFailed, TabKind::InputHeld),
         ] {
-            let view = model.view(start, elevated(stop)).unwrap();
+            let view = model.view(start, elevated(session_active, stop)).unwrap();
             assert_eq!(view.kind, kind);
-            assert!(view.admin);
+            assert!(view.admin, "{kind:?} keeps administrator status");
         }
     }
 
@@ -2244,23 +2548,25 @@ mod tests {
         let mut said = Vec::new();
         for (code, doing) in (0_u8..).zip(Doing::ALL) {
             assert_eq!(Doing::from_code(code), doing);
-            said.push(line_words(working, doing));
+            let words = line_words(working, doing);
+            assert!(words.contains("agent is"), "{words}");
+            said.push(words);
         }
         assert_eq!(Doing::from_code(200), Doing::Working);
         said.push(line_words(
-            view(TabKind::Working, false, true),
+            view(TabKind::Waiting { reading: None }, false, true),
             Doing::Typing,
         ));
         said.push(line_words(
-            view(TabKind::Waiting, false, false),
+            view(TabKind::Waiting { reading: None }, false, false),
             Doing::Typing,
         ));
         for (index, words) in said.iter().enumerate() {
-            assert!(words.contains("agent is"), "{words}");
             assert!(!said[..index].contains(words), "{words} says one thing");
         }
         // The introduction names what happens to the PC before it names single actions.
-        assert_eq!(said[6], "an agent is using this PC");
+        assert_eq!(said[Doing::ALL.len()], "an agent is using this PC");
+        assert_eq!(said[Doing::ALL.len() + 1], "waiting for next action");
     }
 
     #[test]
@@ -2281,7 +2587,7 @@ mod tests {
         for kind in ALL_KINDS {
             let expected = match kind {
                 TabKind::Working => Some("esc to stop"),
-                TabKind::Waiting => Some("stop"),
+                TabKind::Waiting { .. } => Some("stop"),
                 TabKind::Stopped => Some("allow again"),
                 _ => None,
             };
@@ -2438,13 +2744,15 @@ mod tests {
         );
         let names = [
             ("working", TabKind::Working),
-            ("waiting", TabKind::Waiting),
-            ("stopping", TabKind::Stopping),
+            ("waiting", TabKind::Waiting { reading: None }),
+            ("stopping", TabKind::Stopping { releasing: true }),
+            ("stopping-idle", TabKind::Stopping { releasing: false }),
             ("held", TabKind::InputHeld),
             ("back", TabKind::HandedBack { after_stop: false }),
             ("back-stopped", TabKind::HandedBack { after_stop: true }),
             ("stopped", TabKind::Stopped),
-            ("reading", TabKind::Reading),
+            ("reading", TabKind::Reading { watching: false }),
+            ("watching", TabKind::Reading { watching: true }),
         ];
         let mut surfaces: Vec<(String, Surface)> = Vec::new();
         painter.set_doing(Doing::Typing);

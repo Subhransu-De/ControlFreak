@@ -21,7 +21,7 @@ A session keeps its one approved window from begin to end. Some applications sho
 - The hold is a backstop. If a client forgets to end the session, it closes when the hold ends. A session that starts on its own and keeps working holds for at least 20 seconds after its second action, and grows with the gaps between actions, within the same cap.
 - Only one ControlFreak server can own the desktop. A second server gets `desktop_in_use`.
 - An input tool checks its arguments before it takes the desktop. A request with invalid arguments is refused with `status: "not_started"`: it starts no session, arms no hold and shows no indicator. Checks that need the desktop, such as the target window, the display or an `observation_id`, run after the session starts.
-- Observation tools never start a session. Tools that read the screen (captures, OCR and the waits) make the tab show "agent is reading the screen" for about 1.5 seconds. That state owns nothing: no line, no Esc, no Stop button, and it never hides an owned session or a warning.
+- Observation tools never start a session. Tools that read the screen (captures, OCR and `find_elements`) make the tab show "agent is reading the screen" while they run and for at least 1.5 seconds after they start; continuous screen watches (`wait_for_text`, `wait_for_visual_change`, `wait_for_change_since`) show "agent is watching the screen" for their full wait. Outside a session that state owns nothing: no line, no Esc, no Stop button, and it never hides a warning or a user stop. Inside a waiting session, the tab shows the same reading or watching text while keeping the session line and the Stop button. Invalid observation calls never flash the reading state.
 - The session tab and its Stop button start on the first screen read or the first session, whichever comes first, and the Esc monitor starts with the first session only. Neither starts with the server. If they cannot start, the server still runs and read-only tools work; the session is refused with `indicator_unavailable` and the reason, and the next session tries again.
 - If the tab fails after it started, admission closes for the rest of the server's life. The reason is kept: refused actions include it, `get_server_status` reports it in `safety_indicator.reason` with `status` `degraded`, and it is logged to standard error as `session_tab_failed`.
 - If Windows reports no display, or a display with no area, while no session is owned, the tab and the hidden line read the displays again at their next safety check instead of failing. Admission stays open. The start of such a gap is logged once: the tab logs `session_tab_display_gap` to standard error, and the line helper's `desktop_glow_display_gap` goes to the glow log when `CONTROLFREAK_GLOW_ERROR_LOG` is set. While a session is owned the same reading still closes admission, and the line helper refuses to confirm that it is visible, so input is refused while Windows reports no display.
@@ -35,13 +35,13 @@ session tab.
 
 | State | Line | Words | Control |
 | --- | --- | --- | --- |
-| Working | Blue, with loops | "an agent is using this PC" for the first 3 seconds, then "agent is clicking", "typing", "scrolling", "dragging", "pointing" or "working" | "esc to stop" |
-| Waiting | Blue, loops pulled into small knots | "agent is waiting" once no action has run for 1 second. Esc goes to the application | "stop" |
-| Reading the screen | Off | "agent is reading the screen", for about 1.5 seconds after a capture or OCR call, only when no session is owned | None |
-| Stopping | Unchanged, or cut in five places after your own stop | "stopping, letting go of every key" | None |
+| Working | Blue, with loops | "agent is clicking", "typing", "pressing keys", "scrolling", "dragging", "moving pointer", "finding text", "focusing window", "switching desktop", "using a control", or "working" | "esc to stop" |
+| Waiting | Blue, loops pulled into small knots | "an agent is using this PC" for the first 3 seconds before the first action; then "waiting for next action" once no action has run for 1 second, or "agent is reading the screen" / "agent is watching the screen" while an observation runs. Esc goes to the application | "stop" |
+| Reading / watching the screen | Off | "agent is reading the screen" (captures, OCR, `find_elements`, at least 1.5 seconds) or "agent is watching the screen" (`wait_for_*`, for the whole wait), when no session is owned | None |
+| Stopping | Unchanged, or cut in five places after your own stop | "stopping, releasing input" while an action is draining, or "stopping desktop control" when stopping an idle session | None |
 | Cleanup failed | Amber double line, still | "a key or mouse button may be stuck", and a card with steps to release it | None |
-| Stopped by you | Off | "you stopped the agent", and a card that says how to allow input again. It stays until you allow it or the server exits | "allow again" |
-| Session ended | Off | "all yours again" for 1 second after `end_control_session` or a hold ending. After a client stop, "agent stopped, restart your agent app" for 2.5 seconds | None |
+| Stopped by you | Off | "you stopped the agent", and a card that says how to allow input again. It stays until you allow it, a client stop replaces it, or the server exits | "allow again" |
+| Session ended | Off | "all yours again" for 1 second after `end_control_session` or a hold ending. After a permanent stop (including a client stop after your own stop), "control stopped, restart your agent app" for 4 seconds | None |
 
 - The line grows out of the words when a session starts, with a visible piece from the first frame,
   and runs back into them when it ends. Input waits until the helper confirms that first frame.
@@ -56,8 +56,7 @@ session tab.
 - A session that starts within a minute of the last one ending, such as a run of one-shot actions,
   skips the introduction. Every change of words appears at once at full strength; only the tab
   appearing and disappearing fades.
-- An elevated server draws the line and the words in red and adds the word "administrator". Both stay
-  while stopping. After a cleanup failure the line is amber and double, and the word stays.
+- An elevated server draws the line and the words in red and adds the word "administrator". Both stay while stopping and on the "you stopped the agent" card beside **Allow again**. After a cleanup failure the line is amber and double, and the word stays.
 - After a cleanup failure, the tab stays, unchanged, until the server exits. The card says
   "ControlFreak stopped but could not confirm it released everything", then three steps: "Press and
   release any key or mouse button that seems stuck", "If typing or the pointer still misbehaves,
