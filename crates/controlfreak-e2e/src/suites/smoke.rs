@@ -62,6 +62,13 @@ pub(crate) fn suite() -> Suite {
             .scene("two-processes")
             .requires(&[Capability::VirtualDesktops])
             .budget_secs(60),
+            task(
+                "focus-owned-window-on-another-desktop",
+                focus_owned_window_on_another_desktop,
+            )
+            .scene("owned-by-another-process")
+            .requires(&[Capability::VirtualDesktops])
+            .budget_secs(45),
         ],
     }
 }
@@ -1183,6 +1190,60 @@ fn focus_across_desktops(cx: &mut Ctx<'_>, journal: &str, created: &str) -> Resu
         "journal is listed on {journal_desktop}, not on the added desktop {created}"
     );
     reach(cx, "journal", &journal, created)
+}
+
+/// Adds a desktop, which leaves `owner` and `owned` on the starting one, and focuses `owned` in a
+/// session on `owner`. Neither window is on the current desktop when the action is admitted.
+fn focus_owned_window_on_another_desktop(cx: &mut Ctx<'_>) -> Result<(), Failure> {
+    let approved = cx.target("owner")?;
+    let dialog = cx.target("owned")?;
+    let start = desktops::read(cx)?;
+    let created = desktops::create(cx, &start)?.map_err(Failure::host)?;
+    let focused = focus_owned_across_desktops(cx, &approved, &dialog, &created);
+    let removed = desktops::remove(cx, &start, &created);
+    focused.and(removed)
+}
+
+fn focus_owned_across_desktops(
+    cx: &mut Ctx<'_>,
+    approved: &str,
+    dialog: &str,
+    created: &str,
+) -> Result<(), Failure> {
+    desktops::settle();
+    cx.begin(approved)?;
+    // Only focus_window may address it from here.
+    let refused = cx.refused(
+        "type_text",
+        json!({"target_ref": dialog, "text": "no", "observation": {"mode": "none"}}),
+    )?;
+    ensure!(
+        refused.structured["input"]["input_outcome"] == "not_started",
+        "input reached a window of another desktop: {}",
+        refused.structured
+    );
+    // That ended the approval, as leaving the desktop always does.
+    cx.end()?;
+    cx.begin(approved)?;
+    let focused = cx.ok(
+        "focus_window",
+        json!({"window_id": dialog, "observation": {"mode": "none"}}),
+    )?;
+    ensure!(focused["input"]["owned_window"] == true, "{focused}");
+    let (now, left) = desktops::wait(cx, |now| now.current.as_deref() != Some(created))?;
+    ensure!(
+        left,
+        "focus_window reported success but the shell is still on {created}: {now:?}"
+    );
+    let typed = cx.ok(
+        "type_text",
+        json!({"target_ref": dialog, "text": "D4", "observation": {"mode": "none"}}),
+    )?;
+    ensure!(typed["input"]["owned_window"] == true, "{typed}");
+    cx.expect("owned", "only the text typed after the switch", |e| {
+        events::typed(e) == "D4"
+    })?;
+    cx.end()
 }
 
 /// The reference of window `key` in `list_virtual_desktops` and the desktop it is listed on, which

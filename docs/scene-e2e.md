@@ -104,6 +104,7 @@ This is the "browser and its file dialog" desk. The dialog belongs to another pr
 | Task | What happens |
 | --- | --- |
 | `smoke/owned-window-addressed` | Begins a session on `owner` and focuses `owned` by its `target_ref` in that session. Checks that typing into `owner` is refused with `not_foreground`, `not_started` and `next_step` `switch_target`, naming `owned` with `owned_by_target` and `addressable`. Types `B2` into `owned` by its `target_ref` and checks its log and `input.owned_window`. Closes `owned` through the fixture (`--close-window`), waits until it is no longer listed, focuses `owner` and types `A1` without a new session. Checks `owner` received exactly `A1` and the session still reports `owner` as `approved_target_ref`. |
+| `smoke/focus-owned-window-on-another-desktop` | Needs `virtual-desktops`. Adds a desktop, which leaves both windows on the starting one. In a session on `owner`, checks that typing into `owned` is refused before any input. In a new session on `owner`, focuses `owned`, checks the shell left the added desktop, types `D4` into `owned` and checks it received exactly that. Removes the added desktop, whatever the outcome. |
 
 ## covered
 

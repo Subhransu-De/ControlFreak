@@ -373,7 +373,7 @@ impl activation::Activation for NativeActivation<'_> {
             }
         })?;
         if self.owned {
-            target::admit_owned(self.control, self.window_id)?;
+            target::admit_owned(self.control, self.window_id, switching)?;
         }
         Backend::ensure_window_input_target("focus_window", self.hwnd)?;
         let foreground = foreground_window_handle();
@@ -597,7 +597,7 @@ impl BackendMetadata for Backend {
         target: &str,
         control: &MutationControl,
     ) -> Result<(), PlatformError> {
-        target::admit_owned(control, target)
+        target::admit_owned(control, target, false)
     }
     fn record_target_evidence(&self, control: &MutationControl) {
         let _timer = controlfreak_core::timing::start("target_evidence");
@@ -1331,6 +1331,7 @@ impl WindowBackend for Backend {
         // switch to that desktop.
         let window = find_window_with(&request.window_id, Hidden::OtherDesktop).map_err(named)?;
         let (hwnd, process_id) = resolve_window_reference(&request.window_id).map_err(named)?;
+        let switching = desktop::is_cloaked(hwnd);
         // The approved window, or a window of its own process (one of its dialogs), by the same
         // rule as the foreground and pointer checks, or a window that the approved one owns,
         // which this action then addresses as any input tool can; anything else needs a new
@@ -1338,7 +1339,7 @@ impl WindowBackend for Backend {
         let owned =
             approved != request.window_id && !target::window_serves_target(&approved, false, hwnd);
         if owned {
-            target::admit_owned(control, &request.window_id)?;
+            target::admit_owned(control, &request.window_id, switching)?;
             control.address(&request.window_id);
         }
         Self::ensure_window_input_target("focus_window", hwnd)?;
@@ -1352,7 +1353,7 @@ impl WindowBackend for Backend {
             hwnd,
             initial_foreground: foreground_window_handle(),
             minimized: window.is_minimized,
-            desktop_switch: if desktop::is_cloaked(hwnd) {
+            desktop_switch: if switching {
                 DesktopSwitch::Needed
             } else {
                 DesktopSwitch::NotNeeded
