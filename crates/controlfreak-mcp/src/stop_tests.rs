@@ -264,29 +264,20 @@ async fn screen_reading_tools_are_counted_for_the_indicator_without_claiming_a_s
     outcome_tests::exchange(&mut client, call(2, LIST_DISPLAYS, json!({}))).await;
     outcome_tests::exchange(&mut client, call(3, GET_SERVER_STATUS, json!({}))).await;
     assert_eq!(stop.observation_count(), 0);
-    // An invalid screen-reading call must not flash "reading the screen".
-    outcome_tests::exchange(
-        &mut client,
-        call(4, CAPTURE_REGION, json!({"display_id": "fixture"})),
-    )
-    .await;
-    outcome_tests::exchange(
-        &mut client,
-        call(
-            5,
-            CAPTURE_DISPLAY,
-            json!({"display_id": "fixture", "max_width": 1280, "native": true}),
-        ),
-    )
-    .await;
+    // Invalid screen-reading/watching calls (shape or numeric bounds) must not flash reading.
+    for (offset, (name, args)) in invalid_observation_calls().into_iter().enumerate() {
+        let id = 4 + u32::try_from(offset).unwrap();
+        let reply = outcome_tests::exchange(&mut client, call(id, name, args)).await;
+        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+    }
     assert_eq!(
         stop.observation_count(),
         0,
-        "invalid capture arguments do not flash reading"
+        "invalid observation arguments do not flash reading or watching"
     );
     outcome_tests::exchange(
         &mut client,
-        call(6, CAPTURE_DISPLAY, json!({"display_id": "fixture"})),
+        call(30, CAPTURE_DISPLAY, json!({"display_id": "fixture"})),
     )
     .await;
     assert_eq!(stop.observation_count(), 1, "a capture reads the screen");
@@ -567,6 +558,56 @@ async fn observation_cancellation_refuses_queued_work_and_discards_late_results(
             "cancelled observation must not return success"
         );
     }
+}
+
+fn invalid_observation_calls() -> [(&'static str, Value); 12] {
+    [
+        (CAPTURE_REGION, json!({"display_id": "fixture"})),
+        (
+            CAPTURE_DISPLAY,
+            json!({"display_id": "fixture", "max_width": 1280, "native": true}),
+        ),
+        (
+            CAPTURE_DISPLAY,
+            json!({"display_id": "fixture", "max_width": 0}),
+        ),
+        (
+            CAPTURE_REGION,
+            json!({"display_id": "fixture", "x": 0, "y": 0, "width": 0, "height": 10}),
+        ),
+        (
+            CAPTURE_VISUAL_BASELINE,
+            json!({"display_id": "fixture", "x": 0, "y": 0, "width": 10, "height": 0}),
+        ),
+        (
+            WAIT_FOR_VISUAL_CHANGE,
+            json!({"display_id": "fixture", "x": 0, "y": 0, "width": 10, "height": 10, "timeout_ms": 100, "stable_ms": 200}),
+        ),
+        (
+            WAIT_FOR_VISUAL_CHANGE,
+            json!({"display_id": "fixture", "x": 0, "y": 0, "width": 10, "height": 10, "difference_threshold": 0.0}),
+        ),
+        (
+            WAIT_FOR_CHANGE_SINCE,
+            json!({"baseline_id": "baseline-1", "timeout_ms": 100, "stable_ms": 200}),
+        ),
+        (
+            READ_TEXT_IN_REGION,
+            json!({"display_id": "fixture", "x": 0, "y": 0, "width": 0, "height": 10}),
+        ),
+        (
+            FIND_TEXT_ON_SCREEN,
+            json!({"display_id": "fixture", "x": 0, "y": 0, "width": 10, "height": 10, "query": "   "}),
+        ),
+        (
+            FIND_TEXT_ON_SCREEN,
+            json!({"display_id": "fixture", "x": 0, "y": 0, "width": 10, "height": 10, "query": "ok", "max_results": 0}),
+        ),
+        (
+            WAIT_FOR_TEXT,
+            json!({"display_id": "fixture", "x": 0, "y": 0, "width": 10, "height": 10, "query": "ok", "timeout_ms": 60000}),
+        ),
+    ]
 }
 
 fn worker_requests() -> [(&'static str, Value); 8] {

@@ -344,12 +344,15 @@ fn fake_escape_monitor(stop: controlfreak_core::StopController, install: Result<
     });
 }
 
-fn escape_runtime(owned: Arc<AtomicBool>) -> Arc<SessionRuntime> {
+fn escape_runtime(
+    owned: Arc<AtomicBool>,
+    events: Arc<Mutex<Vec<&'static str>>>,
+) -> Arc<SessionRuntime> {
     Arc::new(SessionRuntime::new_with_timing(
         SafetyIndicator::dormant(),
-        || {
+        move || {
             Ok(RecordingIndicator {
-                events: Arc::new(Mutex::new(Vec::new())),
+                events: Arc::clone(&events),
                 fail_hide: false,
             })
         },
@@ -365,7 +368,8 @@ fn escape_runtime(owned: Arc<AtomicBool>) -> Arc<SessionRuntime> {
 #[test]
 fn a_session_is_admitted_only_after_the_esc_hook_is_confirmed() {
     let owned = Arc::new(AtomicBool::new(false));
-    let runtime = escape_runtime(Arc::clone(&owned));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let runtime = escape_runtime(Arc::clone(&owned), Arc::clone(&events));
     fake_escape_monitor(runtime.stop.clone(), Ok(()));
     let started = Instant::now();
     runtime
@@ -376,13 +380,15 @@ fn a_session_is_admitted_only_after_the_esc_hook_is_confirmed() {
         "admission waited for the hook"
     );
     assert!(runtime.stop.esc_stop_available());
+    assert_eq!(*events.lock().unwrap(), vec!["armed"]);
     runtime.close_session("shutdown", true).unwrap();
 }
 
 #[test]
 fn a_session_is_refused_with_the_reason_when_the_esc_hook_cannot_be_installed() {
     let owned = Arc::new(AtomicBool::new(false));
-    let runtime = escape_runtime(Arc::clone(&owned));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let runtime = escape_runtime(Arc::clone(&owned), Arc::clone(&events));
     fake_escape_monitor(runtime.stop.clone(), Err("hook refused"));
     let error = runtime
         .begin_session(None, "target-00000000-0000-0000-0000-000000000003", None)
@@ -396,4 +402,9 @@ fn a_session_is_refused_with_the_reason_when_the_esc_hook_cannot_be_installed() 
     );
     assert!(!runtime.stop.session_active());
     assert!(!runtime.stop.is_stopped(), "a later session may retry");
+    let recorded = events.lock().unwrap().clone();
+    assert!(
+        !recorded.contains(&"armed") && !recorded.contains(&"acting"),
+        "a refused Esc hook never raises the indicator level or flashes handback: {recorded:?}"
+    );
 }

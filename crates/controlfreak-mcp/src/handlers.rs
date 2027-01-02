@@ -326,7 +326,10 @@ pub(super) async fn call_wait_for_visual_change(
     arguments: Option<JsonObject>,
     operation_lease: Option<OperationLease>,
 ) -> Result<CallToolResponse, ErrorData> {
-    let request = parse_arguments::<WaitForVisualChangeInput>(arguments)?.into_request();
+    let request = match parse_arguments::<WaitForVisualChangeInput>(arguments)?.into_request() {
+        Ok(request) => request,
+        Err(error) => return Ok(tool_error(&error).into()),
+    };
     let control =
         super::stop::current().map_or_else(MutationControl::default, |work| work.control.clone());
     let result = run_image_operation(operation_lease, move || {
@@ -348,7 +351,10 @@ pub(super) async fn call_capture_visual_baseline(
     arguments: Option<JsonObject>,
     operation_lease: Option<OperationLease>,
 ) -> Result<CallToolResponse, ErrorData> {
-    let request = parse_arguments::<VisualBaselineInput>(arguments)?.into_request();
+    let request = match parse_arguments::<VisualBaselineInput>(arguments)?.into_request() {
+        Ok(request) => request,
+        Err(error) => return Ok(tool_error(&error).into()),
+    };
     let result = run_platform_operation(operation_lease, move || {
         let request = VisualBaselineRequest {
             display_id: resolve_display(backend.as_ref(), &request.display_id)?,
@@ -368,7 +374,10 @@ pub(super) async fn call_wait_for_change_since(
     arguments: Option<JsonObject>,
     operation_lease: Option<OperationLease>,
 ) -> Result<CallToolResponse, ErrorData> {
-    let request = parse_arguments::<WaitForChangeSinceInput>(arguments)?.into_request();
+    let request = match parse_arguments::<WaitForChangeSinceInput>(arguments)?.into_request() {
+        Ok(request) => request,
+        Err(error) => return Ok(tool_error(&error).into()),
+    };
     let control =
         super::stop::current().map_or_else(MutationControl::default, |work| work.control.clone());
     let result = run_image_operation(operation_lease, move || {
@@ -386,8 +395,10 @@ pub(super) async fn call_read_text_in_region(
     arguments: Option<JsonObject>,
     operation_lease: Option<OperationLease>,
 ) -> Result<CallToolResponse, ErrorData> {
-    let input = parse_arguments::<OcrRegionInput>(arguments)?;
-    let request = input.into_request();
+    let request = match parse_arguments::<OcrRegionInput>(arguments)?.into_request() {
+        Ok(request) => request,
+        Err(error) => return Ok(tool_error(&error).into()),
+    };
     let control =
         super::stop::current().map_or_else(MutationControl::default, |work| work.control.clone());
     let result = run_platform_operation(operation_lease, move || {
@@ -409,8 +420,10 @@ pub(super) async fn call_find_text_on_screen(
     arguments: Option<JsonObject>,
     operation_lease: Option<OperationLease>,
 ) -> Result<CallToolResponse, ErrorData> {
-    let input = parse_arguments::<FindTextInput>(arguments)?;
-    let request = input.into_request();
+    let request = match parse_arguments::<FindTextInput>(arguments)?.into_request() {
+        Ok(request) => request,
+        Err(error) => return Ok(tool_error(&error).into()),
+    };
     let control =
         super::stop::current().map_or_else(MutationControl::default, |work| work.control.clone());
     let result = run_platform_operation(operation_lease, move || {
@@ -444,8 +457,10 @@ pub(super) async fn call_wait_for_text(
     arguments: Option<JsonObject>,
     operation_lease: Option<OperationLease>,
 ) -> Result<CallToolResponse, ErrorData> {
-    let input = parse_arguments::<WaitForTextInput>(arguments)?;
-    let request = input.into_request();
+    let request = match parse_arguments::<WaitForTextInput>(arguments)?.into_request() {
+        Ok(request) => request,
+        Err(error) => return Ok(tool_error(&error).into()),
+    };
     let control =
         super::stop::current().map_or_else(MutationControl::default, |work| work.control.clone());
     let result = run_platform_operation(operation_lease, move || {

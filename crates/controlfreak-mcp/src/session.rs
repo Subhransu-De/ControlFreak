@@ -885,7 +885,15 @@ impl SessionRuntime {
     fn ensure_indicator_level(&self, level: IndicatorLevel) -> Result<(), String> {
         let mut attempt = 0;
         loop {
-            let result = self.ensure_control().and_then(|()| {
+            if let Err(reason) = self.ensure_control() {
+                self.recover_indicator_failure(attempt, &reason)?;
+                attempt += 1;
+                continue;
+            }
+            // Confirm the Esc hook before raising the indicator level so a failed or timed-out
+            // hook never publishes session activity, draws the tab, or flashes handback.
+            self.confirm_escape_hook()?;
+            let result = {
                 let mut state = self
                     .state
                     .lock()
@@ -904,32 +912,37 @@ impl SessionRuntime {
                         Err(reason)
                     }
                 }
-            });
+            };
             match result {
-                Ok(()) => return self.confirm_escape_hook(),
+                Ok(()) => return Ok(()),
                 Err(reason) => {
-                    let (retired, can_restart) = self.retire_failed_control(&reason);
-                    if let Some(mut retired) = retired
-                        && let Err(error) = retired.shutdown()
-                    {
-                        self.state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .control = Some(retired);
-                        let _ = self.close_session_locked("admission_failure", false);
-                        return Err(error);
-                    }
-                    if !can_restart || attempt >= MAX_INDICATOR_RESTARTS {
-                        if can_restart {
-                            let _ = self.close_session_locked("admission_failure", false);
-                        }
-                        self.safety_indicator.mark_failed(reason.clone());
-                        return Err(reason);
-                    }
+                    self.recover_indicator_failure(attempt, &reason)?;
                     attempt += 1;
                 }
             }
         }
+    }
+
+    fn recover_indicator_failure(&self, attempt: u8, reason: &str) -> Result<(), String> {
+        let (retired, can_restart) = self.retire_failed_control(reason);
+        if let Some(mut retired) = retired
+            && let Err(error) = retired.shutdown()
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .control = Some(retired);
+            let _ = self.close_session_locked("admission_failure", false);
+            return Err(error);
+        }
+        if !can_restart || attempt >= MAX_INDICATOR_RESTARTS {
+            if can_restart {
+                let _ = self.close_session_locked("admission_failure", false);
+            }
+            self.safety_indicator.mark_failed(reason.to_owned());
+            return Err(reason.to_owned());
+        }
+        Ok(())
     }
 
     /// A session is admitted only once a physical Esc can stop it: the hook is installed
