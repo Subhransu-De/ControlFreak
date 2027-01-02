@@ -2294,13 +2294,13 @@ mod tests {
         dpi: u32,
     }
 
-    const REVIEW_SCENES: [ReviewScene; 21] = [
+    const REVIEW_SCENES: [ReviewScene; 23] = [
         ReviewScene {
-            name: "intro",
+            name: "in-control",
             kind: TabKind::Waiting { reading: None },
             doing: Doing::Working,
             admin: false,
-            expanded: true,
+            expanded: false,
             style: Some(LineStyle::Plain),
             dpi: 96,
         },
@@ -2332,6 +2332,33 @@ mod tests {
             dpi: 96,
         },
         ReviewScene {
+            name: "working-scrolling",
+            kind: TabKind::Working,
+            doing: Doing::Scrolling,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-dragging",
+            kind: TabKind::Working,
+            doing: Doing::Dragging,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-moving-mouse",
+            kind: TabKind::Working,
+            doing: Doing::Pointing,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
             name: "working-finding-text",
             kind: TabKind::Working,
             doing: Doing::FindingText,
@@ -2341,7 +2368,7 @@ mod tests {
             dpi: 96,
         },
         ReviewScene {
-            name: "working-focusing-window",
+            name: "working-switching-windows",
             kind: TabKind::Working,
             doing: Doing::FocusingWindow,
             admin: false,
@@ -2350,7 +2377,7 @@ mod tests {
             dpi: 96,
         },
         ReviewScene {
-            name: "working-switching-desktop",
+            name: "working-switching-desktops",
             kind: TabKind::Working,
             doing: Doing::SwitchingDesktop,
             admin: false,
@@ -2359,7 +2386,7 @@ mod tests {
             dpi: 96,
         },
         ReviewScene {
-            name: "working-using-control",
+            name: "working-using-app",
             kind: TabKind::Working,
             doing: Doing::UsingControl,
             admin: false,
@@ -2368,8 +2395,8 @@ mod tests {
             dpi: 96,
         },
         ReviewScene {
-            name: "waiting",
-            kind: TabKind::Waiting { reading: None },
+            name: "working-generic",
+            kind: TabKind::Working,
             doing: Doing::Working,
             admin: false,
             expanded: false,
@@ -2417,17 +2444,8 @@ mod tests {
             dpi: 96,
         },
         ReviewScene {
-            name: "stopping-releasing",
+            name: "stopping",
             kind: TabKind::Stopping { releasing: true },
-            doing: Doing::Working,
-            admin: false,
-            expanded: true,
-            style: Some(LineStyle::Cut),
-            dpi: 96,
-        },
-        ReviewScene {
-            name: "stopping-idle",
-            kind: TabKind::Stopping { releasing: false },
             doing: Doing::Working,
             admin: false,
             expanded: true,

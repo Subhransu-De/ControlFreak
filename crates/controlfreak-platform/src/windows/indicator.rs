@@ -801,25 +801,24 @@ impl Doing {
 
     const fn words(self) -> &'static str {
         match self {
-            Self::Working => "agent is working",
-            Self::Clicking => "agent is clicking",
-            Self::Typing => "agent is typing",
-            Self::PressingKeys => "agent is pressing keys",
-            Self::Scrolling => "agent is scrolling",
-            Self::Dragging => "agent is dragging",
-            Self::Pointing => "agent is moving pointer",
-            Self::FindingText => "agent is finding text",
-            Self::FocusingWindow => "agent is focusing window",
-            Self::SwitchingDesktop => "agent is switching desktop",
-            Self::UsingControl => "agent is using a control",
+            Self::Working => "working",
+            Self::Clicking => "clicking",
+            Self::Typing => "typing",
+            Self::PressingKeys => "pressing keys",
+            Self::Scrolling => "scrolling",
+            Self::Dragging => "dragging",
+            Self::Pointing => "moving mouse",
+            Self::FindingText => "finding text",
+            Self::FocusingWindow => "switching windows",
+            Self::SwitchingDesktop => "switching desktops",
+            Self::UsingControl => "using app",
         }
     }
 }
 
-const INTRO_WORDS: &str = "an agent is using this PC";
-const WAITING_WORDS: &str = "waiting for next action";
-const READING_WORDS: &str = "agent is reading the screen";
-const WATCHING_WORDS: &str = "agent is watching the screen";
+const CONTROL_WORDS: &str = "agent in control";
+const READING_WORDS: &str = "reading screen";
+const WATCHING_WORDS: &str = "watching changes";
 const ESC_LABEL: &str = "esc to stop";
 
 /// The few words written on the line. The whole message is in [`content`], for the window name.
@@ -834,14 +833,12 @@ const fn line_words(view: TabView, doing: Doing) -> &'static str {
             reading: Some(ReadingKind::Watching),
         }
         | TabKind::Reading { watching: true } => WATCHING_WORDS,
-        TabKind::Waiting { reading: None } if view.expanded => INTRO_WORDS,
-        TabKind::Waiting { reading: None } => WAITING_WORDS,
-        TabKind::Stopping { releasing: true } => "stopping, releasing input",
-        TabKind::Stopping { releasing: false } => "stopping desktop control",
-        TabKind::InputHeld => "a key or mouse button may be stuck",
-        TabKind::HandedBack { after_stop: false } => "all yours again",
-        TabKind::HandedBack { after_stop: true } => "control stopped, restart your agent app",
-        TabKind::Stopped => "you stopped the agent",
+        TabKind::Waiting { reading: None } => CONTROL_WORDS,
+        TabKind::Stopping { .. } => "stopping…",
+        TabKind::InputHeld => "key/mouse stuck?",
+        TabKind::HandedBack { after_stop: false } => "all yours",
+        TabKind::HandedBack { after_stop: true } => "restart agent app",
+        TabKind::Stopped => "control stopped",
     }
 }
 
@@ -1215,8 +1212,7 @@ impl Painter {
             let tail = after(width - title.width - between - space);
             let mut longest = 0.0_f32;
             for words in Doing::ALL.map(Doing::words).into_iter().chain([
-                INTRO_WORDS,
-                WAITING_WORDS,
+                CONTROL_WORDS,
                 READING_WORDS,
                 WATCHING_WORDS,
             ]) {
@@ -1715,14 +1711,15 @@ mod tests {
             .unwrap();
         assert_eq!(first.kind, TabKind::Waiting { reading: None });
         assert!(first.expanded);
-        assert_eq!(line_words(first, Doing::Working), INTRO_WORDS);
+        assert_eq!(line_words(first, Doing::Working), CONTROL_WORDS);
         let later = model
             .view(
                 at(start, 3_100),
                 input(true, StopStatus::Ready, Activity::Waiting),
             )
             .unwrap();
-        assert_eq!(line_words(later, Doing::Working), WAITING_WORDS);
+        assert!(!later.expanded);
+        assert_eq!(line_words(later, Doing::Working), CONTROL_WORDS);
     }
 
     #[test]
@@ -1736,9 +1733,9 @@ mod tests {
             .unwrap();
         assert_eq!(working.kind, TabKind::Working);
         assert!(working.expanded);
-        assert_eq!(line_words(working, Doing::Clicking), "agent is clicking");
+        assert_eq!(line_words(working, Doing::Clicking), "clicking");
         // After the 1 s waiting delay (still inside the 3 s intro window), it settles straight
-        // to waiting instead of jumping back to "an agent is using this PC".
+        // to non-expanded waiting so it does not re-announce the session introduction.
         let settled = model
             .view(
                 at(start, 1_100),
@@ -1747,7 +1744,7 @@ mod tests {
             .unwrap();
         assert_eq!(settled.kind, TabKind::Waiting { reading: None });
         assert!(!settled.expanded);
-        assert_eq!(line_words(settled, Doing::Clicking), WAITING_WORDS);
+        assert_eq!(line_words(settled, Doing::Clicking), CONTROL_WORDS);
     }
 
     #[test]
@@ -1852,9 +1849,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stopping.kind, TabKind::Stopping { releasing: false });
-        assert_eq!(
-            line_words(stopping, Doing::Working),
-            "stopping desktop control"
+        assert_eq!(line_words(stopping, Doing::Working), "stopping…");
+        assert!(
+            spoken(stopping).contains("closing the session"),
+            "screen readers still distinguish idle teardown from input drain"
         );
     }
 
@@ -2253,10 +2251,7 @@ mod tests {
             .unwrap();
         assert_eq!(back.kind, TabKind::HandedBack { after_stop: true });
         assert!(!back.expanded);
-        assert_eq!(
-            line_words(back, Doing::Working),
-            "control stopped, restart your agent app"
-        );
+        assert_eq!(line_words(back, Doing::Working), "restart agent app");
     }
 
     #[test]
@@ -2360,10 +2355,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(revoked.kind, TabKind::HandedBack { after_stop: true });
-        assert_eq!(
-            line_words(revoked, Doing::Working),
-            "control stopped, restart your agent app"
-        );
+        assert_eq!(line_words(revoked, Doing::Working), "restart agent app");
     }
 
     #[test]
@@ -2549,24 +2541,35 @@ mod tests {
         for (code, doing) in (0_u8..).zip(Doing::ALL) {
             assert_eq!(Doing::from_code(code), doing);
             let words = line_words(working, doing);
-            assert!(words.contains("agent is"), "{words}");
+            let count = words.split_whitespace().count();
+            assert!((1..=2).contains(&count), "{words} should be 1-2 words");
             said.push(words);
         }
         assert_eq!(Doing::from_code(200), Doing::Working);
-        said.push(line_words(
-            view(TabKind::Waiting { reading: None }, false, true),
-            Doing::Typing,
-        ));
-        said.push(line_words(
+        let waiting = line_words(
             view(TabKind::Waiting { reading: None }, false, false),
             Doing::Typing,
-        ));
+        );
+        assert_eq!(waiting, "agent in control");
+        assert_eq!(
+            line_words(
+                view(TabKind::Waiting { reading: None }, false, true),
+                Doing::Typing
+            ),
+            waiting
+        );
+        said.push(waiting);
         for (index, words) in said.iter().enumerate() {
             assert!(!said[..index].contains(words), "{words} says one thing");
         }
-        // The introduction names what happens to the PC before it names single actions.
-        assert_eq!(said[Doing::ALL.len()], "an agent is using this PC");
-        assert_eq!(said[Doing::ALL.len() + 1], "waiting for next action");
+        for kind in ALL_KINDS {
+            let words = line_words(view(kind, false, false), Doing::Working);
+            let count = words.split_whitespace().count();
+            assert!(
+                (1..=3).contains(&count),
+                "{kind:?} line '{words}' exceeds 3 words"
+            );
+        }
     }
 
     #[test]
