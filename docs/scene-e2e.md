@@ -104,6 +104,7 @@ This is the "browser and its file dialog" desk. The dialog belongs to another pr
 | Task | What happens |
 | --- | --- |
 | `smoke/owned-window-addressed` | Begins a session on `owner` and focuses `owned` by its `target_ref` in that session. Checks that typing into `owner` is refused with `not_foreground`, `not_started` and `next_step` `switch_target`, naming `owned` with `owned_by_target` and `addressable`. Types `B2` into `owned` by its `target_ref` and checks its log and `input.owned_window`. Closes `owned` through the fixture (`--close-window`), waits until it is no longer listed, focuses `owner` and types `A1` without a new session. Checks `owner` received exactly `A1` and the session still reports `owner` as `approved_target_ref`. |
+| `smoke/focus-owned-window-on-another-desktop` | Needs `virtual-desktops`. Adds a desktop, which leaves both windows on the starting one. In a session on `owner`, checks that typing into `owned` is refused before any input. In a new session on `owner`, focuses `owned`, checks the shell left the added desktop, types `D4` into `owned` and checks it received exactly that. Removes the added desktop, whatever the outcome. |
 
 ## covered
 
@@ -125,6 +126,7 @@ This is the "copy something from one application into another" desk. A control s
 | --- | --- |
 | `smoke/focus-after-user-input` | Injects a click into `journal` after the server has started, as a user typing in another app does, then focuses `ledger`. Checks that `ledger` came to the front by either path: Windows granted the server's own request (`input.activation_helper` absent), or refused it and accepted the activation helper's (`accepted`). Any other helper answer fails. Then checks that `ledger` logged an activation and is in front, and that a click on it is accepted. A direct grant means the foreground lock was not reproduced, and the task records that in a note. |
 | `smoke/act-on-element-in-front` | Finds `ledger`'s `Ping` button with `find_elements`, begins a session and focuses `ledger`, then presses the button with `act_on_element` (`invoke`) and checks the press event. Injects a click into `journal` so it comes to the front, then checks the same action is refused with `target_invalidated`, reason `not_foreground` and `not_started`, and that `ledger`'s button was not pressed again. |
+| `smoke/focus-window-on-another-desktop` | Needs `virtual-desktops`. Adds a desktop and moves `journal` to it, so each desktop has a window in front. Finds `ledger` in `list_virtual_desktops` under a desktop that is not current, and checks that `list_windows` leaves it out and `capture_window` is refused. Begins a session on it, calls `focus_window`, and checks the shell's own record of the current desktop, the foreground window and an Enter key that `ledger` logs. Then minimizes `journal` and goes back to it the same way. Removes the added desktop, whatever the outcome. |
 | `smoke/foreign-window-refused` | With a session on `ledger`, clicks at the center of `journal`. Checks the refusal is `target_invalidated` with reason `foreign_destination`, is retryable and sent no input. Then checks the session still works on `ledger` and `journal` received nothing. |
 | `handoff/sessions-hand-over-cleanly` | Types `A1` into `ledger`, `B2` into `journal` and `C3` into `ledger`, each in its own session. Checks `ledger` received exactly `A1C3` and `journal` exactly `B2`. |
 | `handoff/other-window-refused-in-session` | With a session on `ledger`, tries to type into `journal`. Checks the call is refused, `journal` received no input, and typing into `ledger` still works afterwards. |
@@ -133,13 +135,13 @@ This is the "copy something from one application into another" desk. A control s
 
 ## empty-desktop
 
-One green window, `app`, on the desktop the runner starts on.
+One green window, `app`, with an owned dialog, on the desktop the runner starts on.
 
 This is the "switch to an empty virtual desktop" desk. The task adds the empty desktop itself with the shell's Ctrl+Win+D, which appends it on the right, and removes it again with Ctrl+Win+F4. It reads the shell's own record of the current desktop through the fixture (`--virtual-desktops`, from Explorer's registry values), independently of the server and of the foreground window.
 
 | Task | What happens |
 | --- | --- |
-| `smoke/switch-to-empty-desktop` | Needs `virtual-desktops`. Adds a desktop, returns to the start with Ctrl+Win+Left, and switches right with `switch_virtual_desktop` from a session on `app`. Records `before_id`, `after_id`, `transition`, `changed` and the foreground window next to the shell's current desktop and `list_virtual_desktops` in an `evidence` note. Checks the shell reports the added desktop as current, `list_virtual_desktops` no longer marks the fixture's desktop current, `before_id` is the starting desktop and `transition` is `confirmed_changed`, although the shell's desktop window in front names no desktop. Waits a second after each shell shortcut, because a Ctrl+Win+Left sent right after Ctrl+Win+D did not switch on the runner. Then removes the added desktop, whatever the outcome, and checks the shell is back on the starting desktop. |
+| `smoke/switch-to-empty-desktop` | Needs `virtual-desktops`. Adds a desktop, returns to the start with Ctrl+Win+Left, and switches right with `switch_virtual_desktop` from a session on `app`. Records `before_id`, `after_id`, `transition`, `changed` and the foreground window next to the shell's current desktop and `list_virtual_desktops` in an `evidence` note. Checks the shell reports the added desktop as current, `list_virtual_desktops` lists the fixture's desktop as not current, with the dialog on it, and reports `current_known` `false`, `before_id` is the starting desktop and `transition` is `confirmed_changed`, although the shell's desktop window in front names no desktop. Waits a second after each shell shortcut, because a Ctrl+Win+Left sent right after Ctrl+Win+D did not switch on the runner. Then removes the added desktop, whatever the outcome, and checks the shell is back on the starting desktop. |
 
 ## No scene
 

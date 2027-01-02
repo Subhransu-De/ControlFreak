@@ -131,11 +131,11 @@ use capture::{
     wait_for_change,
 };
 use desktop::{
-    activate_window, current_cursor_position, current_virtual_desktop_id, dpi_awareness_status,
-    ensure_dpi_awareness, enumerate_displays, enumerate_window_candidates, enumerate_windows,
-    find_display, find_display_at_point, find_window, foreground_window_handle, initialize_com,
-    issue_candidate, resolve_window_reference, restore_window, validate_window_wait,
-    virtual_desktops, window_info, window_matches,
+    Hidden, activate_window, current_cursor_position, current_virtual_desktop_id,
+    dpi_awareness_status, ensure_dpi_awareness, enumerate_displays, enumerate_window_candidates,
+    enumerate_windows, find_display, find_display_at_point, find_window, find_window_with,
+    foreground_window_handle, initialize_com, issue_candidate, resolve_window_reference,
+    restore_window, validate_window_wait, virtual_desktops, window_info, window_matches,
 };
 use environment::ensure_interactive_input_desktop;
 use input::{
@@ -171,6 +171,9 @@ const OCR_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const VISUAL_COMPARE_WIDTH: u32 = 320;
 const MAX_DESKTOP_SWITCH_STEPS: u8 = 10;
 const DESKTOP_SWITCH_SETTLE_MS: u64 = 300;
+/// What `focus_window` may take on top of its timeout when Windows has to switch desktops. A switch
+/// that also needed the activation helper took 969 ms, next to the default timeout of 1000.
+const DESKTOP_SWITCH_ALLOWANCE_MS: u64 = 1_000;
 const VISUAL_BASELINE_TTL_MS: u32 = 300_000;
 const MAX_VISUAL_BASELINES: usize = 16;
 /// How many expired or evicted baseline IDs are remembered, with their reason and no pixels.
@@ -244,6 +247,17 @@ enum AccessibilityState {
     Failed(String),
 }
 
+/// Whether Windows has to switch to the window's virtual desktop to bring it to the foreground. The
+/// window stays cloaked until Windows has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesktopSwitch {
+    /// The window was shown when activation began.
+    NotNeeded,
+    Needed,
+    /// Windows accepted a request to restore or activate the window.
+    Accepted,
+}
+
 struct NativeActivation<'a> {
     /// The window this activation serves: the session's approved target, or, when `owned`, the
     /// window it owns that this action addresses. The window being activated is `window_id`,
@@ -260,6 +274,7 @@ struct NativeActivation<'a> {
     /// that cannot be given a target reference, and the refusal below needs only its identity.
     initial_foreground: HWND,
     minimized: bool,
+    desktop_switch: DesktopSwitch,
     control: &'a MutationControl,
     started: Instant,
     attempts: u32,
@@ -273,6 +288,15 @@ struct NativeActivation<'a> {
 }
 
 impl NativeActivation<'_> {
+    /// Records that Windows accepted a request to restore or activate the window. A later refusal
+    /// does not undo it: an accepted restore can switch desktops although the activation that
+    /// follows it is refused.
+    fn accepted(&mut self) {
+        if self.desktop_switch == DesktopSwitch::Needed {
+            self.desktop_switch = DesktopSwitch::Accepted;
+        }
+    }
+
     /// Windows refused the server: ask once through a freshly started helper process, which
     /// Windows still allows (see `activation_helper`). Validation runs again first, because the
     /// foreground may have changed while the server's own request was refused.
@@ -302,6 +326,7 @@ impl NativeActivation<'_> {
         control.activation_helper(answer.outcome());
         match answer {
             activation_helper::HelperAnswer::Accepted => {
+                self.accepted();
                 control.dispatch_accepted(0);
                 if !self.owned {
                     target::arm_if_foreground(self.approved_id)?;
@@ -326,7 +351,9 @@ impl activation::Activation for NativeActivation<'_> {
             .activation_progress(self.attempts, self.elapsed_ms());
         self.control.check_target()?;
         self.control.check("focus_window")?;
-        find_window(self.window_id).map_err(|_| {
+        let switching = self.desktop_switch != DesktopSwitch::NotNeeded;
+        let hidden = if switching { Hidden::Any } else { Hidden::None };
+        desktop::ensure_window(self.window_id, hidden).map_err(|_| {
             if self.owned {
                 PlatformError::refused(
                     controlfreak_core::RefusalCause::OwnedWindowClosed,
@@ -344,7 +371,7 @@ impl activation::Activation for NativeActivation<'_> {
             }
         })?;
         if self.owned {
-            target::admit_owned(self.control, self.window_id)?;
+            target::admit_owned(self.control, self.window_id, switching)?;
         }
         Backend::ensure_window_input_target("focus_window", self.hwnd)?;
         let foreground = foreground_window_handle();
@@ -353,20 +380,26 @@ impl activation::Activation for NativeActivation<'_> {
             return Ok(false);
         }
         Backend::ensure_window_input_target("focus_window", foreground)?;
-        if foreground == self.hwnd {
-            return Ok(true);
+        let standing = activation::standing(
+            foreground == self.hwnd,
+            switching && desktop::is_cloaked(self.hwnd),
+            self.desktop_switch == DesktopSwitch::Accepted,
+        );
+        match standing {
+            activation::Standing::Done => Ok(true),
+            // Another window of the approved application (it opened a dialog, or Windows handed it
+            // activation) is not a change of owner; only another process taking the foreground is.
+            activation::Standing::Competing
+                if foreground != self.initial_foreground
+                    && !target::window_serves_target(self.approved_id, self.owned, foreground) =>
+            {
+                Err(PlatformError::refused(
+                    controlfreak_core::RefusalCause::ForegroundChanged,
+                    "another process took the foreground during activation; try again, or ask the user to click the target window",
+                ))
+            }
+            activation::Standing::Pending | activation::Standing::Competing => Ok(false),
         }
-        // Another window of the approved application (it opened a dialog, or Windows handed it
-        // activation) is not a change of owner; only another process taking the foreground is.
-        if foreground != self.initial_foreground
-            && !target::window_serves_target(self.approved_id, self.owned, foreground)
-        {
-            return Err(PlatformError::refused(
-                controlfreak_core::RefusalCause::ForegroundChanged,
-                "another process took the foreground during activation; try again, or ask the user to click the target window",
-            ));
-        }
-        Ok(false)
     }
 
     fn activate(&mut self) -> Result<bool, PlatformError> {
@@ -383,6 +416,7 @@ impl activation::Activation for NativeActivation<'_> {
                 return Ok(false);
             }
             self.control.dispatch_accepted(0);
+            self.accepted();
             self.minimized = false;
         }
         // Revalidate after restoration, which can itself change foreground ownership.
@@ -392,6 +426,7 @@ impl activation::Activation for NativeActivation<'_> {
         let previous = self.control.dispatch_started();
         let accepted = activate_window(self.hwnd);
         if accepted {
+            self.accepted();
             self.control.dispatch_accepted(0);
             if !self.owned {
                 target::arm_if_foreground(self.approved_id)?;
@@ -408,6 +443,14 @@ impl activation::Activation for NativeActivation<'_> {
 
     fn wait(&mut self, milliseconds: u64) {
         thread::sleep(Duration::from_millis(milliseconds));
+    }
+
+    fn allowance_ms(&self) -> u64 {
+        if self.desktop_switch == DesktopSwitch::NotNeeded {
+            0
+        } else {
+            DESKTOP_SWITCH_ALLOWANCE_MS
+        }
     }
 }
 
@@ -552,7 +595,7 @@ impl BackendMetadata for Backend {
         target: &str,
         control: &MutationControl,
     ) -> Result<(), PlatformError> {
-        target::admit_owned(control, target)
+        target::admit_owned(control, target, false)
     }
     fn record_target_evidence(&self, control: &MutationControl) {
         let _timer = controlfreak_core::timing::start("target_evidence");
@@ -1179,7 +1222,7 @@ fn capture_window_and_popups(
 impl WindowBackend for Backend {
     fn list_windows(&self) -> Result<WindowList, PlatformError> {
         ensure_dpi_awareness()?;
-        let (windows, truncated) = enumerate_windows()?;
+        let (windows, truncated) = enumerate_windows(Hidden::None)?;
         Ok(WindowList { windows, truncated })
     }
 
@@ -1188,17 +1231,14 @@ impl WindowBackend for Backend {
         let apartment = initialize_com()?;
         let desktops = virtual_desktops(&apartment)?;
         let current_id = current_virtual_desktop_id(&desktops);
-        let (windows, truncated) = enumerate_windows()?;
+        let (windows, truncated) = enumerate_windows(Hidden::OtherDesktop)?;
         Ok(VirtualDesktopList::from_windows(
             WindowList { windows, truncated },
             current_id.as_deref(),
             |window| {
                 let (hwnd, _) = resolve_window_reference(&window.id).ok()?;
-                let desktop_id = desktops.desktop_of(hwnd).ok()?;
-                Some((
-                    format!("{desktop_id:?}"),
-                    desktops.is_on_current(hwnd).unwrap_or(false),
-                ))
+                // A shown window that the shell does not track at all is on the current desktop.
+                desktop::locate(&desktops, hwnd).or_else(|| Some((current_id.clone()?, true)))
             },
         ))
     }
@@ -1285,8 +1325,11 @@ impl WindowBackend for Backend {
             .ok_or_else(|| target::invalid("an approved target reference is required"))?;
         // A named window other than the approved one that closed meanwhile costs only this action.
         let named = |error| target::for_named_window(&approved, &request.window_id, error);
-        let window = find_window(&request.window_id).map_err(named)?;
+        // The window may be on another virtual desktop: bringing it to the foreground makes Windows
+        // switch to that desktop.
+        let window = find_window_with(&request.window_id, Hidden::OtherDesktop).map_err(named)?;
         let (hwnd, process_id) = resolve_window_reference(&request.window_id).map_err(named)?;
+        let switching = desktop::is_cloaked(hwnd);
         // The approved window, or a window of its own process (one of its dialogs), by the same
         // rule as the foreground and pointer checks, or a window that the approved one owns,
         // which this action then addresses as any input tool can; anything else needs a new
@@ -1294,7 +1337,7 @@ impl WindowBackend for Backend {
         let owned =
             approved != request.window_id && !target::window_serves_target(&approved, false, hwnd);
         if owned {
-            target::admit_owned(control, &request.window_id)?;
+            target::admit_owned(control, &request.window_id, switching)?;
             control.address(&request.window_id);
         }
         Self::ensure_window_input_target("focus_window", hwnd)?;
@@ -1308,6 +1351,11 @@ impl WindowBackend for Backend {
             hwnd,
             initial_foreground: foreground_window_handle(),
             minimized: window.is_minimized,
+            desktop_switch: if switching {
+                DesktopSwitch::Needed
+            } else {
+                DesktopSwitch::NotNeeded
+            },
             control,
             started: Instant::now(),
             process_id,
@@ -1328,6 +1376,10 @@ impl WindowBackend for Backend {
         control.activation_progress(attempts, elapsed_ms);
         if !owned {
             target::arm_if_foreground(&approved)?;
+        }
+        if driver.desktop_switch != DesktopSwitch::NotNeeded {
+            // As after `switch_virtual_desktop`: the shell may still be animating the switch.
+            thread::sleep(Duration::from_millis(DESKTOP_SWITCH_SETTLE_MS));
         }
         control.input_complete();
         target::evidence(control);
@@ -1429,7 +1481,7 @@ impl WindowBackend for Backend {
             let (issued, match_count) = if request.window_id.is_some() && target.is_none() {
                 (Vec::new(), 0)
             } else {
-                let matches: Vec<_> = enumerate_window_candidates()?
+                let matches: Vec<_> = enumerate_window_candidates(Hidden::None)?
                     .0
                     .into_iter()
                     .filter(|candidate| target.is_none_or(|hwnd| hwnd == candidate.hwnd))

@@ -220,6 +220,7 @@ async fn list_virtual_desktops_reports_a_window_list_cut_at_its_cap() {
             .sum();
         assert_eq!(grouped, windows.min(MAX_WINDOWS), "{windows} windows");
         assert_eq!(content["count"], 2);
+        assert_eq!(content["current_known"], true);
     }
 }
 

@@ -206,6 +206,7 @@ pub(super) fn virtual_desktop_list_result(result: &VirtualDesktopList) -> CallTo
     CallToolResult::structured(json!({
         "count": desktops.len(),
         "desktops": desktops,
+        "current_known": result.current_known(),
         "includes_empty_desktops": false,
         "order_available": false,
         "names_available": false,

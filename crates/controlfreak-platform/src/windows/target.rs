@@ -817,7 +817,15 @@ pub(super) fn validate(
 /// Admits `owned` for one action of the session in `control`, before the action starts: the
 /// checks of `check_owned`. A failure of the approved window ends the session's approval, as it
 /// does for any action; a failure of `owned` only refuses this action.
-pub(super) fn admit_owned(control: &MutationControl, owned: &str) -> Result<(), PlatformError> {
+///
+/// `switching` is only for `focus_window` while it takes the user to the desktop both windows are
+/// on: the approved window then need not be on the current desktop. Every input batch is checked
+/// again without it.
+pub(super) fn admit_owned(
+    control: &MutationControl,
+    owned: &str,
+    switching: bool,
+) -> Result<(), PlatformError> {
     let _timer = controlfreak_core::timing::start("approve_owned_target");
     control.check_target()?;
     let id = control
@@ -827,7 +835,7 @@ pub(super) fn admit_owned(control: &MutationControl, owned: &str) -> Result<(), 
         control,
         &id,
         owned,
-        check_owned(&id, owned, "approve_target").map(|_| ()),
+        check_owned(&id, owned, "approve_target", switching).map(|_| ()),
     )
 }
 
@@ -923,8 +931,8 @@ fn check_standing(operation: &str, approved: u32, owned: u32) -> Result<(), Plat
 /// where the addressed window is:
 ///
 /// 1. The approved window is unchanged, as for its own actions: identity and process lifetime,
-///    integrity, current virtual desktop and display layout. Its bounds and the foreground are
-///    not checked, since the input does not go to it.
+///    integrity, current virtual desktop (unless `switching`, see `admit_owned`) and display
+///    layout. Its bounds and the foreground are not checked, since the input does not go to it.
 /// 2. The addressed window has a live server-issued reference with an unchanged identity, on the
 ///    approved window's virtual desktop.
 /// 3. The approved window is in the addressed window's live owner chain. Sharing an owner is not
@@ -950,6 +958,7 @@ fn check_owned(
     approved_id: &str,
     owned_id: &str,
     operation: &str,
+    switching: bool,
 ) -> Result<(Reference, Reference), OwnedFailure> {
     use OwnedFailure::{Approved, Owned};
     let approved_fatal = |error: PlatformError| Approved(Failure::Fatal(error));
@@ -964,7 +973,7 @@ fn check_owned(
         )));
     }
     cached_integrity(operation, approved_hwnd).map_err(approved_fatal)?;
-    if approved.identity.desktop != shell::ALL_DESKTOPS {
+    if !switching && approved.identity.desktop != shell::ALL_DESKTOPS {
         let on_current =
             desktop::with_virtual_desktops(|desktops| desktops.is_on_current(approved_hwnd))
                 .map_err(approved_fatal)?
@@ -1018,7 +1027,7 @@ fn validate_owned_reference(
     point: Option<windows::Win32::Foundation::POINT>,
     started: Instant,
 ) -> Result<(), OwnedFailure> {
-    let (approved, owned) = check_owned(approved_id, owned_id, operation)?;
+    let (approved, owned) = check_owned(approved_id, owned_id, operation, false)?;
     let refuse = |failure: Failure| OwnedFailure::Owned(failure);
     let owned_hwnd = HWND(owned.identity.hwnd as *mut std::ffi::c_void);
     let owned_bounds =

@@ -18,8 +18,9 @@ use windows::{
                 GetClipCursor, GetMessageW, GetParent, GetWindowDisplayAffinity, HWND_MESSAGE, MSG,
                 PostMessageW, PostQuitMessage, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE,
                 SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos, ShowWindow,
-                WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WS_CHILD, WS_POPUP, WaitMessage,
+                WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SYSCOMMAND,
+                WS_CHILD, WS_POPUP, WaitMessage,
             },
         },
     },
@@ -115,13 +116,16 @@ pub fn parent(hwnd: HWND) -> Option<HWND> {
 }
 
 /// The messages that [`send`] and [`post`] accept. What comes with them is numbers, not memory.
-const WITHOUT_MEMORY: [u32; 6] = [
+/// `WM_APP` means nothing to a program that does not define it.
+const WITHOUT_MEMORY: [u32; 8] = [
     BM_CLICK,
+    WM_APP,
     WM_CLOSE,
     WM_LBUTTONDOWN,
     WM_LBUTTONUP,
     WM_MOUSEACTIVATE,
     WM_NCHITTEST,
+    WM_SYSCOMMAND,
 ];
 
 fn check(message: u32) {

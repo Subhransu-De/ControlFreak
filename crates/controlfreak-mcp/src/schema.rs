@@ -361,7 +361,7 @@ pub(super) fn click_text() -> Contract {
 
 pub(super) fn list_virtual_desktops() -> Contract {
     contract(
-        "Group the discoverable titled windows by virtual desktop and mark the current one. Empty desktops, names and desktop order are not available. Groups at most 200 windows, as list_windows; truncated=true means more exist, so a desktop may be incomplete or missing.",
+        "Group titled windows by virtual desktop, including windows on other desktops, which list_windows leaves out. To reach one, pass its id to begin_control_session, then focus_window. current_known=false means no listed window shows which desktop is current, as on an empty one. Empty desktops, names and desktop order are not available. Groups at most 200 windows, the current desktop's first; truncated=true means more exist, so a desktop may be incomplete or missing.",
         object_schema(JsonObject::new(), &[]),
         output_schema(
             vec![json!({
@@ -382,12 +382,13 @@ pub(super) fn list_virtual_desktops() -> Contract {
                             "additionalProperties": false
                         }
                     },
+                    "current_known": { "type": "boolean" },
                     "includes_empty_desktops": { "const": false },
                     "order_available": { "const": false },
                     "names_available": { "const": false },
                     "truncated": { "type": "boolean" }
                 },
-                "required": ["count", "desktops", "includes_empty_desktops", "order_available", "names_available", "truncated"],
+                "required": ["count", "desktops", "current_known", "includes_empty_desktops", "order_available", "names_available", "truncated"],
                 "additionalProperties": false
             })],
             false,
@@ -427,7 +428,7 @@ pub(super) fn switch_virtual_desktop() -> Contract {
 
 pub(super) fn list_windows() -> Contract {
     contract(
-        "List visible titled top-level windows, foreground first, then by title. Dialogs and other owned windows are listed too, with an owner field naming the window they belong to. Each id is a target_ref for begin_control_session, focus_window and capture_window. Returns at most 200; truncated=true means more exist, so use wait_for_window with title_contains, class_name or process_id to reach them. Refresh ids after windows open, close or change owner.",
+        "List visible titled top-level windows of the current virtual desktop, foreground first, then by title. If a window is missing, it may be on another desktop: see list_virtual_desktops. Dialogs and other owned windows are listed too, with an owner field naming the window they belong to. Each id is a target_ref for begin_control_session, focus_window and capture_window. Returns at most 200; truncated=true means more exist, so use wait_for_window with title_contains, class_name or process_id to reach them. Refresh ids after windows open, close or change owner.",
         object_schema(JsonObject::new(), &[]),
         output_schema(
             vec![json!({
@@ -454,7 +455,7 @@ pub(super) fn focus_window() -> Contract {
     add_window_id(&mut properties);
     add_observation(&mut properties);
     contract(
-        "Restore and verify foreground after begin_control_session. Use window_id or target_ref for the approved window or its dialog. Set timeout_ms here, omit observation.settle_ms. If Windows refuses, ask the user to click the window.",
+        "Restore and verify foreground after begin_control_session, switching to the window's virtual desktop if needed. Use window_id or target_ref for the approved window or its dialog. Set timeout_ms here, omit observation.settle_ms. If Windows refuses, ask the user to click the window.",
         object_schema(properties, &[]),
         action_output_schema(false),
     )
