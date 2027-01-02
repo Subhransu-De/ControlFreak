@@ -254,7 +254,7 @@ enum DesktopSwitch {
     /// The window was shown when activation began.
     NotNeeded,
     Needed,
-    /// Windows accepted the last request to restore or activate the window.
+    /// Windows accepted a request to restore or activate the window.
     Accepted,
 }
 
@@ -288,14 +288,12 @@ struct NativeActivation<'a> {
 }
 
 impl NativeActivation<'_> {
-    /// Records Windows' answer to a request to restore or activate the window.
-    fn answered(&mut self, accepted: bool) {
-        if self.desktop_switch != DesktopSwitch::NotNeeded {
-            self.desktop_switch = if accepted {
-                DesktopSwitch::Accepted
-            } else {
-                DesktopSwitch::Needed
-            };
+    /// Records that Windows accepted a request to restore or activate the window. A later refusal
+    /// does not undo it: an accepted restore can switch desktops although the activation that
+    /// follows it is refused.
+    fn accepted(&mut self) {
+        if self.desktop_switch == DesktopSwitch::Needed {
+            self.desktop_switch = DesktopSwitch::Accepted;
         }
     }
 
@@ -328,7 +326,7 @@ impl NativeActivation<'_> {
         control.activation_helper(answer.outcome());
         match answer {
             activation_helper::HelperAnswer::Accepted => {
-                self.answered(true);
+                self.accepted();
                 control.dispatch_accepted(0);
                 if !self.owned {
                     target::arm_if_foreground(self.approved_id)?;
@@ -418,7 +416,7 @@ impl activation::Activation for NativeActivation<'_> {
                 return Ok(false);
             }
             self.control.dispatch_accepted(0);
-            self.answered(true);
+            self.accepted();
             self.minimized = false;
         }
         // Revalidate after restoration, which can itself change foreground ownership.
@@ -427,8 +425,8 @@ impl activation::Activation for NativeActivation<'_> {
         }
         let previous = self.control.dispatch_started();
         let accepted = activate_window(self.hwnd);
-        self.answered(accepted);
         if accepted {
+            self.accepted();
             self.control.dispatch_accepted(0);
             if !self.owned {
                 target::arm_if_foreground(self.approved_id)?;
