@@ -66,8 +66,8 @@ pub use readiness::{
 pub use report::CapabilityReport;
 pub use security::{IntegrityLevel, SecurityContext};
 pub use stop::{
-    Backoff, EscHook, RearmRefusal, StopController, StopRecovery, StopRegistration, StopSnapshot,
-    retry_with_backoff,
+    Backoff, EscHook, ObservationGuard, RearmRefusal, StopController, StopRecovery,
+    StopRegistration, StopSnapshot, retry_with_backoff,
 };
 pub use text_matching::{discover_text, select_text_candidate, validate_text_discovery};
 pub use window::{

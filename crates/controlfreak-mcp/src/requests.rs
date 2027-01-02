@@ -5,7 +5,9 @@ use controlfreak_core::{
     limits::{
         DEFAULT_CAPTURE_WIDTH, MAX_CAPTURE_WIDTH, MAX_RUN_ACTIONS_TOTAL_WAIT_MS,
         MAX_RUN_ACTIONS_WAIT_MS, MAX_SCROLL_DELTA, MAX_SETTLE_MS, MAX_TEXT_UTF16_UNITS,
+        MAX_WAIT_MS,
     },
+    validate_text_discovery,
 };
 use serde::Deserialize;
 
@@ -54,9 +56,70 @@ fn capture_width(max_width: Option<u32>, native: bool) -> Result<Option<u32>, Pl
             reason: "native=true returns full resolution; leave max_width out".to_owned(),
         }),
         (None, true) => Ok(None),
+        (Some(width), false) if width == 0 || width > MAX_CAPTURE_WIDTH => {
+            Err(PlatformError::InvalidArgument {
+                argument: "max_width".to_owned(),
+                reason: format!("must be between 1 and {MAX_CAPTURE_WIDTH}"),
+            })
+        }
         (Some(width), false) => Ok(Some(width)),
         (None, false) => Ok(Some(DEFAULT_CAPTURE_WIDTH)),
     }
+}
+
+/// Static geometry checks shared by display-region reads and waits so invalid dimensions fail
+/// before arming the screen-reading indicator.
+fn validate_region(x: u32, y: u32, width: u32, height: u32) -> Result<(), PlatformError> {
+    if width == 0 || height == 0 {
+        return Err(PlatformError::InvalidArgument {
+            argument: "width/height".to_owned(),
+            reason: "region dimensions must be greater than zero".to_owned(),
+        });
+    }
+    if x.checked_add(width).is_none() {
+        return Err(PlatformError::InvalidArgument {
+            argument: "x/width".to_owned(),
+            reason: "region coordinate overflow".to_owned(),
+        });
+    }
+    if y.checked_add(height).is_none() {
+        return Err(PlatformError::InvalidArgument {
+            argument: "y/height".to_owned(),
+            reason: "region coordinate overflow".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Static wait bounds shared by visual-change waits so out-of-range arguments fail before arming
+/// the screen-watching indicator.
+fn validate_visual_wait_values(
+    timeout_ms: u32,
+    stable_ms: u32,
+    difference_threshold: f64,
+) -> Result<(), PlatformError> {
+    if timeout_ms == 0 || timeout_ms > MAX_WAIT_MS {
+        return Err(PlatformError::InvalidArgument {
+            argument: "timeout_ms".to_owned(),
+            reason: format!("must be between 1 and {MAX_WAIT_MS}"),
+        });
+    }
+    if stable_ms > timeout_ms {
+        return Err(PlatformError::InvalidArgument {
+            argument: "stable_ms".to_owned(),
+            reason: "must not exceed timeout_ms".to_owned(),
+        });
+    }
+    if !difference_threshold.is_finite()
+        || difference_threshold <= 0.0
+        || difference_threshold > 1.0
+    {
+        return Err(PlatformError::InvalidArgument {
+            argument: "difference_threshold".to_owned(),
+            reason: "must be greater than 0 and at most 1".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// The display a request names, or the primary display when it names none.
@@ -83,6 +146,7 @@ impl CaptureRegionInput {
     pub(super) fn into_request(
         self,
     ) -> Result<controlfreak_core::CaptureRegionRequest, PlatformError> {
+        validate_region(self.x, self.y, self.width, self.height)?;
         Ok(controlfreak_core::CaptureRegionRequest {
             display_id: display_or_primary(self.display_id),
             x: self.x,
@@ -111,9 +175,13 @@ pub(super) struct WaitForVisualChangeInput {
 }
 
 impl WaitForVisualChangeInput {
-    pub(super) fn into_request(self) -> controlfreak_core::WaitForVisualChangeRequest {
+    pub(super) fn into_request(
+        self,
+    ) -> Result<controlfreak_core::WaitForVisualChangeRequest, PlatformError> {
+        validate_region(self.x, self.y, self.width, self.height)?;
         let (timeout_ms, stable_ms) = visual_wait_values(self.timeout_ms, self.stable_ms);
-        controlfreak_core::WaitForVisualChangeRequest {
+        validate_visual_wait_values(timeout_ms, stable_ms, self.difference_threshold)?;
+        Ok(controlfreak_core::WaitForVisualChangeRequest {
             display_id: display_or_primary(self.display_id),
             x: self.x,
             y: self.y,
@@ -122,7 +190,7 @@ impl WaitForVisualChangeInput {
             timeout_ms,
             stable_ms,
             difference_threshold: self.difference_threshold,
-        }
+        })
     }
 }
 
@@ -151,14 +219,17 @@ pub(super) struct VisualBaselineInput {
 }
 
 impl VisualBaselineInput {
-    pub(super) fn into_request(self) -> controlfreak_core::VisualBaselineRequest {
-        controlfreak_core::VisualBaselineRequest {
+    pub(super) fn into_request(
+        self,
+    ) -> Result<controlfreak_core::VisualBaselineRequest, PlatformError> {
+        validate_region(self.x, self.y, self.width, self.height)?;
+        Ok(controlfreak_core::VisualBaselineRequest {
             display_id: display_or_primary(self.display_id),
             x: self.x,
             y: self.y,
             width: self.width,
             height: self.height,
-        }
+        })
     }
 }
 
@@ -174,14 +245,17 @@ pub(super) struct WaitForChangeSinceInput {
 }
 
 impl WaitForChangeSinceInput {
-    pub(super) fn into_request(self) -> controlfreak_core::WaitForChangeSinceRequest {
+    pub(super) fn into_request(
+        self,
+    ) -> Result<controlfreak_core::WaitForChangeSinceRequest, PlatformError> {
         let (timeout_ms, stable_ms) = visual_wait_values(self.timeout_ms, self.stable_ms);
-        controlfreak_core::WaitForChangeSinceRequest {
+        validate_visual_wait_values(timeout_ms, stable_ms, self.difference_threshold)?;
+        Ok(controlfreak_core::WaitForChangeSinceRequest {
             baseline_id: self.baseline_id,
             timeout_ms,
             stable_ms,
             difference_threshold: self.difference_threshold,
-        }
+        })
     }
 }
 
@@ -197,15 +271,16 @@ pub(super) struct OcrRegionInput {
 }
 
 impl OcrRegionInput {
-    pub(super) fn into_request(self) -> OcrRegionRequest {
-        OcrRegionRequest {
+    pub(super) fn into_request(self) -> Result<OcrRegionRequest, PlatformError> {
+        validate_region(self.x, self.y, self.width, self.height)?;
+        Ok(OcrRegionRequest {
             display_id: display_or_primary(self.display_id),
             x: self.x,
             y: self.y,
             width: self.width,
             height: self.height,
             language: self.language,
-        }
+        })
     }
 }
 
@@ -327,31 +402,47 @@ const fn default_text_wait_ms() -> u32 {
 }
 
 impl WaitForTextInput {
-    pub(super) fn into_request(self) -> controlfreak_core::WaitForTextRequest {
-        controlfreak_core::WaitForTextRequest {
-            find: FindTextInput {
-                display_id: self.display_id,
-                x: self.x,
-                y: self.y,
-                width: self.width,
-                height: self.height,
-                language: self.language,
-                query: self.query,
-                case_sensitive: self.case_sensitive,
-                max_results: self.max_results,
-                match_mode: self.match_mode,
-                ocr_confusions: self.ocr_confusions,
-            }
-            .into_request(),
+    pub(super) fn into_request(
+        self,
+    ) -> Result<controlfreak_core::WaitForTextRequest, PlatformError> {
+        let find = FindTextInput {
+            display_id: self.display_id,
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            language: self.language,
+            query: self.query,
+            case_sensitive: self.case_sensitive,
+            max_results: self.max_results,
+            match_mode: self.match_mode,
+            ocr_confusions: self.ocr_confusions,
+        }
+        .into_request()?;
+        if self.timeout_ms > MAX_WAIT_MS {
+            return Err(PlatformError::InvalidArgument {
+                argument: "timeout_ms".to_owned(),
+                reason: format!("must be at most {MAX_WAIT_MS}"),
+            });
+        }
+        Ok(controlfreak_core::WaitForTextRequest {
+            find,
             condition: self.condition,
             timeout_ms: self.timeout_ms,
-        }
+        })
     }
 }
 
 impl FindTextInput {
-    pub(super) fn into_request(self) -> FindTextRequest {
-        FindTextRequest {
+    pub(super) fn into_request(self) -> Result<FindTextRequest, PlatformError> {
+        validate_region(self.x, self.y, self.width, self.height)?;
+        validate_text_discovery(
+            &self.query,
+            self.match_mode,
+            self.ocr_confusions,
+            self.max_results,
+        )?;
+        Ok(FindTextRequest {
             region: OcrRegionRequest {
                 display_id: display_or_primary(self.display_id),
                 x: self.x,
@@ -365,7 +456,7 @@ impl FindTextInput {
             max_results: self.max_results,
             match_mode: self.match_mode,
             ocr_confusions: self.ocr_confusions,
-        }
+        })
     }
 }
 

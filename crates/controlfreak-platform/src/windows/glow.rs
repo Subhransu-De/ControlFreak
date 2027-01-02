@@ -1699,7 +1699,7 @@ fn window_class() -> io::Result<&'static WindowClass<InkMessages>> {
 #[cfg(test)]
 mod tests {
     use super::super::indicator::{
-        ButtonState, Doing, Painter, Rgb, TabKind, TabView, enumerate_monitors,
+        ButtonState, Doing, Painter, ReadingKind, Rgb, TabKind, TabView, enumerate_monitors,
     };
     use super::super::pen::INK_BLUE;
     use super::*;
@@ -2284,37 +2284,255 @@ mod tests {
             .unwrap();
     }
 
-    /// Composites the helper's line and the server's words over a synthetic desktop, the way they
-    /// meet on screen. Set `CONTROLFREAK_INDICATOR_RENDERS` to a folder.
-    #[test]
-    #[ignore = "writes PNG composites for design review"]
-    fn render_review_composites() {
-        let Some(folder) = std::env::var_os("CONTROLFREAK_INDICATOR_RENDERS") else {
-            return;
+    struct ReviewScene {
+        name: &'static str,
+        kind: TabKind,
+        doing: Doing,
+        admin: bool,
+        expanded: bool,
+        style: Option<LineStyle>,
+        dpi: u32,
+    }
+
+    const REVIEW_SCENES: [ReviewScene; 23] = [
+        ReviewScene {
+            name: "in-control",
+            kind: TabKind::Waiting { reading: None },
+            doing: Doing::Working,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-clicking",
+            kind: TabKind::Working,
+            doing: Doing::Clicking,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-typing",
+            kind: TabKind::Working,
+            doing: Doing::Typing,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-pressing-keys",
+            kind: TabKind::Working,
+            doing: Doing::PressingKeys,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-scrolling",
+            kind: TabKind::Working,
+            doing: Doing::Scrolling,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-dragging",
+            kind: TabKind::Working,
+            doing: Doing::Dragging,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-moving-mouse",
+            kind: TabKind::Working,
+            doing: Doing::Pointing,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-finding-text",
+            kind: TabKind::Working,
+            doing: Doing::FindingText,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-switching-windows",
+            kind: TabKind::Working,
+            doing: Doing::FocusingWindow,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-switching-desktops",
+            kind: TabKind::Working,
+            doing: Doing::SwitchingDesktop,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-using-app",
+            kind: TabKind::Working,
+            doing: Doing::UsingControl,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "working-generic",
+            kind: TabKind::Working,
+            doing: Doing::Working,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "waiting-reading",
+            kind: TabKind::Waiting {
+                reading: Some(ReadingKind::Reading),
+            },
+            doing: Doing::Working,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "waiting-watching",
+            kind: TabKind::Waiting {
+                reading: Some(ReadingKind::Watching),
+            },
+            doing: Doing::Working,
+            admin: false,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "reading",
+            kind: TabKind::Reading { watching: false },
+            doing: Doing::Working,
+            admin: false,
+            expanded: false,
+            style: None,
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "watching",
+            kind: TabKind::Reading { watching: true },
+            doing: Doing::Working,
+            admin: false,
+            expanded: false,
+            style: None,
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "stopping",
+            kind: TabKind::Stopping { releasing: true },
+            doing: Doing::Working,
+            admin: false,
+            expanded: true,
+            style: Some(LineStyle::Cut),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "stopped-user",
+            kind: TabKind::Stopped,
+            doing: Doing::Working,
+            admin: false,
+            expanded: true,
+            style: None,
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "stopped-admin",
+            kind: TabKind::Stopped,
+            doing: Doing::Working,
+            admin: true,
+            expanded: true,
+            style: None,
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "admin-working",
+            kind: TabKind::Working,
+            doing: Doing::Clicking,
+            admin: true,
+            expanded: false,
+            style: Some(LineStyle::Plain),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "held",
+            kind: TabKind::InputHeld,
+            doing: Doing::Working,
+            admin: false,
+            expanded: true,
+            style: Some(LineStyle::Double),
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "handed-back",
+            kind: TabKind::HandedBack { after_stop: false },
+            doing: Doing::Working,
+            admin: false,
+            expanded: false,
+            style: None,
+            dpi: 96,
+        },
+        ReviewScene {
+            name: "handed-back-stopped",
+            kind: TabKind::HandedBack { after_stop: true },
+            doing: Doing::Working,
+            admin: false,
+            expanded: false,
+            style: None,
+            dpi: 96,
+        },
+    ];
+
+    fn render_review_scene(painter: &Painter, folder: &std::path::Path, spec: &ReviewScene) {
+        painter.set_doing(spec.doing);
+        let (width, height) = (1600, 900);
+        let monitor = Monitor::synthetic(width, height, spec.dpi);
+        let (w, h) = (1600_usize, 900_usize);
+        let mut scene = synthetic_desktop(w, h);
+        let tone = if spec.kind == TabKind::InputHeld {
+            PenTone::Warning
+        } else {
+            PenTone::Session { admin: spec.admin }
         };
-        let folder = std::path::PathBuf::from(folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        ensure_dpi_awareness().unwrap();
-        let painter = Painter::new().unwrap();
-        painter.set_doing(Doing::Clicking);
-        let scenes = [
-            ("working", TabKind::Working, false, LineStyle::Plain, 96),
-            ("admin", TabKind::Working, true, LineStyle::Plain, 144),
-            ("held", TabKind::InputHeld, false, LineStyle::Double, 96),
-            ("cut", TabKind::Stopping, false, LineStyle::Cut, 96),
-            ("waiting", TabKind::Waiting, false, LineStyle::Plain, 120),
-        ];
-        for (name, kind, admin, style, dpi) in scenes {
-            let (width, height) = (1600, 900);
-            let monitor = Monitor::synthetic(width, height, dpi);
-            let (w, h) = (1600_usize, 900_usize);
-            let mut scene = synthetic_desktop(w, h);
-            let tone = if kind == TabKind::InputHeld {
-                PenTone::Warning
-            } else {
-                PenTone::Session { admin }
-            };
-            let inks = pen_inks(tone, &Palette::STANDARD);
+        let inks = pen_inks(tone, &Palette::STANDARD);
+        let mut lay = |surface: &mut Surface, left: i32, top: i32| {
+            let stride = surface.width();
+            for (row, line) in surface.pixels().chunks_exact(stride).enumerate() {
+                for (x, pixel) in line.iter().enumerate() {
+                    let x = usize::try_from(left).unwrap() + x;
+                    let y = usize::try_from(top).unwrap() + row;
+                    if x < w && y < h {
+                        blend(&mut scene[y * w + x], *pixel);
+                    }
+                }
+            }
+        };
+        if let Some(style) = spec.style {
             let mut border = Border::create(monitor).unwrap();
             border
                 .render(
@@ -2328,51 +2546,60 @@ mod tests {
                             vx: 0.0,
                             vy: 0.0,
                             up: 1.0,
-                            rest: if kind == TabKind::Waiting { 1.0 } else { 0.0 },
+                            rest: if matches!(spec.kind, TabKind::Waiting { .. }) {
+                                1.0
+                            } else {
+                                0.0
+                            },
                             push: 0.0,
                         }),
-                        gap: words_gap(width, dpi, 1.0),
+                        gap: words_gap(width, spec.dpi, 1.0),
                     },
                     255,
                 )
                 .unwrap();
-            let mut lay = |surface: &mut Surface, left: i32, top: i32| {
-                let stride = surface.width();
-                for (row, line) in surface.pixels().chunks_exact(stride).enumerate() {
-                    for (x, pixel) in line.iter().enumerate() {
-                        let x = usize::try_from(left).unwrap() + x;
-                        let y = usize::try_from(top).unwrap() + row;
-                        if x < w && y < h {
-                            blend(&mut scene[y * w + x], *pixel);
-                        }
-                    }
-                }
-            };
             for strip in &mut border.strips {
                 let (left, top) = (strip.left, strip.top);
                 lay(&mut strip.window.surface, left, top);
             }
-            let view = TabView {
-                kind,
-                admin,
-                expanded: false,
-            };
-            let mut tab = painter
-                .paint(view, &Palette::STANDARD, monitor, 1.0)
+        }
+        let view = TabView {
+            kind: spec.kind,
+            admin: spec.admin,
+            expanded: spec.expanded,
+        };
+        let mut tab = painter
+            .paint(view, &Palette::STANDARD, monitor, 1.0)
+            .unwrap();
+        let left = (width - tab.width) / 2;
+        lay(&mut tab.surface, left, 0);
+        if let Some(control) = tab.control {
+            let mut face = painter
+                .paint_button(control.look, ButtonState::Rest, &Palette::STANDARD)
                 .unwrap();
-            let left = (width - tab.width) / 2;
-            lay(&mut tab.surface, left, 0);
-            if let Some(control) = tab.control {
-                let mut face = painter
-                    .paint_button(control.look, ButtonState::Rest, &Palette::STANDARD)
-                    .unwrap();
-                lay(&mut face, left + control.left, control.top);
-            }
-            if kind == TabKind::Working {
-                draw_sample_marks(&mut scene, w, monitor, inks);
-            }
-            let file = folder.join(format!("composite-{name}-{dpi}.png"));
-            write_png(&file, &scene, 1600, 900);
+            lay(&mut face, left + control.left, control.top);
+        }
+        if spec.kind == TabKind::Working && spec.doing == Doing::Clicking {
+            draw_sample_marks(&mut scene, w, monitor, inks);
+        }
+        let file = folder.join(format!("composite-{}-{}.png", spec.name, spec.dpi));
+        write_png(&file, &scene, 1600, 900);
+    }
+
+    /// Composites the helper's line and the server's words over a synthetic desktop, the way they
+    /// meet on screen. Set `CONTROLFREAK_INDICATOR_RENDERS` to a folder.
+    #[test]
+    #[ignore = "writes PNG composites for design review"]
+    fn render_review_composites() {
+        let Some(folder) = std::env::var_os("CONTROLFREAK_INDICATOR_RENDERS") else {
+            return;
+        };
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        ensure_dpi_awareness().unwrap();
+        let painter = Painter::new().unwrap();
+        for spec in &REVIEW_SCENES {
+            render_review_scene(&painter, &folder, spec);
         }
     }
 

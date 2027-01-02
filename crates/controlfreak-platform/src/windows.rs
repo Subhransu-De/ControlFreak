@@ -563,6 +563,10 @@ impl BackendMetadata for Backend {
         ensure_interactive_input_desktop("control_session")
     }
 
+    fn note_batch_wait(&self) {
+        self.begin(indicator::Doing::Working);
+    }
+
     fn identity(&self) -> BackendIdentity {
         BackendIdentity {
             platform: Platform::Windows,
@@ -1043,6 +1047,7 @@ impl OcrBackend for Backend {
             });
         }
         target::validate(control, "click_text", None)?;
+        self.begin(indicator::Doing::FindingText);
         // OCR runs outside the input lock; input that lands meanwhile can move the matched text.
         let input_generation = self.input_generation.load(Ordering::Acquire);
         let ocr = self.recognize_text(&request.region, control)?;
@@ -1222,7 +1227,7 @@ impl WindowBackend for Backend {
         let apartment = initialize_com()?;
         let desktops = virtual_desktops(&apartment)?;
         let _guard = self.lock_input(control)?;
-        self.begin(indicator::Doing::Working);
+        self.begin(indicator::Doing::SwitchingDesktop);
         ensure_interactive_input_desktop("switch_virtual_desktop")?;
         // Read under the input lock, so another of this server's actions cannot move the
         // foreground between this reading and the first shortcut.
@@ -1272,7 +1277,7 @@ impl WindowBackend for Backend {
         ensure_dpi_awareness()?;
         validate_observation(&request.observation)?;
         let _guard = self.lock_input(control)?;
-        self.begin(indicator::Doing::Working);
+        self.begin(indicator::Doing::FocusingWindow);
         ensure_interactive_input_desktop("focus_window")?;
         control.check("focus_window")?;
         let approved = control

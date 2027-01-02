@@ -209,7 +209,7 @@ impl KeyboardBackend for Backend {
         validate_observation(&request.observation)?;
         let _guard = self.lock_input(control)?;
         super::target::validate(control, "press_keys", None)?;
-        self.begin(Doing::Typing);
+        self.begin(Doing::PressingKeys);
         let watch = settle_watch(control, &request.observation);
         send_key_chord("press_keys", &request.keys, control, || {
             super::target::validate(control, "press_keys", None)
@@ -366,7 +366,7 @@ impl Backend {
         // Checked here so a refused action reads no settle baseline, and again by the action
         // itself right before the request goes to the helper.
         environment.validate(control)?;
-        self.begin(Doing::Working);
+        self.begin(Doing::UsingControl);
         let watch = settle_watch(control, &request.observation);
         super::uia::act_on_element(request, control, environment, &self.element_refs)?;
         let settled = settle(
