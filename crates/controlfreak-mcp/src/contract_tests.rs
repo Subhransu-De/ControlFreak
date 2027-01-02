@@ -767,6 +767,55 @@ fn routes_and_published_tools_agree() {
     assert!(is_mutating_tool(CLICK_TEXT));
 }
 
+/// Every window-targeted input tool documents owned-dialog addressing consistently so models do
+/// not restart the session for a cross-process dialog that the approved window owns.
+#[test]
+fn input_schemas_document_owned_dialog_addressing() {
+    let end = tool_named(END_CONTROL_SESSION);
+    let end_desc = end.description.as_deref().unwrap();
+    assert!(
+        end_desc.contains("dialog the approved window owns"),
+        "{end_desc}"
+    );
+    let press = tool_named(PRESS_KEYS);
+    let press_desc = press.description.as_deref().unwrap();
+    assert!(press_desc.contains("dialog it owns"), "{press_desc}");
+    assert!(
+        !press_desc.contains("another process took the foreground"),
+        "{press_desc}"
+    );
+    for name in [
+        CLICK_TEXT,
+        MOVE_MOUSE,
+        CLICK_MOUSE,
+        DRAG_MOUSE,
+        SCROLL_MOUSE,
+        PRESS_KEYS,
+        TYPE_TEXT,
+        ACT_ON_ELEMENT,
+        RUN_ACTIONS,
+    ] {
+        let tool = tool_named(name);
+        let target_desc = tool.input_schema["properties"]["target_ref"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            target_desc.contains("dialog it owns"),
+            "{name} target_ref description: {target_desc}"
+        );
+    }
+    for name in [BEGIN_CONTROL_SESSION, SWITCH_VIRTUAL_DESKTOP] {
+        let tool = tool_named(name);
+        let target_desc = tool.input_schema["properties"]["target_ref"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            target_desc.starts_with("Approved window,"),
+            "{name} target_ref description: {target_desc}"
+        );
+    }
+}
+
 /// #5: `click_text` names its matching option `match_mode`, like the discovery tools, and keeps
 /// `exact_match` as an alias that may repeat it but not contradict it. `tolerant` is refused.
 #[test]

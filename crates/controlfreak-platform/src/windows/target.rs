@@ -410,7 +410,7 @@ fn destination_refusal(hit: &Hit) -> PlatformError {
     }
     refused(
         RefusalCause::ForeignDestination,
-        "input destination belongs to a window of a different process; only the approved window and windows of its own process (its dialogs and popups) receive input",
+        "input destination belongs to a window of a different process; only target_ref and windows of its own process (its dialogs and popups) receive input, or name an owned dialog's target_ref in the same session",
     )
 }
 

@@ -55,6 +55,15 @@ fn build_tool(spec: &ToolSpec) -> Tool {
         output,
     } = (spec.schema)();
     if spec.target_ref != TargetRef::None {
+        let target_description = match spec.route {
+            Route::Input(_) if spec.name != super::SWITCH_VIRTUAL_DESKTOP => {
+                "Approved window or a dialog it owns, from list_windows or a screenshot."
+            }
+            Route::BeginSession | Route::Input(_) => {
+                "Approved window, from list_windows or a screenshot."
+            }
+            _ => "Window to read, from list_windows or a screenshot.",
+        };
         input
             .get_mut("properties")
             .and_then(Value::as_object_mut)
@@ -62,7 +71,7 @@ fn build_tool(spec: &ToolSpec) -> Tool {
             .insert(
                 "target_ref".into(),
                 json!({"type": "string", "minLength": 1,
-                "description": "Approved window, from list_windows or a screenshot."}),
+                "description": target_description}),
             );
         if spec.target_ref == TargetRef::Required {
             input
@@ -153,7 +162,7 @@ pub(super) fn begin_control_session() -> Contract {
 
 pub(super) fn end_control_session() -> Contract {
     contract(
-        "The normal way to finish. Stops accepting input and releases desktop control after pending actions finish. Call it when the task is done, or before approving another window. Safe to call twice: status is closed, closing while pending actions finish, or not_owned when no session was held. After a stop, recovery says what allows input again.",
+        "The normal way to finish. Stops accepting input and releases desktop control after pending actions finish. Call it when the task is done, or before approving another process's window (not needed for a dialog the approved window owns). Safe to call twice: status is closed, closing while pending actions finish, or not_owned when no session was held. After a stop, recovery says what allows input again.",
         object_schema(JsonObject::new(), &[]),
         end_session_output_schema(),
     )
@@ -620,7 +629,7 @@ pub(super) fn wait_for_window() -> Contract {
 
 pub(super) fn move_mouse() -> Contract {
     contract(
-        "Move the pointer onto the approved window. Needs the window in the foreground. Give x and y (display-local physical pixels; display_id defaults to primary), or observation_id with image_x and image_y from a screenshot. To read a hover tooltip in one call, set observation.region: the result carries that region cropped after the move.",
+        "Move the pointer onto target_ref. Needs it in the foreground. Give x and y (display-local physical pixels; display_id defaults to primary), or observation_id with image_x and image_y from a screenshot. To read a hover tooltip in one call, set observation.region: the result carries that region cropped after the move.",
         object_schema(pointer_properties(), &[]),
         action_output_schema(true),
     )
@@ -632,7 +641,7 @@ pub(super) fn click_mouse() -> Contract {
     properties.insert("click_count".to_owned(), click_count_property());
     properties.insert("modifiers".to_owned(), modifier_schema());
     contract(
-        "Click on the approved window. Needs the window in the foreground. Give x and y (display-local physical pixels; display_id defaults to primary), or observation_id with image_x and image_y from a screenshot. Modifiers are held for the click and always released. button defaults to left.",
+        "Click on target_ref. Needs it in the foreground. Give x and y (display-local physical pixels; display_id defaults to primary), or observation_id with image_x and image_y from a screenshot. Modifiers are held for the click and always released. button defaults to left.",
         object_schema(properties, &[]),
         action_output_schema(true),
     )
@@ -671,7 +680,7 @@ pub(super) fn drag_mouse() -> Contract {
     properties.insert("duration_ms".to_owned(), duration_property());
     add_action_observation(&mut properties);
     contract(
-        "Press, move and release in one call. Needs the approved window in the foreground. Give each end as start_x/start_y or end_x/end_y (start_display_id and end_display_id default to primary), or as start_image_x/start_image_y and end_image_x/end_image_y in one screenshot's observation_id. The button and modifiers are always released.",
+        "Press, move and release in one call. Needs target_ref in the foreground. Give each end as start_x/start_y or end_x/end_y (start_display_id and end_display_id default to primary), or as start_image_x/start_image_y and end_image_x/end_image_y in one screenshot's observation_id. The button and modifiers are always released.",
         object_schema(properties, &[]),
         action_output_schema(true),
     )
@@ -702,7 +711,7 @@ pub(super) fn scroll_mouse() -> Contract {
         }),
     );
     contract(
-        "Move to a point on the approved window, then scroll. Needs the window in the foreground. Give x and y (display_id defaults to primary) or observation_id with image_x and image_y. delta_x scrolls right when positive.",
+        "Move to a point on target_ref, then scroll. Needs it in the foreground. Give x and y (display_id defaults to primary) or observation_id with image_x and image_y. delta_x scrolls right when positive.",
         object_schema(properties, &["delta_y"]),
         action_output_schema_with(
             true,
@@ -758,7 +767,7 @@ pub(super) fn press_keys() -> Contract {
     );
     add_action_observation(&mut properties);
     contract(
-        "Send a key or chord to the approved window. Needs the window in the foreground; if it is not, call focus_window first. Refused if another process took the foreground.",
+        "Send a key or chord to target_ref (the approved window or a dialog it owns). Needs that window in the foreground; if it is not, call focus_window first. Refused if an unrelated process took the foreground.",
         object_schema(properties, &["keys"]),
         action_output_schema(false),
     )
@@ -776,7 +785,7 @@ pub(super) fn act_on_element() -> Contract {
     );
     add_action_observation(&mut properties);
     contract(
-        "Invoke, toggle, expand or collapse one element of the approved window through UI Automation, without the pointer. Needs that window itself in the foreground and not minimized. The element is found again first: a stale, ambiguous, disabled or unsupported element is refused, never clicked by coordinates. The application may handle it differently from a click; check the screenshot.",
+        "Invoke, toggle, expand or collapse one element of target_ref through UI Automation, without the pointer. Needs that window itself in the foreground and not minimized. The element is found again first: a stale, ambiguous, disabled or unsupported element is refused, never clicked by coordinates. The application may handle it differently from a click; check the screenshot.",
         object_schema(properties, &["element_ref", "action"]),
         action_output_schema(false),
     )
@@ -845,7 +854,7 @@ pub(super) fn run_actions() -> Contract {
     );
     add_action_observation(&mut properties);
     contract(
-        "Run 1–16 known steps on the approved foreground window. Include input, e.g. [{\"action\":\"press_keys\",\"keys\":[\"enter\"]},{\"action\":\"wait\",\"wait_ms\":250}]. Waits (5 s each, 15 s total) delay the final screenshot, so move then wait reads a hover. Validates all steps first. Stops on failure and reports completed, failed or skipped. Never replay a partial batch.",
+        "Run 1–16 known steps on target_ref (the approved window or a dialog it owns) while it is in the foreground. Include input, e.g. [{\"action\":\"press_keys\",\"keys\":[\"enter\"]},{\"action\":\"wait\",\"wait_ms\":250}]. Waits (5 s each, 15 s total) delay the final screenshot, so move then wait reads a hover. Validates all steps first. Stops on failure and reports completed, failed or skipped. Never replay a partial batch.",
         object_schema(properties, &["steps"]),
         action_output_schema(false),
     )
@@ -864,7 +873,7 @@ pub(super) fn type_text() -> Contract {
     properties.insert("timeout_ms".to_owned(), text_timeout_property());
     add_action_observation(&mut properties);
     contract(
-        "Type Unicode into the approved foreground window. Each UTF-16 unit needs at least 10 ms plus two app responses and target checks. Allow extra time for busy apps. Verify partial text before continuing. Use press_keys for shortcuts.",
+        "Type Unicode into target_ref (the approved window or a dialog it owns) while it is in the foreground. Each UTF-16 unit needs at least 10 ms plus two app responses and target checks. Allow extra time for busy apps. Verify partial text before continuing. Use press_keys for shortcuts.",
         object_schema(properties, &["text"]),
         action_output_schema(false),
     )
