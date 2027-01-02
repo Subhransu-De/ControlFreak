@@ -24,8 +24,9 @@ impl VirtualDesktopList {
     ///
     /// `locate` returns a window's desktop id and whether that desktop is current, or `None` to
     /// leave the window out (it closed, or the shell reports no desktop for it). When no listed
-    /// window is on the current desktop, `current_id` names it, so an empty current desktop is
-    /// still listed and marked.
+    /// window is on the current desktop, `current_id` names it if the caller knows it, so that
+    /// desktop is still listed and marked. Otherwise no desktop is marked and
+    /// [`current_known`](Self::current_known) is false, as on an empty desktop on Windows.
     pub fn from_windows(
         list: WindowList,
         current_id: Option<&str>,
@@ -63,6 +64,12 @@ impl VirtualDesktopList {
             desktops,
             truncated: list.truncated,
         }
+    }
+
+    /// Whether one of the desktops is marked as the current one.
+    #[must_use]
+    pub fn current_known(&self) -> bool {
+        self.desktops.iter().any(|desktop| desktop.is_current)
     }
 }
 
@@ -202,6 +209,22 @@ mod tests {
             })
             .collect();
         assert_eq!(summary, [("A", true, 0), ("B", false, 1)]);
+        assert!(list.current_known());
+    }
+
+    #[test]
+    fn an_unnamed_current_desktop_is_unknown_and_marks_no_other() {
+        let list = VirtualDesktopList::from_windows(
+            WindowList {
+                windows: vec![window("w0", 1)],
+                truncated: false,
+            },
+            None,
+            |_| Some(("B".to_owned(), false)),
+        );
+        assert_eq!(list.desktops.len(), 1);
+        assert!(!list.desktops[0].is_current);
+        assert!(!list.current_known());
     }
 
     #[test]

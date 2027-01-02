@@ -13,7 +13,9 @@ use windows::{
             WPARAM,
         },
         Graphics::{
-            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Dwm::{
+                DWM_CLOAKED_APP, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+            },
             Gdi::ClientToScreen,
         },
         UI::{
@@ -98,6 +100,19 @@ pub fn frame_rect(hwnd: HWND) -> Result<RECT, Error> {
 /// Whether the compositor hides the window although it counts as visible, as it does with the
 /// windows of another virtual desktop.
 pub fn is_cloaked(hwnd: HWND) -> bool {
+    cloaked(hwnd) != 0
+}
+
+/// Whether the shell hides the window, or the window that owns it, and its own program does not.
+/// The shell does this to the windows of another virtual desktop, and also to others, such as a
+/// suspended packaged app.
+pub fn is_cloaked_by_shell(hwnd: HWND) -> bool {
+    let cloaked = cloaked(hwnd);
+    cloaked != 0 && cloaked & DWM_CLOAKED_APP == 0
+}
+
+/// Who cloaks the window, as `DWM_CLOAKED_*` bits; zero when nobody does or Windows cannot say.
+fn cloaked(hwnd: HWND) -> u32 {
     let mut cloaked = 0_u32;
     let size = u32::try_from(size_of::<u32>()).unwrap_or(0);
     // SAFETY: This attribute is a u32; `cloaked` is a writable one and `size` is its size.
@@ -109,7 +124,7 @@ pub fn is_cloaked(hwnd: HWND) -> bool {
             size,
         )
     };
-    read.is_ok() && cloaked != 0
+    if read.is_ok() { cloaked } else { 0 }
 }
 
 fn window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> isize {
@@ -349,6 +364,7 @@ mod tests {
             assert!(!is_visible(hwnd));
             assert!(!is_minimized(hwnd));
             assert!(!is_cloaked(hwnd));
+            assert!(!is_cloaked_by_shell(hwnd));
             assert_eq!(thread_and_process(hwnd), (0, 0));
             assert!(rect(hwnd).is_err());
             assert!(frame_rect(hwnd).is_err());

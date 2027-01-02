@@ -55,6 +55,13 @@ pub(crate) fn suite() -> Suite {
                 .scene("empty-desktop")
                 .requires(&[Capability::VirtualDesktops])
                 .budget_secs(45),
+            task(
+                "focus-window-on-another-desktop",
+                focus_window_on_another_desktop,
+            )
+            .scene("two-processes")
+            .requires(&[Capability::VirtualDesktops])
+            .budget_secs(60),
         ],
     }
 }
@@ -1070,10 +1077,28 @@ fn switch_to_created_desktop(
         reached,
         "the shell never recorded the added desktop {created} as current: {shell:?}"
     );
-    // A window on another desktop is not listed at all, so its desktop reads as not current.
     ensure!(
-        fixture_is_current != true,
-        "list_virtual_desktops still marks the fixture's desktop current after the switch"
+        fixture_is_current == false,
+        "list_virtual_desktops should list the fixture's desktop as not current after the switch, \
+         not {fixture_is_current}"
+    );
+    // No window names the empty desktop, so the server must say that it does not know it.
+    let listed = cx.ok("list_virtual_desktops", json!({}))?;
+    // The shell names no desktop for a dialog and calls it current, so its owner decides.
+    let dialog_desktop = listed["desktops"].as_array().and_then(|desktops| {
+        desktops.iter().find(|desktop| {
+            desktop["windows"]
+                .as_array()
+                .is_some_and(|windows| windows.iter().any(|window| window["owner"] == id))
+        })
+    });
+    ensure!(
+        dialog_desktop.is_some_and(|desktop| desktop["id"] == origin.as_str()),
+        "the dialog is not listed on its owner's desktop {origin}: {listed}"
+    );
+    ensure!(
+        listed["current_known"] == false,
+        "an empty current desktop should be reported as unknown: {listed}"
     );
     // The shell's desktop window is in front of the empty desktop and names no desktop, so the
     // change is confirmed by the server's own reading through the window that was left behind.
@@ -1086,6 +1111,136 @@ fn switch_to_created_desktop(
         "before_id is not the starting desktop {origin}: {switched}"
     );
     Ok(())
+}
+
+/// Reaches a window on another virtual desktop the way an agent does: finds it in
+/// `list_virtual_desktops`, begins a session on it and calls `focus_window`. `ledger` stays on the
+/// starting desktop and `journal` moves to an added one, so each desktop has a window of its own in
+/// front. Goes to `ledger`, then back to `journal` after minimizing it, as a full-screen game
+/// minimizes itself when it loses the foreground. Removes the desktop again, whatever the outcome.
+fn focus_window_on_another_desktop(cx: &mut Ctx<'_>) -> Result<(), Failure> {
+    cx.target("ledger")?;
+    let journal = cx.target("journal")?;
+    let start = desktops::read(cx)?;
+    let created = desktops::create(cx, &start)?.map_err(Failure::host)?;
+    let focused = focus_across_desktops(cx, &journal, &created);
+    let removed = desktops::remove(cx, &start, &created);
+    focused.and(removed)
+}
+
+fn focus_across_desktops(cx: &mut Ctx<'_>, journal: &str, created: &str) -> Result<(), Failure> {
+    desktops::settle();
+    let journal_title = cx.window("journal")?.title.clone();
+    let joined = cx.helper(&["--join-desktop", &journal_title])?;
+    ensure!(joined.status.success(), "journal was not asked to move");
+    cx.expect("journal", "main joined desktop", |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Other(line) if line == "main joined desktop"))
+    })?;
+    desktops::settle();
+    // Its old reference named the starting desktop.
+    let (journal_now, _) = listed_window(cx, "journal", true)?;
+    ensure!(
+        journal_now != journal,
+        "journal kept its reference on another desktop"
+    );
+    cx.begin(&journal_now)?;
+    cx.focus(&journal_now)?;
+    cx.end()?;
+
+    let (ledger, ledger_desktop) = listed_window(cx, "ledger", false)?;
+    ensure!(
+        ledger_desktop != created,
+        "ledger is listed on the added desktop {created}"
+    );
+    // Only list_virtual_desktops shows it, and a capture says where it is.
+    let shown = cx.ok("list_windows", json!({}))?;
+    ensure!(
+        !shown.to_string().contains(&cx.window("ledger")?.title),
+        "list_windows lists a window of another desktop: {shown}"
+    );
+    let capture = cx.refused("capture_window", json!({"window_id": ledger}))?;
+    ensure!(
+        capture
+            .structured
+            .to_string()
+            .contains("another virtual desktop"),
+        "the refusal does not say that the window is on another desktop: {}",
+        capture.structured
+    );
+    reach(cx, "ledger", &ledger, &ledger_desktop)?;
+
+    let minimized = cx.helper(&["--minimize-window", &journal_title])?;
+    ensure!(
+        minimized.status.success(),
+        "journal was not asked to minimize"
+    );
+    desktops::settle();
+    let (journal, journal_desktop) = listed_window(cx, "journal", false)?;
+    ensure!(
+        journal_desktop == created,
+        "journal is listed on {journal_desktop}, not on the added desktop {created}"
+    );
+    reach(cx, "journal", &journal, created)
+}
+
+/// The reference of window `key` in `list_virtual_desktops` and the desktop it is listed on, which
+/// must be marked current only if `current`.
+fn listed_window(cx: &mut Ctx<'_>, key: &str, current: bool) -> Result<(String, String), Failure> {
+    let title = cx.window(key)?.title.clone();
+    let listed = cx.ok("list_virtual_desktops", json!({}))?;
+    let found = listed["desktops"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|desktop| {
+            let window = desktop["windows"]
+                .as_array()?
+                .iter()
+                .find(|window| window["title"] == title.as_str())?;
+            Some((window["id"].as_str()?, desktop))
+        });
+    let Some((id, desktop)) = found else {
+        return Err(Failure::assertion(format!(
+            "list_virtual_desktops does not list {key}: {listed}"
+        )));
+    };
+    ensure!(
+        desktop["is_current"] == current && listed["current_known"] == true,
+        "the desktop of {key} should have is_current={current}: {listed}"
+    );
+    Ok((
+        id.to_owned(),
+        desktop["id"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
+/// Focuses window `key` on the desktop `desktop`, which is not current, and proves with the
+/// shell's own record that Windows went there and with a key press that the session works there.
+fn reach(cx: &mut Ctx<'_>, key: &str, id: &str, desktop: &str) -> Result<(), Failure> {
+    cx.begin(id)?;
+    let result = cx.ok(
+        "focus_window",
+        json!({"window_id": id, "timeout_ms": 3000, "observation": {"mode": "metadata"}}),
+    )?;
+    let (now, reached) = desktops::wait(cx, |now| now.current.as_deref() == Some(desktop))?;
+    cx.note(format!("evidence focus {key}: {result}, shell {now:?}"));
+    ensure!(
+        reached,
+        "focus_window reported success but the shell is not on {desktop}: {now:?}"
+    );
+    ensure!(
+        result["observation"]["foreground_window"]["id"] == id,
+        "{key} is not the foreground window: {result}"
+    );
+    cx.press(id, &["enter"])?;
+    cx.expect(key, "Enter", |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, Event::KeyDown { vk: 0x0D, .. }))
+    })?;
+    cx.end()
 }
 
 /// Notes the shell's desktops and what `list_virtual_desktops` reports for the fixture window

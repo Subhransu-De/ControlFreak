@@ -69,8 +69,49 @@ pub(super) fn with_virtual_desktops<T>(
     }
 }
 
+/// The desktop of the foreground window, `None` when that window names none.
 pub(super) fn current_virtual_desktop_id(desktops: &VirtualDesktops<'_>) -> Option<String> {
-    foreground_desktop(desktops).map(|desktop_id| format!("{desktop_id:?}"))
+    locate(desktops, window::foreground()).map(|(desktop, _)| desktop)
+}
+
+/// The ID of the desktop `hwnd` is on, as tools report it, and whether that is the current one. The
+/// shell does not track many owned windows, such as dialogs: it names no desktop for them and says
+/// that they are on the current one wherever they are. Both are then read from the nearest owner it
+/// does track.
+pub(super) fn locate(desktops: &VirtualDesktops<'_>, hwnd: HWND) -> Option<(String, bool)> {
+    std::iter::successors(Some(hwnd), |window| window::owner(*window).ok().flatten())
+        .take(MAX_OWNER_DEPTH)
+        .find_map(|window| {
+            let desktop = known_desktop(window_desktop(desktops, window))?;
+            Some((desktop, desktops.is_on_current(window).ok()?))
+        })
+}
+
+/// The ID of a desktop as tools report it. The shell gives an all-zero ID for a window it does not
+/// track, which names no desktop.
+fn known_desktop(desktop: Option<windows::core::GUID>) -> Option<String> {
+    desktop
+        .filter(|desktop| *desktop != windows::core::GUID::zeroed())
+        .map(|desktop| format!("{desktop:?}"))
+}
+
+pub(super) fn is_cloaked(hwnd: HWND) -> bool {
+    window::is_cloaked(hwnd)
+}
+
+/// Whether the window is hidden only because it is on another virtual desktop. The shell hides
+/// other windows in the same way, such as a suspended packaged app, so the virtual desktop manager
+/// must also place it on a desktop that is not the current one.
+fn is_on_other_desktop(hwnd: HWND) -> bool {
+    window::is_cloaked_by_shell(hwnd)
+        && matches!(
+            with_virtual_desktops(|desktops| {
+                // Fails for a manager of a shell that has restarted, which gets a new one.
+                desktops.is_on_current(hwnd)?;
+                Ok(locate(desktops, hwnd).is_some_and(|(_, is_current)| !is_current))
+            }),
+            Ok(Ok(true))
+        )
 }
 
 /// The foreground window's desktop as the shell reports it, including the all-zero ID.
@@ -108,8 +149,8 @@ pub(super) fn start_desktop_left(
 }
 
 /// Builds a switch result from the raw readings before and after the shortcuts, and
-/// `before_left` from `start_desktop_left`. The shell gives an all-zero ID for a window it does
-/// not track, which names no desktop, so it is unknown for `transition` and reported as `None`.
+/// `before_left` from `start_desktop_left`. A reading that names no desktop (see `known_desktop`)
+/// is unknown for `transition` and reported as `None`.
 /// `changed` keeps comparing the raw readings, as before.
 pub(super) fn desktop_switch_result(
     request: &controlfreak_core::VirtualDesktopSwitchRequest,
@@ -118,12 +159,7 @@ pub(super) fn desktop_switch_result(
     before_left: bool,
     observation: controlfreak_core::ActionObservation,
 ) -> controlfreak_core::VirtualDesktopSwitchResult {
-    let known = |desktop: Option<windows::core::GUID>| {
-        desktop
-            .filter(|desktop| *desktop != windows::core::GUID::zeroed())
-            .map(|desktop| format!("{desktop:?}"))
-    };
-    let (before_id, after_id) = (known(before), known(after));
+    let (before_id, after_id) = (known_desktop(before), known_desktop(after));
     controlfreak_core::VirtualDesktopSwitchResult {
         direction: request.direction,
         requested_steps: request.steps,
@@ -279,10 +315,32 @@ pub(super) fn find_display_at_point(point: POINT) -> Option<DisplayInfo> {
 // Bounds native enumeration work on desktops with unusually many top-level windows.
 const MAX_WINDOW_CANDIDATES: usize = 4_096;
 
+/// Which windows that the compositor hides (cloaks) a lookup accepts besides the shown ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hidden {
+    None,
+    /// Those on another virtual desktop.
+    OtherDesktop,
+    /// Any. Only for a window accepted as `OtherDesktop` while Windows switches to its desktop: it
+    /// can already be on the current desktop and still be cloaked.
+    Any,
+}
+
+impl Hidden {
+    fn accepts(self, hwnd: HWND) -> bool {
+        match self {
+            Self::None => false,
+            Self::OtherDesktop => is_on_other_desktop(hwnd),
+            Self::Any => true,
+        }
+    }
+}
+
 /// A described window that has not yet been issued a target reference.
 pub(super) struct WindowCandidate {
     pub(super) hwnd: HWND,
     pub(super) window: WindowInfo,
+    hidden: bool,
 }
 
 #[derive(Default)]
@@ -297,7 +355,11 @@ impl WindowEnumeration {
         match outcome {
             Ok(window) => {
                 if self.candidates.len() < MAX_WINDOW_CANDIDATES {
-                    self.candidates.push(WindowCandidate { hwnd, window });
+                    self.candidates.push(WindowCandidate {
+                        hwnd,
+                        window,
+                        hidden: window::is_cloaked(hwnd),
+                    });
                     true
                 } else {
                     self.truncated = true;
@@ -314,13 +376,16 @@ impl WindowEnumeration {
     }
 }
 
-/// Describes eligible windows in foreground-then-title order without issuing references.
-pub(super) fn enumerate_window_candidates() -> Result<(Vec<WindowCandidate>, bool), PlatformError> {
+/// Describes eligible windows without issuing references: the foreground first, then the shown
+/// windows by title, then the `hidden` ones by title.
+pub(super) fn enumerate_window_candidates(
+    hidden: Hidden,
+) -> Result<(Vec<WindowCandidate>, bool), PlatformError> {
     let _timer = controlfreak_core::timing::start("enumerate_windows");
     super::target::ensure_available()?;
     let mut enumeration = WindowEnumeration::default();
     let result = window::enumerate(|hwnd| {
-        if let Ok(outcome) = catch_unwind(AssertUnwindSafe(|| describe_window(hwnd))) {
+        if let Ok(outcome) = catch_unwind(AssertUnwindSafe(|| describe_window(hwnd, hidden))) {
             enumeration.accept(hwnd, outcome)
         } else {
             enumeration.error = Some(PlatformError::OperationFailed {
@@ -347,6 +412,7 @@ fn sort_candidates(candidates: &mut [WindowCandidate]) {
             .window
             .is_foreground
             .cmp(&left.window.is_foreground)
+            .then_with(|| left.hidden.cmp(&right.hidden))
             .then_with(|| {
                 left.window
                     .title
@@ -373,8 +439,8 @@ pub(super) fn issue_candidate(
 }
 
 /// Lists at most `MAX_WINDOWS` windows; references are issued only for returned windows.
-pub(super) fn enumerate_windows() -> Result<(Vec<WindowInfo>, bool), PlatformError> {
-    let (candidates, mut truncated) = enumerate_window_candidates()?;
+pub(super) fn enumerate_windows(hidden: Hidden) -> Result<(Vec<WindowInfo>, bool), PlatformError> {
+    let (candidates, mut truncated) = enumerate_window_candidates(hidden)?;
     let mut windows = Vec::with_capacity(candidates.len().min(MAX_WINDOWS));
     for candidate in candidates {
         if windows.len() == MAX_WINDOWS {
@@ -389,7 +455,11 @@ pub(super) fn enumerate_windows() -> Result<(Vec<WindowInfo>, bool), PlatformErr
 }
 
 pub(super) fn window_info(hwnd: HWND) -> Result<WindowInfo, PlatformError> {
-    let window = describe_window(hwnd)?;
+    window_info_with(hwnd, Hidden::None)
+}
+
+fn window_info_with(hwnd: HWND, hidden: Hidden) -> Result<WindowInfo, PlatformError> {
+    let window = describe_window(hwnd, hidden)?;
     Ok(WindowInfo {
         id: super::target::issue(hwnd)?,
         owner: owner_reference(hwnd),
@@ -430,8 +500,8 @@ pub(super) fn describe_foreground(
 }
 
 /// Reads window metadata with an empty `id`; callers issue a reference only when they return it.
-fn describe_window(hwnd: HWND) -> Result<WindowInfo, PlatformError> {
-    ensure_window_target(hwnd)?;
+fn describe_window(hwnd: HWND, hidden: Hidden) -> Result<WindowInfo, PlatformError> {
+    ensure_window_target(hwnd, hidden)?;
     let title = window_title(hwnd)?;
     let class_name = window::class_name(hwnd).unwrap_or_default();
     let rect = visible_window_bounds(hwnd)?;
@@ -473,13 +543,13 @@ fn describe_window(hwnd: HWND) -> Result<WindowInfo, PlatformError> {
     })
 }
 
-fn ensure_window_target(hwnd: HWND) -> Result<(), PlatformError> {
+fn ensure_window_target(hwnd: HWND, hidden: Hidden) -> Result<(), PlatformError> {
     if !window::exists(hwnd) || !window::is_visible(hwnd) {
         return Err(window_not_available(
             "window is not a visible top-level target",
         ));
     }
-    if window::is_cloaked(hwnd) {
+    if window::is_cloaked(hwnd) && !hidden.accepts(hwnd) {
         return Err(window_not_available(
             "window is cloaked by the desktop compositor",
         ));
@@ -520,10 +590,29 @@ fn visible_window_bounds(hwnd: HWND) -> Result<RECT, PlatformError> {
 }
 
 pub(super) fn find_window(window_id: &str) -> Result<WindowInfo, PlatformError> {
+    find_window_with(window_id, Hidden::None)
+}
+
+/// Checks that the referenced window is still one `find_window_with` accepts, without renewing its
+/// reference. Issuing one fails while the foreground changes, which it does when Windows switches
+/// desktops, so a check that runs meanwhile must not do that.
+pub(super) fn ensure_window(window_id: &str, hidden: Hidden) -> Result<(), PlatformError> {
+    let (hwnd, _) = resolve_window_reference(window_id)?;
+    ensure_window_target(hwnd, hidden)
+}
+
+pub(super) fn find_window_with(
+    window_id: &str,
+    hidden: Hidden,
+) -> Result<WindowInfo, PlatformError> {
     let (hwnd, expected_process_id) = resolve_window_reference(window_id)?;
-    let window = window_info(hwnd).map_err(|_| PlatformError::InvalidArgument {
+    let window = window_info_with(hwnd, hidden).map_err(|_| PlatformError::InvalidArgument {
         argument: "window_id".to_owned(),
-        reason: format!("visible window '{window_id}' was not found; call list_windows again"),
+        reason: if is_on_other_desktop(hwnd) {
+            format!("window '{window_id}' is on another virtual desktop; begin a control session on it and call focus_window to switch there")
+        } else {
+            format!("visible window '{window_id}' was not found; call list_windows again")
+        },
     })?;
     if window.process_id != expected_process_id {
         return Err(PlatformError::InvalidArgument {
@@ -586,7 +675,8 @@ const DROP_DOWN_LIST_CLASS: &str = "ComboLBox";
 /// Most popups one window capture shows. Each one is a bounded render, so this bounds the call;
 /// a cascade of submenus stays well below it.
 const MAX_CAPTURED_POPUPS: usize = 8;
-/// Owner links followed to find whether a popup belongs to the captured window.
+/// Owner links followed to find whether a popup belongs to the captured window, or the desktop of
+/// an owned window.
 const MAX_OWNER_DEPTH: usize = 32;
 
 /// What makes a top-level window one of a captured window's popups, apart from the same-process
@@ -877,9 +967,8 @@ mod enumeration_tests {
         assert_eq!(enumeration.error, Some(failure));
     }
 
-    #[test]
-    fn enumeration_stops_and_reports_truncation_at_the_candidate_cap() {
-        let window = WindowInfo {
+    fn synthetic_window() -> WindowInfo {
+        WindowInfo {
             id: String::new(),
             title: "fixture".into(),
             class_name: "fixture".into(),
@@ -894,7 +983,12 @@ mod enumeration_tests {
             is_foreground: false,
             is_minimized: false,
             owner: None,
-        };
+        }
+    }
+
+    #[test]
+    fn enumeration_stops_and_reports_truncation_at_the_candidate_cap() {
+        let window = synthetic_window();
         let mut enumeration = WindowEnumeration::default();
         for _ in 0..MAX_WINDOW_CANDIDATES {
             assert!(enumeration.accept(HWND::default(), Ok(window.clone())));
@@ -903,5 +997,40 @@ mod enumeration_tests {
         assert!(!enumeration.accept(HWND::default(), Ok(window)));
         assert!(enumeration.truncated);
         assert_eq!(enumeration.candidates.len(), MAX_WINDOW_CANDIDATES);
+    }
+
+    /// The cap of `enumerate_windows` cuts the end of the list, so it must drop windows of other desktops first.
+    #[test]
+    fn windows_of_other_desktops_sort_after_every_window_of_the_current_one() {
+        let candidate = |title: &str, hidden: bool, is_foreground: bool| WindowCandidate {
+            hwnd: HWND::default(),
+            window: WindowInfo {
+                title: title.into(),
+                is_foreground,
+                ..synthetic_window()
+            },
+            hidden,
+        };
+        let mut candidates = [
+            candidate("a elsewhere", true, false),
+            candidate("z here", false, false),
+            candidate("B elsewhere", true, false),
+            candidate("m front", false, true),
+            candidate("c here", false, false),
+        ];
+        sort_candidates(&mut candidates);
+        assert_eq!(
+            candidates.map(|candidate| candidate.window.title),
+            ["m front", "c here", "z here", "a elsewhere", "B elsewhere"]
+        );
+    }
+
+    #[test]
+    fn a_desktop_the_shell_does_not_track_is_not_a_known_one() {
+        use windows::core::GUID;
+        let desktop = GUID::from_u128(0xa);
+        assert_eq!(known_desktop(None), None);
+        assert_eq!(known_desktop(Some(GUID::zeroed())), None);
+        assert_eq!(known_desktop(Some(desktop)), Some(format!("{desktop:?}")));
     }
 }

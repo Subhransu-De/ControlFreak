@@ -566,6 +566,7 @@ click_text output $defs.window.owner
 click_text output $defs.window.process_id required
 click_text output $defs.window.title required
 list_virtual_desktops output anyOf[0].count required
+list_virtual_desktops output anyOf[0].current_known required
 list_virtual_desktops output anyOf[0].desktops required
 list_virtual_desktops output anyOf[0].desktops[].application_count required
 list_virtual_desktops output anyOf[0].desktops[].id required

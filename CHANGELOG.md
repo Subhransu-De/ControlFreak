@@ -23,6 +23,8 @@ versioned section and uses that section for the corresponding GitHub Release not
 
 ### Fixed
 
+- `list_virtual_desktops` lists windows on other virtual desktops. Before, it only ever showed the current desktop, so an agent could not know that a window was open elsewhere. The new field `current_known` is `false` when no window shows which desktop is current, as on an empty one. `list_windows` is unchanged.
+- `focus_window` reaches a window on another virtual desktop: take its `id` from `list_virtual_desktops`, begin a session on it and focus it, and Windows switches to that desktop. Before, it answered that the window was not found.
 - The top session tab no longer carries a previous action's verb into `click_text` OCR, `run_actions` waits, or later sessions; keeps `reading screen` / `watching changes` visible for the full duration of long waits without flashing on invalid calls; waits for full drain before showing **Allow again**; shows `restart agent app` when a client stop revokes a user stop; avoids flashing `all yours` on a refused session start; and keeps elevated red + `administrator` styling on the **Allow again** card.
 
 ## [0.4.0] - 2026-12-24

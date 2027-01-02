@@ -22,6 +22,8 @@
 //! controlfreak-fixture --clip-rect            # print the rectangle the pointer is confined to
 //! controlfreak-fixture --move-window TITLE DX,DY  # move the top-level window titled TITLE
 //! controlfreak-fixture --close-window TITLE  # ask the top-level window titled TITLE to close
+//! controlfreak-fixture --minimize-window TITLE  # minimize the top-level window titled TITLE
+//! controlfreak-fixture --join-desktop TITLE  # bring that fixture window to the current virtual desktop
 //! controlfreak-fixture --virtual-desktops     # print the shell's current and listed desktops
 //! controlfreak-fixture --desktop-shortcut new|left|right|close  # SendInput Ctrl+Win+D/←/→/F4
 //! ```
@@ -52,6 +54,7 @@
 //! ready client=L,T,R,B label=L,T,R,B edit=L,T,R,B button=L,T,R,B [dialog=L,T,R,B] [clip=L,T,R,B]
 //! main keydown 0x0D | main keyup 0x0D | main char U+0041 | main activate 1
 //! main mouse left_down X Y | dialog mouse left_down X Y | main button ping | main clip on
+//! main joined desktop
 //! ```
 //!
 //! A `char` line is one UTF-16 unit of a `WM_CHAR`, so a character outside the Basic Multilingual
@@ -72,6 +75,7 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use controlfreak_win32::{
+        com::{ComApartment, VirtualDesktops},
         input::{self, Input},
         messages::Message,
         monitor,
@@ -99,12 +103,12 @@ mod win {
                     VIRTUAL_KEY, VK_CONTROL, VK_F4, VK_LEFT, VK_LWIN, VK_RIGHT,
                 },
                 WindowsAndMessaging::{
-                    BM_CLICK, BN_CLICKED, BS_PUSHBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
-                    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-                    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_PRINTCLIENT,
-                    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-                    WS_CAPTION, WS_CHILD, WS_DISABLED, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
-                    WS_SYSMENU, WS_VISIBLE,
+                    BM_CLICK, BN_CLICKED, BS_PUSHBUTTON, SC_MINIMIZE, WINDOW_EX_STYLE,
+                    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+                    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT,
+                    WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSCOMMAND,
+                    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_CAPTION, WS_CHILD, WS_DISABLED,
+                    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
                 },
             },
         },
@@ -243,6 +247,13 @@ mod win {
                     return move_window(&title, &args.next().unwrap_or_default());
                 }
                 "--close-window" => return close_window(&args.next().unwrap_or_default()),
+                "--minimize-window" => {
+                    let title = args.next().unwrap_or_default();
+                    return post_to(&title, WM_SYSCOMMAND, SC_MINIMIZE as usize);
+                }
+                "--join-desktop" => {
+                    return post_to(&args.next().unwrap_or_default(), JOIN_DESKTOP, 0);
+                }
                 "--title" => options.title = args.next().unwrap_or_default(),
                 "--log" => options.log = args.next().map(PathBuf::from),
                 "--color" => {
@@ -609,10 +620,30 @@ mod win {
     /// Posts `WM_CLOSE` to the top-level window titled `title`, as its close button does. A
     /// fixture window closes and its program ends.
     fn close_window(title: &str) -> i32 {
+        post_to(title, WM_CLOSE, 0)
+    }
+
+    /// Posts a message to the top-level window titled `title`. Exit code 0 only if the window was
+    /// found and the message was posted.
+    fn post_to(title: &str, message: u32, wparam: usize) -> i32 {
         let Some(found) = testing::find_window(None, Some(title)) else {
             return 1;
         };
-        i32::from(!testing::post(found, WM_CLOSE, 0, 0))
+        i32::from(!testing::post(found, message, wparam, 0))
+    }
+
+    /// Asks a fixture window to move itself to the current virtual desktop. The shell lets only
+    /// the program that owns a window move it to another desktop.
+    const JOIN_DESKTOP: u32 = WM_APP;
+
+    fn join_current_desktop(hwnd: HWND) -> Result<(), String> {
+        let current = desktop_guids("CurrentVirtualDesktop")?
+            .and_then(|ids| ids.first().copied())
+            .ok_or("the shell records no current desktop")?;
+        let apartment = ComApartment::multithreaded().map_err(|error| error.to_string())?;
+        VirtualDesktops::new(&apartment)
+            .and_then(|desktops| desktops.move_window(hwnd, &current))
+            .map_err(|error| error.to_string())
     }
 
     fn destroy(hwnd: HWND) -> LRESULT {
@@ -679,6 +710,13 @@ mod win {
                         let typed = TYPED.lock().map(|typed| typed.clone()).unwrap_or_default();
                         paint.text(EDIT.left + 6, EDIT.top + 6, 24, &typed);
                     });
+                    Some(LRESULT(0))
+                }
+                JOIN_DESKTOP => {
+                    match join_current_desktop(hwnd) {
+                        Ok(()) => log("main joined desktop"),
+                        Err(error) => eprintln!("cannot join the current desktop: {error}"),
+                    }
                     Some(LRESULT(0))
                 }
                 WM_TIMER if wparam.0 == LIFETIME_TIMER => Some(destroy(hwnd)),
