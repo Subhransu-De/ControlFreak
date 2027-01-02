@@ -227,7 +227,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release changelog is missing or empty.' }
 
       - name: Install cargo-auditable and cargo-cyclonedx
-        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-auditable@0.7.8,cargo-cyclonedx@0.5.10
           fallback: none
